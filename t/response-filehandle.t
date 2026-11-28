@@ -1,0 +1,122 @@
+use v5.24;
+use warnings;
+use Test2::V0;
+use Future::AsyncAwait;
+use File::Spec;
+use IO::File;
+use Scalar::Util ();
+use PAGI::Test::Client;
+use Test::Lib;
+use Test::TempDir::Tiny qw(tempdir);
+use PAGITest::LowercaseHeaders;
+
+use PAGI::Response::Filehandle;
+
+my $dir  = tempdir();
+my $path = File::Spec->catfile($dir, 'cafe.txt');
+{
+    open my $out, '>:raw', $path or die "can't write $path: $!";
+    print {$out} "caf\xc3\xa9\n";    # 6 bytes
+    close $out;
+}
+
+sub disk_fh {
+    open my $fh, '<:raw', $path or die "can't read $path: $!";
+    return $fh;
+}
+
+# Serves a response for one GET, as a strict server would.
+sub get { PAGI::Test::Client->new(app => $_[0])->get('/') }
+
+subtest 'a handle on a disk file: its bytes, and its size' => sub {
+    my $res = get(PAGI::Response::Filehandle->new(fh => disk_fh()));
+    is $res->status, 200, 'status 200';
+    is $res->content, "caf\xc3\xa9\n", 'the bytes, as they are';
+    is $res->header('content-type'), 'application/octet-stream', 'octet-stream unless you give a type';
+    is $res->header('content-length'), 6, "the file's size";
+};
+
+subtest 'an IO::Handle object is a handle too' => sub {
+    my $fh = IO::File->new($path, '<') or die "can't read $path: $!";
+    binmode $fh;
+    is get(PAGI::Response::Filehandle->new(fh => $fh))->content, "caf\xc3\xa9\n", 'the same bytes';
+};
+
+subtest 'a type you give, and a slice' => sub {
+    is get(PAGI::Response::Filehandle->new(fh => disk_fh(), content_type => 'text/plain; charset=utf-8'))
+        ->header('content-type'), 'text/plain; charset=utf-8', 'the type, as given';
+    my $res = get(PAGI::Response::Filehandle->new(fh => disk_fh(), offset => 3, length => 2));
+    is [$res->content, $res->header('content-length')], ["\xc3\xa9", 2], 'offset and length: that slice';
+    $res = get(PAGI::Response::Filehandle->new(fh => disk_fh(), offset => 3));
+    is [$res->content, $res->header('content-length')], ["\xc3\xa9\n", 3], 'offset alone: the rest of the file';
+    $res = get(PAGI::Response::Filehandle->new(fh => disk_fh(), offset => 100));
+    is [$res->content, $res->header('content-length')], ['', 0], 'an offset past the end: nothing, and 0';
+};
+
+subtest 'an in-memory handle: its bytes, and no Content-Length' => sub {
+    my $bytes = "name,city\nZo\xc3\xab,Z\xc3\xbcrich\n";
+    open my $fh, '<', \$bytes or die $!;
+    my $res = get(PAGI::Response::Filehandle->new(fh => $fh));
+    is $res->content, $bytes, 'the bytes';
+    is $res->header('content-length'), undef, 'no size to give';
+};
+
+subtest 'the handle is yours: open after call, and closing it then is safe' => sub {
+    my $fh = disk_fh();
+    get(PAGI::Response::Filehandle->new(fh => $fh));
+    ok defined Scalar::Util::openhandle($fh), 'still open';
+
+    my $closed;
+    my $app = async sub {
+        my ($scope, $receive, $send) = @_;
+        my $handle = disk_fh();
+        await PAGI::Response::Filehandle->new(fh => $handle)->call($scope, $receive, $send);
+        close $handle;
+        $closed = 1;
+    };
+    is get($app)->content, "caf\xc3\xa9\n", 'closed right after call: all of it was sent';
+    ok $closed, 'and it was closed';
+};
+
+subtest 'filename and inline: a Content-Disposition, as File sends it' => sub {
+    is get(PAGI::Response::Filehandle->new(fh => disk_fh(), filename => 'report.csv'))->header('content-disposition'),
+        'attachment; filename="report.csv"', 'filename: an attachment';
+    is get(PAGI::Response::Filehandle->new(fh => disk_fh(), filename => 'report.csv', inline => 1))
+        ->header('content-disposition'), 'inline; filename="report.csv"', 'inline';
+    is get(PAGI::Response::Filehandle->new(fh => disk_fh(), filename => "r\x{e9}sum\x{e9}.pdf"))
+        ->header('content-disposition'), q{attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf}, 'a non-ASCII filename';
+    my $res = get(PAGI::Response::Filehandle->new(fh => disk_fh(), filename => 'report.csv',
+        headers => [['Content-Disposition', 'attachment; filename="mine.csv"']]));
+    is [map { $_->[1] } grep { $_->[0] eq 'content-disposition' } @{ $res->header_pairs }],
+        ['attachment; filename="mine.csv"'], 'one in headers wins, and is the only one';
+    is get(PAGI::Response::Filehandle->new(fh => disk_fh()))->header('content-disposition'), undef, 'none by default';
+};
+
+subtest 'what new refuses, at your line' => sub {
+    my $at = qr/ at \Q${\ __FILE__}\E line/;
+    like dies { PAGI::Response::Filehandle->new }, qr/\Afh is required: an open filehandle to send$at/, 'no fh';
+    my $closed = disk_fh();
+    close $closed;
+    like dies { PAGI::Response::Filehandle->new(fh => $closed) }, qr/\Afh must be an open filehandle$at/, 'a closed one';
+    like dies { PAGI::Response::Filehandle->new(fh => $path) }, qr/\Afh must be an open filehandle$at/, 'a path, not a handle';
+    like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), content => 'x') },
+        qr/\Aa filehandle response has no content: give fh, not content$at/, 'content';
+    for my $status (101, 204, 205, 304) {
+        like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), status => $status) },
+            qr/\Astatus $status has no body to send: .+$at/, "status $status";
+    }
+    like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), headers => [['Content-Length', 1]]) },
+        qr/\AFilehandle sets content-length itself: .+$at/, 'a Content-Length';
+    like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), filename => "a\nb") },
+        qr/\Afilename contains a control character$at/, 'a filename with a control character';
+    like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), filename => []) },
+        qr/\Afilename must be a string, or an object that stringifies$at/, 'a filename reference';
+};
+
+subtest 'set_cookie, as on any response' => sub {
+    my $response = PAGI::Response::Filehandle->new(fh => disk_fh());
+    $response->set_cookie(session => 'abc');
+    like get($response)->header('set-cookie'), qr/\Asession=abc;/, 'the cookie';
+};
+
+done_testing;

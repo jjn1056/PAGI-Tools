@@ -11,7 +11,8 @@ use overload ();
 # runs up @ISA from a subclass, not down, so each calling class is named;
 # add a class here when it calls these (its tests' "at your line" checks
 # fail until it is).
-our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI::Response::Redirect);
+our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI::Response::Redirect
+    PAGI::Response::Filehandle);
 
 # A value as a string: a string as it is, an object that overloads
 # stringification as its string, undef as undef. Any other reference
