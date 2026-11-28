@@ -153,8 +153,19 @@ The server never closes it. Close it after C<call> returns: by then the
 server has sent what it read, so closing it then is safe.
 
 Open it C<:raw> (an in-memory handle on a byte string is raw already). The
-server reads bytes and sends them as they are; a handle with an encoding
-layer would give it characters.
+server reads bytes and sends them as they are, and nothing here checks the
+handle's layers, so a handle that reads characters, opened
+C<< <:encoding(UTF-8) >> or C<< <:utf8 >>, is yours to avoid. It works for
+text that's all ASCII, which is why it can pass your tests, and breaks the
+first time the data isn't: a C<Zoë> or a C<€> comes out as the wrong bytes,
+fewer of them than the Content-Length said, and the download is cut short.
+PAGI::Server logs it as
+
+    http.response.body ends the response 1 bytes short of the declared content-length (6)
+
+A C<:crlf> layer does the same to a file with C<\r\n> line endings: each
+pair reads as one byte. If you see that message for a filehandle response,
+look at how the handle was opened.
 
 =head2 What the server does with it
 
