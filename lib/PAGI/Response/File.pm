@@ -5,7 +5,6 @@ use warnings;
 use parent 'PAGI::Response';
 use Carp ();
 use Digest::MD5 ();
-use Encode ();
 use File::Spec;
 use Future::AsyncAwait;
 use PAGI::Utils ();
@@ -49,7 +48,7 @@ sub prepare {
     $self->SUPER::prepare($args);
     # Yours is the one sent, if you gave one, as for Content-Type.
     my $has_disposition = grep { $_->[0] eq 'content-disposition' } @{ $self->{headers} };
-    push @{ $self->{headers} }, ['content-disposition', _content_disposition($args->{inline} ? 'inline' : 'attachment', $filename)]
+    push @{ $self->{headers} }, ['content-disposition', PAGI::Utils::content_disposition($args->{inline} ? 'inline' : 'attachment', $filename)]
         if !$has_disposition && (defined $filename || $args->{inline});
     return;
 }
@@ -223,19 +222,6 @@ sub _etag {
     return '"' . Digest::MD5::md5_hex(join '-', @stat[7, 9]) . '"';
 }
 
-# Content-Disposition (RFC 6266): an ASCII filename quoted, with " and \
-# escaped; any other as RFC 8187 UTF-8, percent-encoded.
-sub _content_disposition {
-    my ($disposition, $filename) = @_;
-    return $disposition unless defined $filename;
-    if ($filename =~ /\A[\x20-\x7E]*\z/) {
-        (my $quoted = $filename) =~ s/(["\\])/\\$1/g;
-        return qq{$disposition; filename="$quoted"};
-    }
-    my $encoded = Encode::encode('UTF-8', $filename);
-    $encoded =~ s/([^A-Za-z0-9!#\$&+\-.^_`|~])/sprintf '%%%02X', ord $1/ge;
-    return "$disposition; filename*=UTF-8''$encoded";
-}
 
 1;
 
