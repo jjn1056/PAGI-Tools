@@ -215,6 +215,69 @@ The type you gave, else C<application/octet-stream>.
 Sends the handle, as one C<http.response.body> event with C<fh>, and
 C<offset> and C<length> when you gave them.
 
+=head1 COOKBOOK
+
+=head2 A download made in memory
+
+Build the data, encode it, open a handle on it, and send it under a name. A
+handle on a string reads bytes, so encode characters first:
+
+    use v5.40;
+    use utf8;
+
+    my $csv = join '', map { join(',', @$_) . "\n" } ['name', 'city'], ['Zoë', 'Zürich'];
+    utf8::encode($csv);
+    open my $fh, '<', \$csv or die "can't open the report: $!\n";
+    await PAGI::Response::Filehandle->new(
+        fh           => $fh,
+        content_type => 'text/csv; charset=utf-8',
+        filename     => 'report.csv',
+    )->call($scope, $receive, $send);
+    close $fh;
+
+    # HTTP/1.1 200 OK
+    # content-type: text/csv; charset=utf-8
+    # content-disposition: attachment; filename="report.csv"
+    # transfer-encoding: chunked
+
+An in-memory handle has no size to send, so the body goes chunked. If you
+want a Content-Length, give C<< length => length $csv >>, the bytes.
+
+=head2 A temporary file nobody else can see
+
+Open a file with no name, C<undef>, and Perl makes an anonymous temporary
+file, already removed from its directory: write to it, go back to the
+start, and send it. It's a real file, so its size is sent, and it goes away
+when the handle is closed:
+
+    open my $fh, '+>:raw', undef or die "no temporary file: $!\n";
+    print {$fh} $generated;
+    seek $fh, 0, 0;
+    await PAGI::Response::Filehandle->new(fh => $fh, filename => 'export.zip')->call($scope, $receive, $send);
+    close $fh;
+
+    # content-length: (its size)
+    # content-disposition: attachment; filename="export.zip"
+
+=head2 Part of a handle
+
+C<offset> and C<length> send a slice: one record of a file of fixed-size
+records, say, or one member of an archive you've indexed. The Content-Length
+is the C<length>:
+
+    open my $fh, '<:raw', $archive or die "can't open $archive: $!\n";
+    my ($start, $size) = @{ $index{$member} };
+    await PAGI::Response::Filehandle->new(fh => $fh, offset => $start, length => $size)
+        ->call($scope, $receive, $send);
+    close $fh;
+
+=head2 Ranges, ETags and 304
+
+This class doesn't do them: it can't tell whether a handle has changed, or
+how big a pipe is. For a file with a path, send it with
+L<PAGI::Response::File>, which does all three (see
+L<PAGI::Response::File/COOKBOOK>).
+
 =head1 SEE ALSO
 
 L<PAGI::Response::File>, L<PAGI::Response>, L<PAGI::Spec::Www>

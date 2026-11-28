@@ -419,6 +419,121 @@ the whole file, so it never stitches together parts of two versions.
 Ranges are for a GET of a 200: a HEAD, another status, or
 C<< ranges => 0 >> gets the whole file.
 
+=head1 COOKBOOK
+
+=head2 A download, under a name of your choosing
+
+C<filename> is what the browser saves it as, whatever the file on disk is
+called, and it picks the type by its extension when you give none:
+
+    PAGI::Response::File->new(path => "/srv/reports/$id.bin", filename => 'Q3 report.pdf');
+    # Content-Type: application/pdf
+    # Content-Disposition: attachment; filename="Q3 report.pdf"
+
+With C<inline>, the browser shows it instead, a PDF in its viewer say:
+
+    PAGI::Response::File->new(path => '/srv/docs/manual.pdf', inline => 1);
+    # Content-Disposition: inline
+
+=head2 Choosing the file from the request
+
+File serves the path you give it, and never maps a request to the disk for
+you, so a request can't walk out of your directory with C<../>. Look the
+name up instead, and serve only what's there:
+
+    my %DOWNLOADS = (
+        manual => { path => '/srv/docs/manual.pdf', filename => 'Manual.pdf' },
+        prices => { path => '/srv/docs/prices.csv', filename => 'Prices.csv' },
+    );
+
+    my ($name)   = $scope->{path} =~ m{\A/download/(\w+)\z};
+    my $download = defined $name ? $DOWNLOADS{$name} : undef;
+    my $response = $download
+        ? PAGI::Response::File->new(%$download)
+        : PAGI::Response::Text->new(status => 404, content => "Not Found\n");
+
+=head2 Ranges: resuming a download, seeking in a video
+
+There's nothing to do: a GET with a C<Range> gets that part. A video player
+seeking, or C<curl> resuming, asks for it like this (a 1000-byte file):
+
+    $ curl -i -r 0-99 http://localhost:5000/video
+    HTTP/1.1 206 Partial Content
+    content-range: bytes 0-99/1000
+    content-length: 100
+    accept-ranges: bytes
+
+    $ curl -i -H 'Range: bytes=-100' http://localhost:5000/video   # the last 100 bytes
+    HTTP/1.1 206 Partial Content
+    content-range: bytes 900-999/1000
+
+    $ curl -i -r 5000- http://localhost:5000/video                 # past the end
+    HTTP/1.1 416 Range Not Satisfiable
+    content-range: bytes */1000
+
+A client resuming a download sends C<If-Range> with the ETag it had. If the
+file has changed since, the ETag doesn't match, and it gets the whole new
+file, a 200, rather than the end of the new one stuck to the start of the
+old:
+
+    $ curl -i -r 0-99 -H 'If-Range: "4714dc29a54bdf6463fda333c919b272"' http://localhost:5000/video
+    HTTP/1.1 206 Partial Content          # the same file: the range
+    HTTP/1.1 200 OK                       # a changed file: all of it
+
+Turn them off with C<< ranges => 0 >>, for a file that's still being
+written, say, where a part of it now may not be a part of it later: the
+whole file is sent, and C<Accept-Ranges> isn't.
+
+=head2 The ETag, and the 304
+
+Each response carries an ETag, a digest of the file's size and modification
+time, and its Last-Modified:
+
+    $ curl -i http://localhost:5000/logo.png
+    HTTP/1.1 200 OK
+    etag: "4714dc29a54bdf6463fda333c919b272"
+    last-modified: Sat, 28 Nov 2026 01:02:27 GMT
+
+A browser keeps them with the file, and asks again with them. If the file
+hasn't changed, it's told so, with no body, and uses its copy:
+
+    $ curl -i -H 'If-None-Match: "4714dc29a54bdf6463fda333c919b272"' http://localhost:5000/logo.png
+    HTTP/1.1 304 Not Modified
+
+    $ curl -i -H 'If-Modified-Since: Sat, 28 Nov 2026 01:02:27 GMT' http://localhost:5000/logo.png
+    HTTP/1.1 304 Not Modified
+
+How long a browser may use its copy before it asks is yours to say, with
+C<Cache-Control>; File sends none. To have it ask every time, and get a 304
+when nothing has changed:
+
+    PAGI::Response::File->new(path => $path, headers => [['cache-control', 'no-cache']]);
+
+To let it keep a copy for an hour without asking:
+
+    PAGI::Response::File->new(path => $path, headers => [['cache-control', 'max-age=3600']]);
+
+The ETag is the same on every server that has the same file with the same
+modification time, so deploy with the times kept (C<rsync -t>, or a
+package), or the browser will download it again from each. Where the times
+can't be kept, C<< etag => 0 >> sends none, and the browser uses
+Last-Modified alone.
+
+=head2 A temporary file
+
+File reads the path when the response is sent, not when you build it, so a
+L<File::Temp> object, which removes its file when it goes away, has to live
+until C<call> returns:
+
+    my $tmp = File::Temp->new;
+    print {$tmp} $report;
+    close $tmp;
+    await PAGI::Response::File->new(path => "$tmp", filename => 'report.csv')->call($scope, $receive, $send);
+    # $tmp goes here, and its file with it
+
+For data you have in memory, L<PAGI::Response::Filehandle> sends it without
+writing a file at all.
+
 =head1 SEE ALSO
 
 L<PAGI::Response>, L<PAGI::Spec::Www> (the C<file> body event)
