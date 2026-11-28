@@ -494,8 +494,9 @@ time, and its Last-Modified:
     etag: "4714dc29a54bdf6463fda333c919b272"
     last-modified: Sat, 28 Nov 2026 01:02:27 GMT
 
-A browser keeps them with the file, and asks again with them. If the file
-hasn't changed, it's told so, with no body, and uses its copy:
+A browser keeps them with the file. When it asks for the file again, it
+sends them back, and if the file hasn't changed it's told so, with no body,
+and uses its copy:
 
     $ curl -i -H 'If-None-Match: "4714dc29a54bdf6463fda333c919b272"' http://localhost:5000/logo.png
     HTTP/1.1 304 Not Modified
@@ -503,9 +504,11 @@ hasn't changed, it's told so, with no body, and uses its copy:
     $ curl -i -H 'If-Modified-Since: Sat, 28 Nov 2026 01:02:27 GMT' http://localhost:5000/logo.png
     HTTP/1.1 304 Not Modified
 
-How long a browser may use its copy before it asks is yours to say, with
-C<Cache-Control>; File sends none. To have it ask every time, and get a 304
-when nothing has changed:
+How long a browser may use its copy before it asks again is yours to say,
+with C<Cache-Control>, and you should: File sends none, and without one a
+browser or a cache may guess, and keep using its copy for a while without
+asking, often a tenth of the time since Last-Modified (RFC 9111 4.2.2). To
+have it ask every time, and get a 304 when nothing has changed:
 
     PAGI::Response::File->new(path => $path, headers => [['cache-control', 'no-cache']]);
 
@@ -513,11 +516,12 @@ To let it keep a copy for an hour without asking:
 
     PAGI::Response::File->new(path => $path, headers => [['cache-control', 'max-age=3600']]);
 
-The ETag is the same on every server that has the same file with the same
-modification time, so deploy with the times kept (C<rsync -t>, or a
-package), or the browser will download it again from each. Where the times
-can't be kept, C<< etag => 0 >> sends none, and the browser uses
-Last-Modified alone.
+The ETag and Last-Modified both come from the file's modification time, so
+they're the same on every server only if the file's time is: deploy with
+the times kept (C<rsync -t>, or a package). Where they differ, a browser
+moving between servers gets the file again rather than a 304, from any
+server whose copy is newer than the one it has. C<< etag => 0 >> doesn't
+avoid that; it only leaves the browser Last-Modified to ask with.
 
 =head2 A temporary file
 

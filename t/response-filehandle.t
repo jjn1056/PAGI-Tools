@@ -53,6 +53,34 @@ subtest 'a type you give, and a slice' => sub {
     is [$res->content, $res->header('content-length')], ['', 0], 'an offset past the end: nothing, and 0';
 };
 
+subtest 'a handle part-way through: from where it is, and its size from there' => sub {
+    my $fh = disk_fh();
+    read $fh, my $skipped, 2;
+    my $res = get(PAGI::Response::Filehandle->new(fh => $fh));
+    is [$res->content, $res->header('content-length')], ["f\xc3\xa9\n", 4], 'the rest, and the size of the rest';
+};
+
+subtest 'the size declared is the size sent, even if the file changes after new' => sub {
+    my $grow = File::Spec->catfile($dir, 'grow.txt');
+    open my $out, '>:raw', $grow or die $!;
+    print {$out} 'abcdef';
+    close $out;
+    open my $fh, '<:raw', $grow or die $!;
+    my $response = PAGI::Response::Filehandle->new(fh => $fh);
+    open $out, '>>:raw', $grow or die $!;
+    print {$out} 'GHIJ';
+    close $out;
+    my $res = get($response);
+    is [$res->content, $res->header('content-length')], ['abcdef', 6], 'the 6 bytes declared, not the 10 there now';
+};
+
+subtest 'a length past the end of a file: what is there' => sub {
+    my $res = get(PAGI::Response::Filehandle->new(fh => disk_fh(), length => 100));
+    is [$res->content, $res->header('content-length')], ["caf\xc3\xa9\n", 6], 'capped at the file';
+    $res = get(PAGI::Response::Filehandle->new(fh => disk_fh(), offset => 4, length => 100));
+    is [$res->content, $res->header('content-length')], ["\xa9\n", 2], 'and from an offset';
+};
+
 subtest 'an in-memory handle: its bytes, and no Content-Length' => sub {
     my $bytes = "name,city\nZo\xc3\xab,Z\xc3\xbcrich\n";
     open my $fh, '<', \$bytes or die $!;
@@ -111,6 +139,12 @@ subtest 'what new refuses, at your line' => sub {
         qr/\Afilename contains a control character$at/, 'a filename with a control character';
     like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), filename => []) },
         qr/\Afilename must be a string, or an object that stringifies$at/, 'a filename reference';
+    for my $bad (-2, 'x', 1.5, '') {
+        like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), offset => $bad) },
+            qr/\Aoffset must be a whole number of bytes, 0 or more$at/, "offset '$bad'";
+        like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), length => $bad) },
+            qr/\Alength must be a whole number of bytes, 0 or more$at/, "length '$bad'";
+    }
 };
 
 subtest 'set_cookie, as on any response' => sub {

@@ -24,13 +24,20 @@ sub prepare {
         Carp::croak('Filehandle sets content-length itself: give length to send part of the handle')
             if $name eq 'content-length';
     }
+    for my $key ('offset', 'length') {
+        Carp::croak("$key must be a whole number of bytes, 0 or more")
+            if defined $args->{$key} && $args->{$key} !~ /\A[0-9]+\z/;
+    }
+    # Where the server starts and how much it reads are always said, when
+    # they can be, so it sends exactly what the Content-Length declares:
+    # the offset you gave, else where the handle is now; and the length you
+    # gave, else what a plain file holds from there, capped at what it holds.
     $self->{fh}     = $fh;
-    $self->{offset} = $args->{offset};
-    $self->{length} = $args->{length};
+    $self->{offset} = $args->{offset} // _position($fh);
+    $self->{length} = _length($fh, $self->{offset}, $args->{length});
     $self->SUPER::prepare($args);
 
-    my $size = _size($fh, $args->{offset} // 0, $args->{length});
-    push @{ $self->{headers} }, ['content-length', $size] if defined $size;
+    push @{ $self->{headers} }, ['content-length', $self->{length}] if defined $self->{length};
     my $has_disposition = grep { $_->[0] eq 'content-disposition' } @{ $self->{headers} };
     push @{ $self->{headers} },
         ['content-disposition', PAGI::Utils::content_disposition($args->{inline} ? 'inline' : 'attachment', $filename)]
@@ -69,15 +76,23 @@ sub send_body {
     });
 }
 
-# How many bytes will be sent: the length you gave, else what a plain file
-# holds past the offset (never less than none); else unknown, undef, for a
-# handle with no size, in memory or a pipe.
-sub _size {
+# Where the handle is now, or undef for one that can't say, a pipe.
+sub _position {
+    my ($fh) = @_;
+    my $position = tell $fh;
+    return $position >= 0 ? $position : undef;
+}
+
+# How many bytes will be sent. For a plain file, what it holds from the
+# offset (never less than none), or the length you gave if that's less.
+# For any other handle, the length you gave, or undef: unknown, for a
+# handle in memory or a pipe.
+sub _length {
     my ($fh, $offset, $length) = @_;
-    return $length if defined $length;
-    return undef unless -f $fh;
-    my $left = (-s _) - $offset;
-    return $left > 0 ? $left : 0;
+    return $length unless -f $fh;
+    my $left = (-s _) - ($offset // 0);
+    $left = 0 if $left < 0;
+    return defined $length && $length < $left ? $length : $left;
 }
 
 1;
@@ -143,8 +158,9 @@ is worth knowing about before you send a big one. Over HTTP/1.1 it reads the
 whole handle, and holds it in memory, before it sends any of it; over
 HTTP/2 it reads and sends a chunk at a time. Either way each read is a
 plain, blocking one, so a slow handle, a pipe waiting on another process
-say, holds up every other request on that server until it answers. Small
-handles, and handles on memory or a disk, are fine.
+say, holds up every other request on that server until it answers. So keep
+handles small, and send a file on disk with L<PAGI::Response::File>, which
+the server reads without either cost.
 
 =head1 CONSTRUCTOR ARGUMENTS
 
@@ -170,8 +186,11 @@ tell its type by.
 
 =item offset, length
 
-Where in the handle to start, and how many bytes to send: a slice. Without
-them, the whole handle from where it is.
+Where in the handle to start, and how many bytes to send: a slice, each a
+whole number of bytes, 0 or more; anything else dies. Without C<offset>, it
+starts where the handle is now (a handle you've read part of sends the
+rest); without C<length>, it goes to the end. For a handle on a plain file,
+a C<length> past the end is cut to what's there.
 
 =item filename, inline
 
@@ -182,10 +201,14 @@ rather than download it. A Content-Disposition in C<headers> is sent instead.
 =item headers
 
 As L<PAGI::Response>'s, except Content-Length, which the class sets: giving
-one dies. It's sent when the size is known: C<length>, if you give it; else,
-for a handle on a plain file, the file's size less C<offset> (and C<0> past
-the end). An in-memory handle, or a pipe, has no size, and the body goes
-without one, chunked on HTTP/1.1.
+one dies. For a handle on a plain file it's what the file holds from where
+the send starts, or C<length> if that's less (and C<0> past the end), worked
+out when you build the response; the server is told to send exactly that
+many bytes, so a file that grows afterwards still sends what was declared.
+One cut shorter before it's sent can't be: the response ends short, as a
+broken one. For any other handle, in memory or a pipe, it's C<length> if
+you give it; else there's no size to send, and the body goes without one,
+chunked on HTTP/1.1.
 
 =back
 
