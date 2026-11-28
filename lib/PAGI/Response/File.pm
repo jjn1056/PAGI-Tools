@@ -9,18 +9,6 @@ use File::Spec;
 use Future::AsyncAwait;
 use PAGI::Utils ();
 
-my %MIME_TYPE = (
-    html => 'text/html', htm => 'text/html', css => 'text/css', js => 'application/javascript',
-    json => 'application/json', xml => 'application/xml', txt => 'text/plain', csv => 'text/csv',
-    pl => 'text/plain', md => 'text/plain', png => 'image/png', jpg => 'image/jpeg',
-    jpeg => 'image/jpeg', gif => 'image/gif', svg => 'image/svg+xml', ico => 'image/x-icon',
-    webp => 'image/webp', woff => 'font/woff', woff2 => 'font/woff2', ttf => 'font/ttf',
-    otf => 'font/otf', eot => 'application/vnd.ms-fontobject', pdf => 'application/pdf',
-    zip => 'application/zip', gz => 'application/gzip', tar => 'application/x-tar',
-    mp3 => 'audio/mpeg', mp4 => 'video/mp4', webm => 'video/webm', ogg => 'audio/ogg',
-    wav => 'audio/wav',
-);
-
 # The headers that describe the file, which File works out per request.
 my %OWNED = map { $_ => 1 } qw(content-length content-range etag last-modified);
 
@@ -73,7 +61,8 @@ sub prepare_body { return undef }
 sub prepare_content_type {
     my ($self, $args, %prepared) = @_;
     return $args->{content_type} if exists $args->{content_type};
-    return _known_type($self->{filename}) // _known_type($self->{path}) // 'application/octet-stream';
+    return PAGI::Utils::media_type_for($self->{filename}) // PAGI::Utils::media_type_for($self->{path})
+        // 'application/octet-stream';
 }
 
 # Serving the file: looked at now, then the start and one file event.
@@ -205,13 +194,6 @@ sub _request_header {
 }
 
 
-# The type a name's extension is known for, else undef.
-sub _known_type {
-    my ($name) = @_;
-    return undef unless defined $name;
-    my ($extension) = $name =~ /\.([^.\/]+)\z/;
-    return defined $extension ? $MIME_TYPE{ lc $extension } : undef;
-}
 
 # A strong validator for this file as it is: its size and modification
 # time, as Starlette's and nginx's are. Nothing from the disk (device,

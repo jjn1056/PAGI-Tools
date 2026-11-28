@@ -25,6 +25,28 @@ sub as_string {
     return "$value";
 }
 
+# Common file extensions and the media types they name.
+my %MEDIA_TYPE = (
+    html => 'text/html', htm => 'text/html', css => 'text/css', js => 'application/javascript',
+    json => 'application/json', xml => 'application/xml', txt => 'text/plain', csv => 'text/csv',
+    pl => 'text/plain', md => 'text/plain', png => 'image/png', jpg => 'image/jpeg',
+    jpeg => 'image/jpeg', gif => 'image/gif', svg => 'image/svg+xml', ico => 'image/x-icon',
+    webp => 'image/webp', woff => 'font/woff', woff2 => 'font/woff2', ttf => 'font/ttf',
+    otf => 'font/otf', eot => 'application/vnd.ms-fontobject', pdf => 'application/pdf',
+    zip => 'application/zip', gz => 'application/gzip', tar => 'application/x-tar',
+    mp3 => 'audio/mpeg', mp4 => 'video/mp4', webm => 'video/webm', ogg => 'audio/ogg',
+    wav => 'audio/wav',
+);
+
+# The media type a name's last extension names, from the table above, or
+# undef: no name, no extension, or one the table doesn't have.
+sub media_type_for {
+    my ($name) = @_;
+    return undef unless defined $name;
+    my ($extension) = $name =~ /\.([^.\/]+)\z/;
+    return defined $extension ? $MEDIA_TYPE{ lc $extension } : undef;
+}
+
 # A Content-Disposition value (RFC 6266): a printable ASCII filename quoted,
 # with " and \ escaped; any other as RFC 8187 UTF-8, percent-encoded.
 sub content_disposition {
@@ -90,6 +112,17 @@ ASCII is quoted, with C<"> and C<\> escaped; any other, characters outside
 ASCII say, is sent as RFC 8187 UTF-8, percent-encoded, which browsers
 decode. Give the filename as characters. It doesn't check the filename: a
 control character in it is yours to refuse, as PAGI::Tools' responses do.
+
+=head2 media_type_for
+
+    my $type = PAGI::Utils::media_type_for('report.pdf');   # 'application/pdf'
+
+The media type a file name's last extension names, in any case
+(C<REPORT.PDF> too), from a short table of the common ones: web pages,
+styles and scripts, JSON, XML, text and CSV, images, fonts, PDF, archives,
+audio and video. C<undef> for a name with no extension, or one the table
+doesn't have, and for no name. A name may be a path: a dot in a directory
+isn't an extension. No charset is added: the name says nothing of one.
 
 =head1 SEE ALSO
 

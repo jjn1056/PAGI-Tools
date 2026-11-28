@@ -35,9 +35,10 @@ sub prepare {
     # handle, a pipe, a socket, one in memory or tied, goes as you gave it:
     # where it is can't be trusted to be a place to seek to.
     my $plain = _plain_file($fh);
-    $self->{fh}     = $fh;
-    $self->{offset} = defined $args->{offset} ? 0 + $args->{offset} : $plain ? tell $fh : undef;
-    $self->{length} = _length($fh, $plain, $self->{offset}, $args->{length});
+    $self->{fh}       = $fh;
+    $self->{filename} = $filename;
+    $self->{offset}   = defined $args->{offset} ? 0 + $args->{offset} : $plain ? tell $fh : undef;
+    $self->{length}   = _length($fh, $plain, $self->{offset}, $args->{length});
     $self->SUPER::prepare($args);
 
     push @{ $self->{headers} }, ['content-length', $self->{length}] if defined $self->{length};
@@ -60,12 +61,12 @@ sub prepare_status {
 # No body to buffer: the server reads the handle when the response is sent.
 sub prepare_body { return undef }
 
-# The type you gave, else application/octet-stream: a handle has no name to
-# tell its type by.
+# The type you gave, else the one the filename's extension names, else
+# application/octet-stream: a handle has no name of its own to tell by.
 sub prepare_content_type {
     my ($self, $args) = @_;
     return $args->{content_type} if exists $args->{content_type};
-    return 'application/octet-stream';
+    return PAGI::Utils::media_type_for($self->{filename}) // 'application/octet-stream';
 }
 
 # The one body event: the handle, and the slice you asked for.
@@ -187,8 +188,9 @@ Required: the open filehandle to send, a glob reference
 
 =item content_type
 
-C<application/octet-stream> unless you give one: a handle has no name to
-tell its type by.
+The type you give, else the one C<filename>'s extension names, as
+L<PAGI::Response::File> picks it (C<export.zip> is C<application/zip>), else
+C<application/octet-stream>: a handle has no name of its own to tell by.
 
 =item status
 
@@ -240,7 +242,8 @@ C<undef>: there's no body to buffer.
 
 =head2 prepare_content_type
 
-The type you gave, else C<application/octet-stream>.
+The type you gave, else the one C<filename>'s extension names, else
+C<application/octet-stream>.
 
 =head2 send_body
 

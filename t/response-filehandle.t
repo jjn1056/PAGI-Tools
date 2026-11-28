@@ -165,6 +165,15 @@ subtest 'filename and inline: a Content-Disposition, as File sends it' => sub {
     is get(PAGI::Response::Filehandle->new(fh => disk_fh()))->header('content-disposition'), undef, 'none by default';
 };
 
+subtest 'filename names the type, as File\'s does' => sub {
+    is get(PAGI::Response::Filehandle->new(fh => disk_fh(), filename => 'export.zip'))->header('content-type'),
+        'application/zip', 'from its extension';
+    is get(PAGI::Response::Filehandle->new(fh => disk_fh(), filename => 'export.zip', content_type => 'text/plain'))
+        ->header('content-type'), 'text/plain', 'a type you give wins';
+    is get(PAGI::Response::Filehandle->new(fh => disk_fh(), filename => 'export.xyz'))->header('content-type'),
+        'application/octet-stream', 'an extension no one knows: octet-stream';
+};
+
 subtest 'what new refuses, at your line' => sub {
     my $at = qr/ at \Q${\ __FILE__}\E line/;
     like dies { PAGI::Response::Filehandle->new }, qr/\Afh is required: an open filehandle to send$at/, 'no fh';
