@@ -11,7 +11,7 @@ my %REDIRECT = map { $_ => 1 } qw(301 302 303 307 308);
 
 sub prepare {
     my ($self, $args) = @_;
-    my $url = PAGI::Utils::as_string($args->{url}, 'url');
+    my $url = PAGI::Utils::stringified($args->{url}, 'url');
     Carp::croak('url is required: where to send the client')
         unless defined $url && length $url;
     Carp::croak('a redirect has no body: give url, not content') if exists $args->{content};

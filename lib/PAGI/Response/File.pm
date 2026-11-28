@@ -16,13 +16,14 @@ my %OWNED = map { $_ => 1 } qw(content-length content-range etag last-modified);
 # request, in call, so a file replaced on disk is served as it is now.
 sub prepare {
     my ($self, $args) = @_;
-    my $path = PAGI::Utils::as_string($args->{path}, 'path');
+    my $path = PAGI::Utils::stringified($args->{path}, 'path');
     Carp::croak('path is required: the absolute path of the file to send')
         unless defined $path && length $path;
     Carp::croak('path contains a NUL byte') if $path =~ /\0/;
     Carp::croak("path must be absolute: the server opens it, not your working directory (use File::Spec->rel2abs)")
         unless File::Spec->file_name_is_absolute($path);
-    my $filename = PAGI::Utils::as_string($args->{filename}, 'filename');
+    my $filename = $args->{filename};
+    Carp::croak('filename must be a string, not a reference') if ref $filename;
     Carp::croak('filename contains a control character')
         if defined $filename && $filename =~ /[\x00-\x1F\x7F]/;
     for my $header (@{ $args->{headers} // [] }) {

@@ -16,7 +16,8 @@ sub prepare {
     Carp::croak('fh is required: an open filehandle to send') unless defined $fh;
     Carp::croak('fh must be an open filehandle') unless defined Scalar::Util::openhandle($fh);
     Carp::croak('a filehandle response has no content: give fh, not content') if exists $args->{content};
-    my $filename = PAGI::Utils::as_string($args->{filename}, 'filename');
+    my $filename = $args->{filename};
+    Carp::croak('filename must be a string, not a reference') if ref $filename;
     Carp::croak('filename contains a control character')
         if defined $filename && $filename =~ /[\x00-\x1F\x7F]/;
     for my $header (@{ $args->{headers} // [] }) {

@@ -107,8 +107,11 @@ subtest 'what new refuses' => sub {
     like dies { PAGI::Response::File->new(path => []) },
         qr/\Apath must be a string, or an object that stringifies at \Q${\ __FILE__}\E line/,
         'a reference: says what to give, at your line';
+    like dies { PAGI::Response::File->new(path => '/x', filename => bless({}, 'Local::Named')) },
+        qr/\Afilename must be a string, not a reference at \Q${\ __FILE__}\E line/,
+        'an object: a filename is a string';
     like dies { PAGI::Response::File->new(path => '/x', filename => {}) },
-        qr/\Afilename must be a string, or an object that stringifies at \Q${\ __FILE__}\E line/,
+        qr/\Afilename must be a string, not a reference at \Q${\ __FILE__}\E line/,
         'a filename reference too';
     like dies { PAGI::Response::File->new(path => "/srv/a\0b") }, qr/\Apath contains a NUL byte/, 'a NUL byte';
     like dies { PAGI::Response::File->new(path => $report, filename => "a\nb") },

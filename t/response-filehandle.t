@@ -192,7 +192,9 @@ subtest 'what new refuses, at your line' => sub {
     like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), filename => "a\nb") },
         qr/\Afilename contains a control character$at/, 'a filename with a control character';
     like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), filename => []) },
-        qr/\Afilename must be a string, or an object that stringifies$at/, 'a filename reference';
+        qr/\Afilename must be a string, not a reference$at/, 'a filename reference';
+    like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), filename => bless({}, 'Local::Named')) },
+        qr/\Afilename must be a string, not a reference$at/, 'an object: a filename is a string';
     for my $bad (-2, 'x', 1.5, '', "5\n") {
         like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), offset => $bad) },
             qr/\Aoffset must be a whole number of bytes, 0 or more$at/, "offset '$bad'";

@@ -11,13 +11,14 @@ use overload ();
 # runs up @ISA from a subclass, not down, so each calling class is named;
 # add a class here when it calls these (its tests' "at your line" checks
 # fail until it is).
-our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI::Response::Redirect
-    PAGI::Response::Filehandle);
+our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI::Response::Redirect);
 
-# A value as a string: a string as it is, an object that overloads
+# A value stringified: a string as it is, an object that overloads
 # stringification as its string, undef as undef. Any other reference
-# croaks, naming the argument.
-sub as_string {
+# croaks, naming the argument. For a value an object is a reasonable thing
+# to give for (a path, a URL, text); where only a string makes sense, check
+# for a string instead.
+sub stringified {
     my ($value, $name) = @_;
     return undef unless defined $value;
     Carp::croak("$name must be a string, or an object that stringifies")
@@ -75,7 +76,7 @@ PAGI::Utils - Small functions the rest of PAGI::Tools shares
 
     use PAGI::Utils;
 
-    my $path = PAGI::Utils::as_string($args{path}, 'path');
+    my $path = PAGI::Utils::stringified($args{path}, 'path');
 
 =head1 DESCRIPTION
 
@@ -84,9 +85,9 @@ name.
 
 =head1 FUNCTIONS
 
-=head2 as_string
+=head2 stringified
 
-    my $string = PAGI::Utils::as_string($value, $name);
+    my $string = PAGI::Utils::stringified($value, $name);
 
 C<$value> as a string: a string or a number as it is, an object that
 overloads stringification (a L<URI>, a L<Path::Tiny>) as its string, and
@@ -96,9 +97,13 @@ an object that doesn't stringify, dies, naming the argument:
     path must be a string, or an object that stringifies
 
 Interpolating a reference wouldn't die: it would make a string like
-C<HASH(0x7fc1ad00aca8)>, and send that. This is how PAGI::Tools' responses
-check the text, paths and URLs you give them, and the error names your
-line.
+C<HASH(0x7fc1ad00aca8)>, and send that.
+
+It's for values where an object is a reasonable thing to give: PAGI::Tools'
+responses use it for the text, paths and URLs you give them, and the error
+names your line. Where only a string makes sense, a filename say, check for
+a string instead: C<stringified> would let any object that stringifies
+through.
 
 =head2 content_disposition
 

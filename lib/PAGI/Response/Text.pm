@@ -16,7 +16,7 @@ sub prepare_body {
 # stringifies is its string. Any other reference isn't text.
 sub as_text {
     my ($self, $content) = @_;
-    return PAGI::Utils::as_string($content, 'content') // '';
+    return PAGI::Utils::stringified($content, 'content') // '';
 }
 
 # Characters as UTF-8 bytes. A character UTF-8 can't carry (a lone

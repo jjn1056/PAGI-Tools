@@ -9,18 +9,18 @@ package Local::Name {
     sub new { bless {}, shift }
 }
 
-subtest 'as_string: strings, numbers and objects that stringify' => sub {
-    is PAGI::Utils::as_string('hello', 'name'), 'hello', 'a string';
-    is PAGI::Utils::as_string(42, 'name'), '42', 'a number, as a string';
-    is PAGI::Utils::as_string(Local::Name->new, 'name'), 'Ada', 'an object that stringifies: its string';
-    ok !ref PAGI::Utils::as_string(Local::Name->new, 'name'), 'a plain string, not the object';
-    is PAGI::Utils::as_string(undef, 'name'), undef, 'undef stays undef';
+subtest 'stringified: strings, numbers and objects that stringify' => sub {
+    is PAGI::Utils::stringified('hello', 'name'), 'hello', 'a string';
+    is PAGI::Utils::stringified(42, 'name'), '42', 'a number, as a string';
+    is PAGI::Utils::stringified(Local::Name->new, 'name'), 'Ada', 'an object that stringifies: its string';
+    ok !ref PAGI::Utils::stringified(Local::Name->new, 'name'), 'a plain string, not the object';
+    is PAGI::Utils::stringified(undef, 'name'), undef, 'undef stays undef';
 };
 
-subtest 'as_string: any other reference dies, naming the argument' => sub {
+subtest 'stringified: any other reference dies, naming the argument' => sub {
     for my $value ([], {}, sub { 1 }, \'x', bless({}, 'Local::Plain')) {
-        like dies { PAGI::Utils::as_string($value, 'filename') },
-            qr/\Afilename must be a string, or an object that stringifies at \Q${\ __FILE__}\E line/,
+        like dies { PAGI::Utils::stringified($value, 'path') },
+            qr/\Apath must be a string, or an object that stringifies at \Q${\ __FILE__}\E line/,
             ref $value;
     }
 };
