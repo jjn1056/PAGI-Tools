@@ -163,8 +163,9 @@ whole handle, and holds it in memory, before it sends any of it; over
 HTTP/2 it reads and sends a chunk at a time. Either way each read is a
 plain, blocking one, so a slow handle, a pipe waiting on another process
 say, holds up every other request on that server until it answers. So keep
-handles small, and send a file on disk with L<PAGI::Response::File>, which
-the server reads without blocking the other requests.
+handles small, and send a file on disk with L<PAGI::Response::File>: the
+server reads a large one (over 64 KB) off the event loop, and a small one
+with one short read.
 
 It also doesn't move a handle for an C<offset> of 0: a handle you've read
 part of, sent with C<< offset => 0 >>, is sent from where it is, not from
