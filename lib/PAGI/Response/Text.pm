@@ -3,7 +3,6 @@ package PAGI::Response::Text;
 use v5.24;
 use warnings;
 use parent 'PAGI::Response';
-use Carp ();
 use Encode ();
 use PAGI::Utils ();
 
