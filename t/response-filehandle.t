@@ -1,6 +1,7 @@
 use v5.24;
 use warnings;
 use Test2::V0;
+use Future;
 use Future::AsyncAwait;
 use File::Spec;
 use IO::File;
@@ -81,6 +82,50 @@ subtest 'a length past the end of a file: what is there' => sub {
     is [$res->content, $res->header('content-length')], ["\xa9\n", 2], 'and from an offset';
 };
 
+# The Content-Length a response declares, from its headers.
+sub declared_length {
+    my ($response) = @_;
+    my ($length) = map { $_->[1] } grep { $_->[0] eq q{content-length} } @{ $response->headers };
+    return $length;
+}
+
+# The body event send_body sends, captured.
+sub body_event {
+    my ($response) = @_;
+    my $event;
+    $response->send_body(sub { $event = shift; Future->done })->get;
+    return $event;
+}
+
+package Local::TiedReader {
+    sub TIEHANDLE { bless { data => $_[1] }, $_[0] }
+    sub READ { my $self = shift; my $n = length $self->{data}; $_[0] = $self->{data}; $self->{data} = ''; $n }
+    sub EOF  { 1 }
+}
+
+subtest 'a handle with no position to trust: neither offset nor length is sent for it' => sub {
+    open my $pipe, '-|', $^X, '-e', 'print "head\nrest"' or die "no pipe: $!";
+    my $header = <$pipe>;
+    my $response;
+    ok lives { $response = PAGI::Response::Filehandle->new(fh => $pipe) }, 'a pipe read past a line';
+    my $event = body_event($response);
+    ok !exists $event->{offset} && !exists $event->{length}, 'no offset or length: the server reads on from where it is';
+    is declared_length($response), undef, 'and no size';
+    close $pipe;
+
+    local *TIED;
+    tie *TIED, 'Local::TiedReader', 'tied bytes';
+    ok no_warnings { $response = PAGI::Response::Filehandle->new(fh => \*TIED) }, 'a tied handle with no TELL: no warning';
+    $event = body_event($response);
+    ok !exists $event->{offset} && !exists $event->{length}, 'and no offset or length';
+};
+
+subtest 'offset and length go out as numbers' => sub {
+    my $response = PAGI::Response::Filehandle->new(fh => disk_fh(), offset => '002', length => '003');
+    is declared_length($response), '3', 'a Content-Length of 3, not 003';
+    is [@{ body_event($response) }{qw(offset length)}], [2, 3], 'and the event says 2 and 3';
+};
+
 subtest 'an in-memory handle: its bytes, and no Content-Length' => sub {
     my $bytes = "name,city\nZo\xc3\xab,Z\xc3\xbcrich\n";
     open my $fh, '<', \$bytes or die $!;
@@ -139,7 +184,7 @@ subtest 'what new refuses, at your line' => sub {
         qr/\Afilename contains a control character$at/, 'a filename with a control character';
     like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), filename => []) },
         qr/\Afilename must be a string, or an object that stringifies$at/, 'a filename reference';
-    for my $bad (-2, 'x', 1.5, '') {
+    for my $bad (-2, 'x', 1.5, '', "5\n") {
         like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), offset => $bad) },
             qr/\Aoffset must be a whole number of bytes, 0 or more$at/, "offset '$bad'";
         like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), length => $bad) },

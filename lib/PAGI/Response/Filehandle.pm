@@ -28,13 +28,16 @@ sub prepare {
         Carp::croak("$key must be a whole number of bytes, 0 or more")
             if defined $args->{$key} && $args->{$key} !~ /\A[0-9]+\z/;
     }
-    # Where the server starts and how much it reads are always said, when
-    # they can be, so it sends exactly what the Content-Length declares:
-    # the offset you gave, else where the handle is now; and the length you
-    # gave, else what a plain file holds from there, capped at what it holds.
+    # For a plain file, where the server starts and how much it reads are
+    # always said, so it sends exactly what the Content-Length declares: the
+    # offset you gave, else where the handle is now; and the length you gave,
+    # else what the file holds from there, capped at what it holds. Any other
+    # handle, a pipe, a socket, one in memory or tied, goes as you gave it:
+    # where it is can't be trusted to be a place to seek to.
+    my $plain = _plain_file($fh);
     $self->{fh}     = $fh;
-    $self->{offset} = $args->{offset} // _position($fh);
-    $self->{length} = _length($fh, $self->{offset}, $args->{length});
+    $self->{offset} = defined $args->{offset} ? 0 + $args->{offset} : $plain ? tell $fh : undef;
+    $self->{length} = _length($fh, $plain, $self->{offset}, $args->{length});
     $self->SUPER::prepare($args);
 
     push @{ $self->{headers} }, ['content-length', $self->{length}] if defined $self->{length};
@@ -76,21 +79,22 @@ sub send_body {
     });
 }
 
-# Where the handle is now, or undef for one that can't say, a pipe.
-sub _position {
+# Whether the handle is on a plain file: then it has a size, and a place to
+# seek to. A tied handle isn't asked: -f on one warns.
+sub _plain_file {
     my ($fh) = @_;
-    my $position = tell $fh;
-    return $position >= 0 ? $position : undef;
+    return 0 if tied *$fh;
+    return -f $fh ? 1 : 0;
 }
 
 # How many bytes will be sent. For a plain file, what it holds from the
 # offset (never less than none), or the length you gave if that's less.
-# For any other handle, the length you gave, or undef: unknown, for a
-# handle in memory or a pipe.
+# For any other handle, the length you gave, or undef: unknown.
 sub _length {
-    my ($fh, $offset, $length) = @_;
-    return $length unless -f $fh;
-    my $left = (-s _) - ($offset // 0);
+    my ($fh, $plain, $offset, $length) = @_;
+    $length = 0 + $length if defined $length;
+    return $length unless $plain;
+    my $left = (-s $fh) - ($offset // 0);
     $left = 0 if $left < 0;
     return defined $length && $length < $left ? $length : $left;
 }
@@ -160,7 +164,13 @@ HTTP/2 it reads and sends a chunk at a time. Either way each read is a
 plain, blocking one, so a slow handle, a pipe waiting on another process
 say, holds up every other request on that server until it answers. So keep
 handles small, and send a file on disk with L<PAGI::Response::File>, which
-the server reads without either cost.
+the server reads without blocking the other requests.
+
+It also doesn't move a handle for an C<offset> of 0: a handle you've read
+part of, sent with C<< offset => 0 >>, is sent from where it is, not from
+the start, and the response ends short of the size declared. To send a
+handle from the start, seek it there yourself (C<seek $fh, 0, 0>) and give
+no C<offset>.
 
 =head1 CONSTRUCTOR ARGUMENTS
 

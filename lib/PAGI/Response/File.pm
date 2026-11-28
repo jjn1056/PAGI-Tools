@@ -519,9 +519,11 @@ To let it keep a copy for an hour without asking:
 The ETag and Last-Modified both come from the file's modification time, so
 they're the same on every server only if the file's time is: deploy with
 the times kept (C<rsync -t>, or a package). Where they differ, a browser
-moving between servers gets the file again rather than a 304, from any
-server whose copy is newer than the one it has. C<< etag => 0 >> doesn't
-avoid that; it only leaves the browser Last-Modified to ask with.
+moving between servers sends an ETag the next server doesn't have, and gets
+the whole file again rather than a 304, from every server whose time
+differs. With C<< etag => 0 >> it asks with Last-Modified alone, and gets a
+304 from a server whose copy is no newer than the one it has, so only
+servers with a newer copy send it again.
 
 =head2 A temporary file
 
