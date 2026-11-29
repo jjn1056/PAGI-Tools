@@ -154,6 +154,15 @@ type as described under L</content_type>.
 
     my $type = $response->default_content_type;   # 'text/plain; charset=utf-8'
 
+C<text/plain>, with the class's C<charset>.
+
+=head2 charset
+
+    my $charset = $response->charset;   # 'utf-8'
+
+The charset C<encode_text> encodes to: named in the default type, and
+added to a C<text/*> type you give without one.
+
 =head1 SUBCLASSING
 
 =head2 A text format of your own
@@ -178,11 +187,16 @@ text, and Text encodes it:
 
 =head2 Another charset
 
-Text is UTF-8 all the way through: even a subclass that encoded some other
-way would still have C<; charset=utf-8> added to a type given without one.
-For text in another encoding, subclass L<PAGI::Response> instead. It adds no
-charset, so you encode in C<prepare_body> and name the charset in the type; see
-L<PAGI::Response/"Text in another charset">.
+Override C<encode_text> and C<charset> together, so the bytes and the type
+agree: the charset is named in the default type, and added to a C<text/*>
+type given without one.
+
+    package Latin1 {
+        use parent 'PAGI::Response::Text';
+        use Encode ();
+        sub charset { 'iso-8859-1' }
+        sub encode_text ($self, $text) { Encode::encode('iso-8859-1', $text, Encode::FB_CROAK) }
+    }
 
 =head1 SEE ALSO
 

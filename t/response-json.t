@@ -135,7 +135,7 @@ subtest 'booleans are data' => sub {
 {
     package Local::SortedJSON;
     use parent -norequire, 'PAGI::Response::JSON';
-    sub json_encoder { return JSON::MaybeXS->new(utf8 => 1, canonical => 1) }
+    sub json_encoder { return JSON::MaybeXS->new(utf8 => 1, allow_nonref => 1, canonical => 1) }
 }
 
 subtest 'json_encoder: the encoder the body is made with, a subclass gives its own' => sub {

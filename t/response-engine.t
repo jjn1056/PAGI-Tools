@@ -1,0 +1,249 @@
+use v5.24;
+use warnings;
+use utf8;
+use Test2::V0;
+use Encode ();
+use Future;
+use Future::AsyncAwait;
+use Test::TempDir::Tiny;
+
+use PAGI::Response;
+use PAGI::Response::File;
+use PAGI::Response::Filehandle;
+use PAGI::Response::HTML;
+use PAGI::Response::JSON;
+use PAGI::Response::NDJSON;
+use PAGI::Response::Redirect;
+use PAGI::Response::Stream;
+use PAGI::Response::Text;
+use PAGI::Test::Client;
+use PAGI::Test::ConnectionState;
+
+my $dir  = tempdir();
+my $path = "$dir/hundred.txt";
+{ open my $out, '>:raw', $path or die "can't write $path: $!"; print {$out} 'x' x 100; close $out }
+
+# Calls a response with a $send that records; returns call's Future and the events.
+sub recorded {
+    my ($response, %scope) = @_;
+    my @sent;
+    my $call = $response->call({ type => 'http', method => 'GET', headers => [], 'pagi.connection' => PAGI::Test::ConnectionState->new, %scope },
+        sub { Future->new }, sub { push @sent, $_[0]; Future->done });
+    return ($call, \@sent);
+}
+
+# One of every class, built by the class given.
+my %BUILD = (
+    'PAGI::Response'             => sub { $_[0]->new(content => 'abc') },
+    'PAGI::Response::Text'       => sub { $_[0]->new(content => 'abc') },
+    'PAGI::Response::HTML'       => sub { $_[0]->new(content => '<p>abc</p>') },
+    'PAGI::Response::JSON'       => sub { $_[0]->new(content => { a => 1 }) },
+    'PAGI::Response::Redirect'   => sub { $_[0]->new(url => '/there') },
+    'PAGI::Response::File'       => sub { $_[0]->new(path => $path) },
+    'PAGI::Response::Filehandle' => sub { open my $fh, '<:raw', $path or die $!; $_[0]->new(fh => $fh) },
+    'PAGI::Response::Stream'     => sub { $_[0]->new(body => async sub { await $_[0]->write('abc') }) },
+    'PAGI::Response::NDJSON'     => sub { $_[0]->new(body => async sub { await $_[0]->write_item({ a => 1 }) }) },
+);
+
+# A subclass of each, with its hooks counted and a header only a request can tell.
+my %hooked;
+for my $class (sort keys %BUILD) {
+    (my $name = $class) =~ s/\APAGI::Response(?:::)?/Local::Hooked::/;
+    no strict 'refs';
+    @{"${name}::ISA"} = ($class);
+    *{"${name}::send_start"} = sub { my ($self, @args) = @_; $hooked{$class}{send_start}++; return $self->$_(@args) for $class->can('send_start') };
+    *{"${name}::start"} = sub {
+        my ($self, $head, $scope) = @_;
+        $hooked{$class}{start}++;
+        $head->add('x-method', $scope->{method});
+        return $self->$_($head, $scope) for $class->can('start');
+    };
+    $BUILD{$name} = $BUILD{$class};
+}
+
+subtest 'one override of send_start, or of start, fires on every class' => sub {
+    for my $class (sort grep { !/Hooked/ } keys %BUILD) {
+        (my $hooked = $class) =~ s/\APAGI::Response(?:::)?/Local::Hooked::/;
+        my ($call, $sent) = recorded($BUILD{$hooked}->($hooked));
+        ok $call->is_done, "$class: served" or diag $call->failure;
+        is $hooked{$class}, { send_start => 1, start => 1 }, "$class: each hook ran once";
+        is $sent->[0]{type}, 'http.response.start', "$class: the start first";
+        is [map { $_->[1] } grep { $_->[0] eq 'x-method' } @{ $sent->[0]{headers} }], ['GET'], "$class: the header start added to the head is sent";
+        is scalar(grep { $_->{type} eq 'http.response.start' } @$sent), 1, "$class: one start";
+    }
+    for my $request ([304 => 'if-none-match', '*'], [206 => 'range', 'bytes=0-9'], [416 => 'range', 'bytes=500-']) {
+        my ($status, @header) = @$request;
+        %hooked = ();
+        my ($call, $sent) = recorded($BUILD{'Local::Hooked::File'}->('Local::Hooked::File'), headers => [\@header]);
+        is [$sent->[0]{status}, $hooked{'PAGI::Response::File'}{send_start}], [$status, 1], "File's $status goes through send_start too";
+    }
+};
+
+subtest 'File through the engine: the head adjusted, one file event or none' => sub {
+    my $file = PAGI::Response::File->new(path => $path, etag => 0, headers => [['Last-Modified', 'Mon, 01 Jan 2024 00:00:00 GMT']]);
+    my @mine = (['last-modified', 'Mon, 01 Jan 2024 00:00:00 GMT'], ['content-type', 'text/plain']);
+    my $empty = { type => 'http.response.body', body => '', more => 0 };
+    my (undef, $sent) = recorded($file);
+    is $sent, [{ type => 'http.response.start', status => 200, headers => [@mine, ['content-length', 100], ['accept-ranges', 'bytes']] },
+        { type => 'http.response.body', file => $path }], '200: the length and Accept-Ranges added, then the file';
+    (undef, $sent) = recorded($file, headers => [['if-modified-since', 'Mon, 01 Jan 2024 00:00:00 GMT']]);
+    is $sent, [{ type => 'http.response.start', status => 304, headers => [@mine] }, $empty], '304: the status changed, and an empty body, not the file';
+    (undef, $sent) = recorded($file, headers => [['range', 'bytes=10-19']]);
+    is $sent, [{ type => 'http.response.start', status => 206,
+            headers => [@mine, ['content-length', 10], ['content-range', 'bytes 10-19/100'], ['accept-ranges', 'bytes']] },
+        { type => 'http.response.body', file => $path, offset => 10, length => 10 }], '206: the range, and that part of the file';
+    (undef, $sent) = recorded($file, headers => [['range', 'bytes=500-']]);
+    is $sent, [{ type => 'http.response.start', status => 416,
+            headers => [@mine, ['content-range', 'bytes */100'], ['content-length', 0], ['accept-ranges', 'bytes']] }, $empty],
+        '416: the range it could not serve, and an empty body';
+    is $file->headers, [@mine], 'and the response is as it was built';
+    my ($call) = recorded(PAGI::Response::File->new(path => "$dir/nope.txt"));
+    like scalar $call->failure, qr/\Acan't serve /, 'a file that is not there: call fails, before anything is sent';
+};
+
+subtest 'Stream through the engine: the start goes with the first write' => sub {
+    my (@sent, $gate);
+    my $send = sub { push @sent, $_[0]; Future->done };
+    my $call = PAGI::Response::Stream->new(has_trailers => 1, body => async sub {
+        my ($writer) = @_;
+        await($gate = Future->new);
+        await $writer->write('a');
+        return [['x-sum', 1]];
+    })->call({ type => 'http', method => 'GET', 'pagi.connection' => PAGI::Test::ConnectionState->new }, sub { Future->new }, $send);
+    is \@sent, [], 'nothing is sent before the body writes';
+    $gate->done;
+    is [map { $_->{type} } @sent], [qw(http.response.start http.response.body http.response.body http.response.trailers)],
+        'the first write: the start, then the chunk; then the end and the trailers';
+    is $sent[0]{trailers}, 1, 'the start declares the trailers';
+
+    my ($failed, $sent) = recorded(PAGI::Response::Stream->new(body => async sub { die "no rows\n" }));
+    is [$failed->failure, scalar @$sent], ["no rows\n", 0], 'a body that dies before it writes: call fails, and nothing was sent';
+    ($failed, $sent) = recorded(PAGI::Response::Stream->new(body => async sub { await $_[0]->write('a'); die "lost\n" }));
+    is [$failed->failure, map { $_->{type} } @$sent], ["lost\n", 'http.response.start', 'http.response.body'],
+        'one that dies after a write: the start and the chunk went, and no end';
+    my ($empty, $events) = recorded(PAGI::Response::Stream->new(body => async sub { }));
+    is [map { $_->{type} } @$events], ['http.response.start', 'http.response.body'], 'a body that writes nothing: the start and the end';
+};
+
+{
+    package Local::Does;    # a response that is only a start: new(does => sub ($head, $scope) { ... })
+    use parent -norequire, 'PAGI::Response';
+    sub prepare { my ($self, $args) = @_; $self->{does} = $args->{does}; return $self->SUPER::prepare($args) }
+    sub start { my ($self, @args) = @_; return $self->{does}->(@args) }
+}
+
+subtest 'start: what it returns sends the body; the response sends the start' => sub {
+    my $empty = { type => 'http.response.body', body => '', more => 0 };
+    my ($call, $sent) = recorded(Local::Does->new(status => 201, does => sub { return undef }));
+    is $sent, [{ type => 'http.response.start', status => 201, headers => [['content-length', 0]] }, $empty], 'undef: the start, and an empty body';
+    ($call, $sent) = recorded(Local::Does->new(does => sub { return sub { Future->done } }));
+    is [map { $_->{type} } @$sent], ['http.response.start', 'http.response.body'], 'a sender that sends nothing: the same';
+    ($call, $sent) = recorded(Local::Does->new(does => sub { return sub { die "no rows\n" } }));
+    is [$call->failure, scalar @$sent], ["no rows\n", 0], 'a sender that dies before it sends: call fails, and nothing was sent';
+    ($call, $sent) = recorded(Local::Does->new(does => sub {
+        return async sub {
+            my ($send) = @_;
+            await $send->({ type => 'http.response.body', body => 'a', more => 1 });
+            await $send->({ type => 'http.response.body', body => 'b', more => 0 });
+        };
+    }));
+    is [map { $_->{body} // 'start' } @$sent], ['start', 'a', 'b'], 'the start goes once, before the first body event';
+
+    my (@sent, @futures);
+    my $slow = sub { push @sent, $_[0]; push @futures, Future->new; $futures[-1] };
+    $call = Local::Does->new(does => sub {
+        return sub { my ($send) = @_; Future->needs_all(map { $send->({ type => 'http.response.body', body => $_, more => $_ ne 'c' }) } qw(a b c)) };
+    })->call({ type => 'http', method => 'GET' }, sub { Future->new }, $slow);
+    is [map { $_->{type} } @sent], ['http.response.start'], 'body events made while the start is being sent wait for it';
+    $futures[0]->done;
+    is [map { $_->{body} // 'start' } @sent], ['start', 'a', 'b', 'c'], 'then go out in the order made';
+    (@sent, @futures) = ();
+    $call = PAGI::Response::Text->new(content => 'hi')->call({ type => 'http', method => 'GET' }, sub { Future->new }, $slow);
+    $futures[0]->cancel;
+    ok $call->is_failed, 'a start cancelled by someone else fails call, rather than leaving it waiting';
+    is scalar @sent, 1, 'and no body event is sent';
+};
+
+{
+    package Local::Tagged;    # JSON with an ETag of its content, and a 304 for a client that has it
+    use parent -norequire, 'PAGI::Response::JSON';
+    use Digest::MD5 ();
+    sub start {
+        my ($self, $head, $scope) = @_;
+        my $etag = '"' . Digest::MD5::md5_hex($self->body) . '"';
+        $head->add('etag', $etag);
+        my ($theirs) = map { $_->[1] } grep { $_->[0] eq 'if-none-match' } @{ $scope->{headers} };
+        return $self->SUPER::start($head, $scope) unless defined $theirs && $theirs eq $etag;
+        $head->status(304);
+        $head->remove('content-length');
+        return undef;
+    }
+}
+
+subtest 'a format that answers conditional requests needs no raw events' => sub {
+    my $response = Local::Tagged->new(content => { a => 1 });
+    my $first = PAGI::Test::Client->new(app => $response)->get('/');
+    is [$first->status, $first->content], [200, '{"a":1}'], 'the JSON, with its ETag';
+    my $again = PAGI::Test::Client->new(app => $response)->get('/', headers => { 'if-none-match' => $first->header('etag') });
+    is [$again->status, $again->content, $again->header('etag')], [304, '', $first->header('etag')], 'a 304 for a client that has it';
+};
+
+{
+    package Local::Latin1;
+    use parent -norequire, 'PAGI::Response::Text';
+    sub charset { return 'iso-8859-1' }
+    sub encode_text { my ($self, $text) = @_; return Encode::encode('iso-8859-1', $text, Encode::FB_CROAK) }
+}
+
+subtest 'charset: the one a Text subclass encodes to is the one named' => sub {
+    my $res = PAGI::Test::Client->new(app => Local::Latin1->new(content => "Grüße"))->get('/');
+    is [$res->header('content-type'), $res->content], ['text/plain; charset=iso-8859-1', "Gr\xFC\xDFe"], 'its default type, and its bytes';
+    is(Local::Latin1->new(content => 'x', content_type => 'text/csv')->content_type, 'text/csv; charset=iso-8859-1',
+        'a text type you give is labelled with its charset, not utf-8');
+    is(Local::Latin1->new(content => 'x', content_type => 'text/csv; charset=utf-16')->content_type, 'text/csv; charset=utf-16',
+        'one that names a charset is as given');
+    is(PAGI::Response::Text->new(content => 'x', content_type => 'text/csv')->content_type, 'text/csv; charset=utf-8', 'Text itself: utf-8');
+    is [PAGI::Response::Text->default_content_type, PAGI::Response::HTML->default_content_type, PAGI::Response::Text->charset],
+        ['text/plain; charset=utf-8', 'text/html; charset=utf-8', 'utf-8'], 'the defaults are as they were';
+};
+
+subtest 'filename and inline: any response is a download' => sub {
+    my $at = qr/ at \Q${\ __FILE__}\E line/;
+    is(PAGI::Response::JSON->new(content => { a => 1 }, filename => 'export.json')->headers,
+        [['content-length', 7], ['content-type', 'application/json'], ['content-disposition', 'attachment; filename="export.json"']], 'JSON');
+    is(PAGI::Response::Text->new(content => 'x', content_type => 'text/csv', filename => "r\x{e9}sum\x{e9}.csv")->headers,
+        [['content-length', 1], ['content-type', 'text/csv; charset=utf-8'], ['content-disposition', "attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.csv"]],
+        'text, under a name that is not ASCII');
+    is(PAGI::Response::Text->new(content => 'x', filename => 'notes.csv')->content_type, 'text/plain; charset=utf-8',
+        "a format's own type is not the filename's to change");
+    is(PAGI::Response->new(content => '%PDF', filename => 'a.pdf')->headers,
+        [['content-length', 4], ['content-type', 'application/pdf'], ['content-disposition', 'attachment; filename="a.pdf"']],
+        'the base has no type of its own: the filename names one');
+    is(PAGI::Response->new(content => 'x', inline => 1)->headers, [['content-length', 1], ['content-disposition', 'inline']], 'inline, without a name');
+    is(PAGI::Response->new(content => 'x', filename => 'a.txt', headers => [['Content-Disposition', 'inline']])->headers,
+        [['content-disposition', 'inline'], ['content-length', 1], ['content-type', 'text/plain']], 'a Content-Disposition you give is the one sent');
+    is(PAGI::Response::Stream->new(body => sub { }, content_type => 'text/plain', filename => 'log.txt')->headers,
+        [['content-type', 'text/plain'], ['content-disposition', 'attachment; filename="log.txt"']], 'a stream');
+    is(PAGI::Response->new(content => 'x')->headers, [['content-length', 1]], 'none unless asked for');
+    like dies { PAGI::Response::Text->new(content => 'x', filename => "a\nb") }, qr/\Afilename contains a control character$at/,
+        'a control character is refused, at your line';
+    like dies { PAGI::Response::JSON->new(content => 1, filename => ['a']) }, qr/\Afilename must be a string, not a reference$at/, 'and a reference';
+};
+
+{
+    package Local::Traced;
+    use parent -norequire, 'PAGI::Response::Text';
+    sub own_headers { my ($self, $args, %prepared) = @_; return (['x-status', $prepared{status}], ['x-trace', $args->{trace}]) }
+}
+
+subtest "own_headers: a class's own, where you gave none" => sub {
+    is(Local::Traced->new(content => 'x', status => 201, trace => 't1', filename => 'a.txt')->headers,
+        [['content-length', 1], ['content-type', 'text/plain; charset=utf-8'], ['x-status', 201], ['x-trace', 't1'],
+         ['content-disposition', 'attachment; filename="a.txt"']], 'after the length and the type, before the Content-Disposition');
+    is(Local::Traced->new(content => 'x', trace => 't1', headers => [['X-Trace', 'mine']])->headers,
+        [['x-trace', 'mine'], ['content-length', 1], ['content-type', 'text/plain; charset=utf-8'], ['x-status', 200]], 'yours is the one sent');
+    is(PAGI::Response::Redirect->new(url => '/a b')->headers, [['content-length', 0], ['location', '/a%20b']], "Redirect's Location is one");
+    is [PAGI::Response->own_headers], [], 'the base has none';
+};
+
+done_testing;

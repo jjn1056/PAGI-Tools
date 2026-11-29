@@ -12,8 +12,8 @@ sub _new {
     return bless { %args, on_close => [] }, $class;
 }
 
-# One body chunk. The first sends the start before it; an empty one sends
-# nothing, not even the start.
+# One body chunk. An empty one sends nothing, so not the start either: the
+# response sends that before the first event.
 async sub write {
     my ($self, $bytes) = @_;
     return unless defined $bytes && length $bytes;
@@ -57,7 +57,7 @@ sub connection { return $_[0]{connection} }
 # How the stream ended: finished, disconnected or failed; undef while it runs.
 sub outcome { return $_[0]{outcome} }
 
-# The end: the start if nothing sent it, the last body event, then the
+# The end: the last body event, then the
 # trailers if the response declared them (none given is an empty list).
 async sub _end {
     my ($self, $trailers) = @_;
@@ -120,7 +120,7 @@ A write whose Future nobody keeps is lost: Perl drops it unsent, with a
 
     await $writer->write($bytes);
 
-One chunk of the body. The first sends the start before it. An empty or
+One chunk of the body. The response sends the start before the first. An empty or
 undefined chunk sends nothing, not even the start. Once the client has gone,
 the server sends nothing, and the stream cancels the body at the write
 (L<PAGI::Response::Stream/DESCRIPTION>).

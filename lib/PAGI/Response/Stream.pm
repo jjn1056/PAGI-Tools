@@ -193,11 +193,13 @@ stream's length isn't known. One you give is sent as given.
 
 =head1 METHODS
 
-=head2 call
+=head2 start
 
-    await $response->call($scope, $receive, $send);
+    my $sender = $response->start($head, $scope);
 
-Runs the body with a new writer, then sends the end. A client that left
+L<PAGI::Response/start>, for a stream; C<call> is L<PAGI::Response>'s. What
+it returns runs the body with a new writer, then sends the end. The start
+goes with the first write, or with the end. A client that left
 before C<call> began: the body never runs and nothing is sent. A body that
 dies: C<call> dies with its error, unchanged, and no end goes. Either way,
 C<on_close> callbacks run before C<call> returns or dies. If you cancel

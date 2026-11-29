@@ -99,7 +99,7 @@ L<PAGI::Response::JSON/json_encoder>:
         use v5.40;
         use parent 'PAGI::Response::NDJSON';
         use JSON::MaybeXS ();
-        sub json_encoder ($self) { JSON::MaybeXS->new(utf8 => 1, canonical => 1) }
+        sub json_encoder ($self) { JSON::MaybeXS->new(utf8 => 1, allow_nonref => 1, canonical => 1) }
     }
 
 =head2 default_content_type

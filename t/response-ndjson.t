@@ -30,7 +30,7 @@ sub writes {
 {
     package Local::Sorted;
     use parent -norequire, 'PAGI::Response::NDJSON';
-    sub json_encoder { return JSON::MaybeXS->new(utf8 => 1, canonical => 1) }
+    sub json_encoder { return JSON::MaybeXS->new(utf8 => 1, allow_nonref => 1, canonical => 1) }
 }
 
 subtest 'one JSON value a line' => sub {
@@ -88,8 +88,8 @@ subtest 'encode_json: the hook each item is encoded through' => sub {
 };
 
 subtest 'json_encoder: a subclass picks its settings' => sub {
-    my $res = get(Local::Sorted->new(body => writes({ b => 2, a => 1 })));
-    is $res->content, qq({"a":1,"b":2}\n), 'canonical key order from the override';
+    my $res = get(Local::Sorted->new(body => writes({ b => 2, a => 1 }, q{plain})));
+    is $res->content, qq({"a":1,"b":2}\n"plain"\n), q{canonical key order from the override, and an item that is not a reference};
 };
 
 done_testing;

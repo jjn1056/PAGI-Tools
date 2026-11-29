@@ -309,8 +309,8 @@ True (the default) to send C<Accept-Ranges: bytes>.
 =head2 prepare
 
 Checks the configuration, as described under L</CONSTRUCTOR ARGUMENTS>, then
-does L<PAGI::Response>'s steps and adds the Content-Disposition. A subclass
-with arguments of its own extends this.
+does L<PAGI::Response>'s steps. A subclass with arguments of its own
+extends this.
 
 =head2 prepare_status
 
@@ -325,12 +325,14 @@ C<undef>: there's no body to buffer, since the server reads the file.
 The type you gave, else the one the filename's extension names, else the
 path's, else C<application/octet-stream>.
 
-=head2 call
+=head2 start
 
-    await $response->call($scope, $receive, $send);
+    my $sender = $response->start($head, $scope);
 
-Looks at the file, then sends the start, with the file's Content-Length,
-ETag and Last-Modified, and the file. A HEAD request gets the same headers;
+L<PAGI::Response/start>, for a file: looks at the file, adds its
+Content-Length, ETag and Last-Modified to the head where you gave none,
+changes the status for a 304, 206 or 416, and returns what sends the one
+file event, or C<undef> when no body goes. C<call> is L<PAGI::Response>'s. A HEAD request gets the same headers;
 the server sends no body.
 
 =head1 CONDITIONAL REQUESTS

@@ -232,8 +232,12 @@ size to send, and the body goes without one, chunked on HTTP/1.1.
 
 =head2 prepare
 
-Checks the handle, does L<PAGI::Response>'s steps, then adds
-the Content-Length, when it's known, and the Content-Disposition.
+Checks the handle and works out the slice, then does L<PAGI::Response>'s
+steps.
+
+=head2 own_headers
+
+The Content-Length, when it's known; one you gave is sent instead.
 
 =head2 prepare_status
 

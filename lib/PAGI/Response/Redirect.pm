@@ -157,8 +157,11 @@ login can carry the session.
 
 =head2 prepare
 
-Checks C<url>, does L<PAGI::Response>'s steps, then adds the
-Location.
+Checks C<url>, then does L<PAGI::Response>'s steps.
+
+=head2 own_headers
+
+The Location, made from C<url>; one you gave is sent instead.
 
 =head2 prepare_status
 

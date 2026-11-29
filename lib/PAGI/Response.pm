@@ -363,8 +363,18 @@ the one sent.
 =item content_type
 
 The Content-Type, when C<headers> has none. Defaults to the class's
-C<default_content_type>, which is none here, on every status. One you give
-is sent as given: no charset is added, and C<undef> sends none.
+C<default_content_type>, which is none here, on every status; a class with
+none takes the type C<filename>'s extension names. One you give is sent as
+given: no charset is added, and C<undef> sends none.
+
+=item filename, inline
+
+C<filename> is the name a browser saves the response under: sends
+C<Content-Disposition: attachment; filename="...">, or
+C<filename*=UTF-8''...> for a name that isn't printable ASCII (RFC 6266,
+RFC 8187). C<inline> sends C<Content-Disposition: inline>, with the
+filename if you gave one. A Content-Disposition in C<headers> is sent
+instead. They work on every response class.
 
 =back
 
@@ -475,9 +485,15 @@ them the same:
     await $response->call($scope, $receive, $send);
 
 The response as a PAGI application; C<to_app> returns a code reference that
-calls it. It sends the start (C<send_start>), then, once the start's send
-has succeeded, the body as one event, the last (C<send_body>). On a 204 or 304 the body is
-sent as it is, and the server discards it.
+calls it. It builds a L<PAGI::Response::Head> for this request, the status
+and a copy of C<headers>, and asks C<start> for what sends the body. The
+start is sent from the head (C<send_start>) just before the first body
+event, and the body follows once the start's send has succeeded: here as
+one event, the last (C<send_body>). When there is nothing to send the
+body, or it sent no event, the start goes with an empty body. On a 204 or
+304 the body is sent as it is, and the server discards it.
+
+Every class is served this way: none overrides C<call>.
 
 It awaits each send, as any application does: it fails with a send's error
 when one fails (no body is sent if the start failed), and is done once the
@@ -489,21 +505,50 @@ being done means the response was handed to the server, not that the client
 has it. Whether the client is still there is the connection's to say
 (C<< $scope->{'pagi.connection'} >>; see L<PAGI::Spec::Www>).
 
+=head2 start
+
+    my $sender = $response->start($head, $scope);
+
+What this request gets. C<$head> is its L<PAGI::Response::Head>: the
+status, a copy of C<headers> (so changing it changes only this request),
+and whether trailers follow. C<start> may adjust it, adding what only a
+request can tell or changing the status, and returns code that sends the
+body events, given a C<$send> and returning a Future; or C<undef> when
+there is no body to send. It never sends the start: C<call> does, before
+the first body event.
+
+Here it leaves the head as it was built and returns code that calls
+C<send_body>. L<PAGI::Response::File> overrides it (a file's length and
+validators, 304, 206, 416) and so does L<PAGI::Response::Stream> (the body
+run with a writer). A format that answers conditional requests does the
+same:
+
+    sub start ($self, $head, $scope) {
+        $head->add('etag', $self->etag);
+        return $self->SUPER::start($head, $scope) unless $self->client_has_it($scope);
+        $head->status(304);
+        $head->remove('content-length');
+        return undef;
+    }
+
 =head2 send_start
 
-    await $response->send_start($send);
+    await $response->send_start($send, $head);
 
-The start: the status, a copy of C<headers> (so a middleware that changes
-it changes only that request), and, if C<has_trailers>, that trailers
-follow. It returns the send's Future.
+Sends the start, from this request's head. Every start a response sends
+goes through here, once, whatever the class and whatever the status
+C<start> left in the head. It returns the send's Future.
 
 =head2 send_body
 
     await $response->send_body($send);
 
-The body as one event, the last. It returns the send's Future. A subclass
-that wants to do something around the body's send, log it or time it say,
-wraps this:
+The body of a response that has it in hand, as one event, the last. It
+returns the send's Future. It is what C<start> returns here, so it sends
+the body of every class that doesn't override C<start>; a file and a
+stream have no body in hand, and don't call it. The start goes just
+before its event. A subclass that wants to do something around the body's
+send, log it or time it say, wraps this:
 
     sub send_body ($self, $send) {
         my $started = time;
@@ -552,8 +597,9 @@ or use L<PAGI::Response::Text>.
     my $type = $response->prepare_content_type($args, status => $status, body => $body);
 
 The C<content_type> you gave, C<undef> included; else the class's
-C<default_content_type>, on every status. The status and body are given
-for a subclass that decides from them.
+C<default_content_type>, on every status; else the type C<filename>'s
+extension names. The status and body are given for a subclass that decides
+from them.
 
 =head2 prepare_headers
 
@@ -564,7 +610,19 @@ The headers the start sends, worked out once from what the other steps
 prepared: your C<headers>, copied, with each name lowercased (ASCII
 letters only), then the Content-Length unless you gave one (none without a
 body, or on 204 and 304, which have no body), then the Content-Type unless
+you gave one, then the class's C<own_headers> where you gave none of that
+name, then the Content-Disposition from C<filename> and C<inline>, unless
 you gave one.
+
+=head2 own_headers
+
+    sub own_headers ($self, $args, %prepared) { return (['location', $url]) }
+
+The headers the class works out for itself when the response is built, as
+C<[name, value]> pairs with lowercase names: C<prepare_headers> adds each
+where you gave none of its name, so yours is the one sent. None here.
+L<PAGI::Response::Redirect>'s Location and
+L<PAGI::Response::Filehandle>'s Content-Length are added this way.
 
 =head2 default_content_type
 

@@ -30,7 +30,7 @@ package People {
 package Sorted::NDJSON {
     use parent -norequire, 'PAGI::Response::NDJSON';
     use JSON::MaybeXS ();
-    sub json_encoder ($self) { return JSON::MaybeXS->new(utf8 => 1, canonical => 1) }
+    sub json_encoder ($self) { return JSON::MaybeXS->new(utf8 => 1, allow_nonref => 1, canonical => 1) }
 }
 
 sub people_from ($class) {
