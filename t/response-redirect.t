@@ -60,8 +60,8 @@ subtest 'what new refuses' => sub {
         like dies { PAGI::Response::Redirect->new(url => '/x', status => $status) },
             qr/\Astatus $status isn't a redirect: use 301, 302, 303, 307 or 308/, "status $status";
     }
-    like dies { PAGI::Response::Redirect->new(url => '/x', headers => [['Location', '/y']]) },
-        qr/\ARedirect sets location itself, from url/, 'a Location header';
+    my $res = get(PAGI::Response::Redirect->new(url => '/x', headers => [['Location', '/y']]));
+    is $res->header_all('location'), ['/y'], 'a Location you give is the one sent, not one from url';
 };
 
 subtest 'every redirect status, and only those' => sub {

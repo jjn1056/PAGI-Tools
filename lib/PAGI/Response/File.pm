@@ -9,9 +9,6 @@ use File::Spec;
 use Future::AsyncAwait;
 use PAGI::Utils ();
 
-# The headers that describe the file, which File works out per request.
-my %OWNED = map { $_ => 1 } qw(content-length content-range etag last-modified);
-
 # The configuration, checked here, once; the file itself is looked at per
 # request, in call, so a file replaced on disk is served as it is now.
 sub prepare {
@@ -26,10 +23,6 @@ sub prepare {
     Carp::croak('filename must be a string, not a reference') if ref $filename;
     Carp::croak('filename contains a control character')
         if defined $filename && $filename =~ /[\x00-\x1F\x7F]/;
-    for my $header (@{ $args->{headers} // [] }) {
-        (my $name = $header->[0]) =~ tr/A-Z/a-z/;
-        Carp::croak("File sets $name itself, from the file it sends") if $OWNED{$name};
-    }
     $self->{path}     = $path;
     $self->{filename} = $filename;
     $self->{etag}     = $args->{etag}   // 1;
@@ -73,20 +66,30 @@ async sub call {
     my @stat = stat $path or Carp::croak("can't serve $path: $!");
     Carp::croak("can't serve $path: not a regular file") unless -f _;
     Carp::croak("can't serve $path: not readable") unless -r _;
-    my $size          = $stat[7];
-    my $etag          = $self->{etag} ? _etag(@stat) : undef;
-    my $last_modified = PAGI::Response::_date($stat[9]);
-    my @headers       = map { [@$_] } @{ $self->headers };
-    my @validators    = ((defined $etag ? ['etag', $etag] : ()), ['last-modified', $last_modified]);
-    my @accept        = $self->{ranges} ? ['accept-ranges', 'bytes'] : ();
+    my $size    = $stat[7];
+    my @headers = map { [@$_] } @{ $self->headers };
 
-    if ($self->_not_modified($scope, $etag, $stat[9])) {
+    # A header you gave is the one sent; File adds only what you didn't, and
+    # compares conditional requests against what's sent, yours or its own.
+    # Your own Content-Length or Content-Range turns ranges off: File won't
+    # send a part under a length or range it didn't make.
+    my %given         = map { $_->[0] => $_->[1] } @headers;
+    my $etag          = exists $given{etag} ? $given{etag} : $self->{etag} ? _etag(@stat) : undef;
+    my $last_modified = $given{'last-modified'} // PAGI::Response::_date($stat[9]);
+    my $mtime         = exists $given{'last-modified'} ? _parse_http_date($last_modified) : $stat[9];
+    my $ranges        = $self->{ranges} && !exists $given{'content-length'} && !exists $given{'content-range'};
+    my @validators    = ((defined $etag && !exists $given{etag} ? ['etag', $etag] : ()),
+                         (exists $given{'last-modified'} ? () : ['last-modified', $last_modified]));
+    my @accept        = $ranges && !exists $given{'accept-ranges'} ? ['accept-ranges', 'bytes'] : ();
+    my @length        = exists $given{'content-length'} ? () : ['content-length', $size];
+
+    if ($self->_not_modified($scope, $etag, $mtime)) {
         await $send->({ type => 'http.response.start', status => 304, headers => [@headers, @validators] });
         await $send->({ type => 'http.response.body', body => '', more => 0 });
         return;
     }
 
-    my @range = $self->_requested_range($scope, $size, $etag, $last_modified);
+    my @range = $ranges ? $self->_requested_range($scope, $size, $etag, $last_modified) : ();
     if (@range == 1) {    # unsatisfiable
         await $send->({ type => 'http.response.start', status => 416,
             headers => [@headers, ['content-range', "bytes */$size"], ['content-length', 0], @accept, @validators] });
@@ -102,7 +105,7 @@ async sub call {
         return;
     }
     await $send->({ type => 'http.response.start', status => $self->status,
-        headers => [@headers, ['content-length', $size], @accept, @validators] });
+        headers => [@headers, @length, @accept, @validators] });
     await $send->({ type => 'http.response.body', file => $path });
     return;
 }
@@ -137,7 +140,7 @@ sub _not_modified {
         return scalar grep { _opaque_tag($_) eq $opaque } split /\s*,\s*/, $if_none_match;
     }
     my $since = _parse_http_date(_request_header($scope, 'if-modified-since'));
-    return defined $since && $mtime <= $since;
+    return defined $since && defined $mtime && $mtime <= $since;
 }
 
 # An entity-tag without its weakness, for the weak comparison.
@@ -289,10 +292,18 @@ not a status with no body (1xx, 204, 205, 304).
 
 =item headers
 
-As L<PAGI::Response>'s, except Content-Length, Content-Range, ETag and
-Last-Modified, which describe the file and which File sets itself: giving
-one dies. A Content-Disposition you give is the one sent, in place of the
+As L<PAGI::Response>'s: a header you give is the one sent. File adds the ones
+that describe the file, Content-Length, ETag, Last-Modified and
+Accept-Ranges, only where you didn't give them, as Starlette's
+FileResponse does. A Content-Disposition you give is sent in place of the
 one C<filename> and C<inline> would make.
+
+An ETag or Last-Modified of yours is what conditional requests are compared
+against, so your own, a digest of the content say, works end to end. A
+Content-Length or Content-Range of yours turns ranges off for the response:
+File won't send part of the file under a length or range it didn't work
+out. Yours have to be right: a Content-Length that isn't the file's ends the
+response broken.
 
 =item etag
 
@@ -346,7 +357,7 @@ unchanged (RFC 9110 13):
 
 =item *
 
-C<If-None-Match> with the file's ETag, as given or weak (C<W/"...">), or in a
+C<If-None-Match> with the ETag sent, File's or yours, as given or weak (C<W/"...">), or in a
 list, or C<*>: 304.
 
 =item *
@@ -399,8 +410,8 @@ the whole file, so it never stitches together parts of two versions.
 
 =back
 
-Ranges are for a GET of a 200: a HEAD, another status, or
-C<< ranges => 0 >> gets the whole file.
+Ranges are for a GET of a 200: a HEAD, another status, C<< ranges => 0 >>, or
+a Content-Length or Content-Range you gave gets the whole file.
 
 =head1 COOKBOOK
 

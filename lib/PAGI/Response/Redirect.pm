@@ -15,12 +15,10 @@ sub prepare {
     Carp::croak('url is required: where to send the client')
         unless defined $url && length $url;
     Carp::croak('a redirect has no body: give url, not content') if exists $args->{content};
-    for my $header (@{ $args->{headers} // [] }) {
-        (my $name = $header->[0]) =~ tr/A-Z/a-z/;
-        Carp::croak('Redirect sets location itself, from url') if $name eq 'location';
-    }
     $self->SUPER::prepare($args);
-    push @{ $self->{headers} }, ['location', _location("$url")];
+    # A Location you gave is the one sent.
+    push @{ $self->{headers} }, ['location', _location("$url")]
+        unless grep { $_->[0] eq 'location' } @{ $self->{headers} };
     return;
 }
 
@@ -146,9 +144,10 @@ when that's what you want. Any other status dies.
 
 =item headers
 
-As L<PAGI::Response>'s, except Location, which the class sets from C<url>:
-giving one dies. Cookies set with C<set_cookie> are sent, so a redirect
-after a login can carry the session.
+As L<PAGI::Response>'s: a header you give is the one sent. A Location you
+give is sent in place of the one made from C<url>, which is then yours to
+encode. Cookies set with C<set_cookie> are sent, so a redirect after a
+login can carry the session.
 
 =back
 
@@ -156,7 +155,7 @@ after a login can carry the session.
 
 =head2 prepare
 
-Checks C<url> and the headers, does L<PAGI::Response>'s steps, then adds the
+Checks C<url>, does L<PAGI::Response>'s steps, then adds the
 Location.
 
 =head2 prepare_status

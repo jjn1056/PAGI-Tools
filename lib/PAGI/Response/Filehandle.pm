@@ -20,11 +20,6 @@ sub prepare {
     Carp::croak('filename must be a string, not a reference') if ref $filename;
     Carp::croak('filename contains a control character')
         if defined $filename && $filename =~ /[\x00-\x1F\x7F]/;
-    for my $header (@{ $args->{headers} // [] }) {
-        (my $name = $header->[0]) =~ tr/A-Z/a-z/;
-        Carp::croak('Filehandle sets content-length itself: give length to send part of the handle')
-            if $name eq 'content-length';
-    }
     for my $key ('offset', 'length') {
         Carp::croak("$key must be a whole number of bytes, 0 or more")
             if defined $args->{$key} && $args->{$key} !~ /\A[0-9]+\z/;
@@ -42,7 +37,9 @@ sub prepare {
     $self->{length}   = _length($fh, $plain, $self->{offset}, $args->{length});
     $self->SUPER::prepare($args);
 
-    push @{ $self->{headers} }, ['content-length', $self->{length}] if defined $self->{length};
+    # A Content-Length you gave is the one sent.
+    push @{ $self->{headers} }, ['content-length', $self->{length}]
+        if defined $self->{length} && !grep { $_->[0] eq 'content-length' } @{ $self->{headers} };
     my $has_disposition = grep { $_->[0] eq 'content-disposition' } @{ $self->{headers} };
     push @{ $self->{headers} },
         ['content-disposition', PAGI::Utils::content_disposition($args->{inline} ? 'inline' : 'attachment', $filename)]
@@ -225,15 +222,17 @@ rather than download it. A Content-Disposition in C<headers> is sent instead.
 
 =item headers
 
-As L<PAGI::Response>'s, except Content-Length, which the class sets: giving
-one dies. For a handle on a plain file it's what the file holds from where
-the send starts, or C<length> if that's less (and C<0> past the end), worked
-out when you build the response; the server is told to send exactly that
-many bytes, so a file that grows afterwards still sends what was declared.
-One cut shorter before it's sent can't be: the response ends short, as a
-broken one. For any other handle, in memory or a pipe, it's C<length> if
-you give it; else there's no size to send, and the body goes without one,
-chunked on HTTP/1.1.
+As L<PAGI::Response>'s: a header you give is the one sent, Content-Length
+included, which then has to be right, or the response ends broken.
+
+Without one, the class sends its own when it knows it. For a handle on a
+plain file it's what the file holds from where the send starts, or
+C<length> if that's less (and C<0> past the end), worked out when you build
+the response; the server is told to send exactly that many bytes, so a file
+that grows afterwards still sends what was declared. One cut shorter before
+it's sent can't be: the response ends short, as a broken one. For any other
+handle, in memory or a pipe, it's C<length> if you give it; else there's no
+size to send, and the body goes without one, chunked on HTTP/1.1.
 
 =back
 
@@ -241,7 +240,7 @@ chunked on HTTP/1.1.
 
 =head2 prepare
 
-Checks the handle and the headers, does L<PAGI::Response>'s steps, then adds
+Checks the handle, does L<PAGI::Response>'s steps, then adds
 the Content-Length, when it's known, and the Content-Disposition.
 
 =head2 prepare_status

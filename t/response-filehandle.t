@@ -187,8 +187,6 @@ subtest 'what new refuses, at your line' => sub {
         like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), status => $status) },
             qr/\Astatus $status has no body to send: .+$at/, "status $status";
     }
-    like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), headers => [['Content-Length', 1]]) },
-        qr/\AFilehandle sets content-length itself: .+$at/, 'a Content-Length';
     like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), filename => "a\nb") },
         qr/\Afilename contains a control character$at/, 'a filename with a control character';
     like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), filename => []) },
@@ -201,6 +199,16 @@ subtest 'what new refuses, at your line' => sub {
         like dies { PAGI::Response::Filehandle->new(fh => disk_fh(), length => $bad) },
             qr/\Alength must be a whole number of bytes, 0 or more$at/, "length '$bad'";
     }
+};
+
+subtest 'a Content-Length you give is the one sent' => sub {
+    open my $pipe, '-|', $^X, '-e', 'print "piped"' or die "no pipe: $!";
+    my $response = PAGI::Response::Filehandle->new(fh => $pipe, headers => [['Content-Length', 5]]);
+    is [map { $_->[1] } grep { $_->[0] eq 'content-length' } @{ $response->headers }], [5],
+        'yours, for a handle with no size of its own';
+    $response = PAGI::Response::Filehandle->new(fh => disk_fh(), headers => [['Content-Length', 6]]);
+    is [map { $_->[1] } grep { $_->[0] eq 'content-length' } @{ $response->headers }], [6], 'and the only one';
+    close $pipe;
 };
 
 subtest 'set_cookie, as on any response' => sub {

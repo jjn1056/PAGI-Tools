@@ -116,11 +116,6 @@ subtest 'what new refuses' => sub {
     like dies { PAGI::Response::File->new(path => "/srv/a\0b") }, qr/\Apath contains a NUL byte/, 'a NUL byte';
     like dies { PAGI::Response::File->new(path => $report, filename => "a\nb") },
         qr/\Afilename contains a control character/, 'a control character in the filename';
-    for my $owned (qw(content-length Content-Range etag last-modified)) {
-        my $name = lc $owned;
-        like dies { PAGI::Response::File->new(path => $report, headers => [[$owned => 1]]) },
-            qr/\AFile sets $name itself/, "a $name header";
-    }
     like dies { PAGI::Response::File->new(path => $report, status => 206) }, qr/\Astatus 206 is File's to send/, 'status 206';
     like dies { PAGI::Response::File->new(path => $report, status => 204) }, qr/\Astatus 204 has no body/, 'status 204';
 };
@@ -186,6 +181,33 @@ subtest 'If-Range: the range only for the same file' => sub {
     is [$then->status, length $then->content], [200, 101], 'the old ETag gets the whole new file';
     isnt $then->header('etag'), $etag, 'a new ETag';
     isnt $then->header('last-modified'), $date, 'a new Last-Modified';
+};
+
+subtest 'headers you give are the ones sent; File adds the rest' => sub {
+    my $hundred = file_with(q{mine.txt}, q{x} x 100);
+    my $mine = '"sha-of-the-content"';
+    my $date = 'Mon, 01 Jan 2024 00:00:00 GMT';
+    my $response = PAGI::Response::File->new(path => $hundred, headers => [[ETag => $mine], ['Last-Modified', $date]]);
+    my $res = get($response);
+    is $res->header_all('etag'), [$mine], 'your ETag, the only one';
+    is $res->header_all('last-modified'), [$date], 'your Last-Modified, the only one';
+    is $res->header('content-length'), 100, 'and the length File adds';
+
+    is get($response, headers => { 'if-none-match' => $mine })->status, 304, 'If-None-Match compares against your ETag';
+    is get($response, headers => { 'if-modified-since' => $date })->status, 304,
+        'If-Modified-Since against your Last-Modified';
+    is get($response, headers => { 'if-modified-since' => 'Sun, 31 Dec 2023 00:00:00 GMT' })->status, 200,
+        'a date before yours: the file';
+    is get($response, headers => { range => 'bytes=0-9', 'if-range' => $mine })->status, 206, 'If-Range: your ETag';
+
+    my $length = get(PAGI::Response::File->new(path => $hundred, headers => [['Content-Length', 100]]),
+        headers => { range => 'bytes=0-9' });
+    is [$length->status, $length->header('content-length'), length $length->content], [200, 100, 100],
+        'your Content-Length: sent, and no range made of it, the whole file';
+    my $content_range = get(PAGI::Response::File->new(path => $hundred, headers => [['Content-Range', 'bytes 0-99/100']]),
+        headers => { range => 'bytes=0-9' });
+    is [$content_range->status, $content_range->header('content-range')], [200, 'bytes 0-99/100'],
+        'your Content-Range: sent, and no range of ours';
 };
 
 subtest 'If-None-Match: 304 when the client has this file' => sub {
