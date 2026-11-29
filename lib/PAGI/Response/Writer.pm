@@ -17,7 +17,6 @@ sub _new {
 async sub write {
     my ($self, $bytes) = @_;
     return unless defined $bytes && length $bytes;
-    await $self->_start;
     await $self->{send}->({ type => 'http.response.body', body => $bytes, more => 1 });
     return;
 }
@@ -58,17 +57,10 @@ sub connection { return $_[0]{connection} }
 # How the stream ended: finished, disconnected or failed; undef while it runs.
 sub outcome { return $_[0]{outcome} }
 
-# The start, sent once, by whichever send comes first.
-sub _start {
-    my ($self) = @_;
-    return $self->{start} //= $self->{response}->send_start($self->{send});
-}
-
 # The end: the start if nothing sent it, the last body event, then the
 # trailers if the response declared them (none given is an empty list).
 async sub _end {
     my ($self, $trailers) = @_;
-    await $self->_start;
     await $self->{send}->({ type => 'http.response.body', body => '', more => 0 });
     return unless $self->{response}->has_trailers;
     await $self->{send}->({ type => 'http.response.trailers', headers => $trailers // [] });

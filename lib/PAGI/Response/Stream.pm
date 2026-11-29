@@ -52,29 +52,32 @@ sub format_item {
 # The news of a leave comes later, from the loop, and a body may return
 # normally before it arrives; whether the client has gone is read from
 # disconnect_reason, which knows at once.
-async sub call {
-    my ($self, $scope, $receive, $send) = @_;
-    my $connection = $scope->{'pagi.connection'};
-    return if defined $connection->disconnect_reason;   # gone before we began
+sub start {
+    my ($self, $head, $scope) = @_;
+    return async sub {
+        my ($send) = @_;
+        my $connection = $scope->{'pagi.connection'};
+        return if defined $connection->disconnect_reason;   # gone before we began
 
-    my $writer = $self->writer_class->_new(response => $self, send => $send, connection => $connection);
-    my $ok = eval {
-        # The body's own Future goes to run_until_end, so a cancel of it is
-        # reported; its trailers are what the body returned. A call that
-        # resolves with the client still there means the body finished.
-        my $body_work;
-        await $connection->run_until_end(sub {
-            $body_work = Future->call($self->body, $writer);
-        });
-        await $writer->_end($body_work->get) if $connection->is_connected;
-        1;
+        my $writer = $self->writer_class->_new(response => $self, send => $send, connection => $connection);
+        my $ok = eval {
+            # The body's own Future goes to run_until_end, so a cancel of it is
+            # reported; its trailers are what the body returned. A call that
+            # resolves with the client still there means the body finished.
+            my $body_work;
+            await $connection->run_until_end(sub {
+                $body_work = Future->call($self->body, $writer);
+            });
+            await $writer->_end($body_work->get) if $connection->is_connected;
+            1;
+        };
+        my $error = $@;
+        # The outcome reports the response, not the body: the client can leave
+        # while the ending is still being sent.
+        await $writer->_ended(!$ok ? 'failed' : defined $connection->disconnect_reason ? 'disconnected' : 'finished');
+        die $error unless $ok;
+        return;
     };
-    my $error = $@;
-    # The outcome reports the response, not the body: the client can leave
-    # while the ending is still being sent.
-    await $writer->_ended(!$ok ? 'failed' : defined $connection->disconnect_reason ? 'disconnected' : 'finished');
-    die $error unless $ok;
-    return;
 }
 
 1;

@@ -33,11 +33,15 @@ sub prepare_content_type {
     my ($self, $args, %prepared) = @_;
     my $type = $self->SUPER::prepare_content_type($args, %prepared);
     return $type unless defined $type && $type =~ m{\Atext/} && $type !~ /charset=/i;
-    return "$type; charset=utf-8";
+    return "$type; charset=" . $self->charset;
 }
 
 # The body is UTF-8, and plain text unless you say otherwise.
-sub default_content_type { return 'text/plain; charset=utf-8' }
+sub default_content_type { return 'text/plain; charset=' . $_[0]->charset }
+
+# The charset encode_text encodes to, named in the type. A subclass that
+# encodes to another overrides both.
+sub charset { return 'utf-8' }
 
 1;
 

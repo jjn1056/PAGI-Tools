@@ -15,11 +15,13 @@ sub prepare {
     Carp::croak('url is required: where to send the client')
         unless defined $url && length $url;
     Carp::croak('a redirect has no body: give url, not content') if exists $args->{content};
-    $self->SUPER::prepare($args);
-    # A Location you gave is the one sent.
-    push @{ $self->{headers} }, ['location', _location("$url")]
-        unless grep { $_->[0] eq 'location' } @{ $self->{headers} };
-    return;
+    return $self->SUPER::prepare($args);
+}
+
+# The Location, made from url; one you gave is sent instead.
+sub own_headers {
+    my ($self, $args) = @_;
+    return ['location', _location(PAGI::Utils::stringified($args->{url}, 'url'))];
 }
 
 # The status: yours, else 302, the redirect most frameworks default to.

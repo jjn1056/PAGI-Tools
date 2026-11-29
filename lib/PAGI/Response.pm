@@ -5,6 +5,8 @@ use warnings;
 use parent 'PAGI::App';
 use Carp ();
 use Future::AsyncAwait;
+use PAGI::Response::Head;
+use PAGI::Utils ();
 use Class::Tiny;   # new, BUILDARGS and BUILD; the fields are this class's own
 
 # A response is immutable: built once, from what you give it, and only
@@ -23,6 +25,9 @@ sub BUILD {
 # extends this, or the step for the argument it adds to.
 sub prepare {
     my ($self, $args) = @_;
+    Carp::croak('filename must be a string, not a reference') if ref $args->{filename};
+    Carp::croak('filename contains a control character')
+        if defined $args->{filename} && $args->{filename} =~ /[\x00-\x1F\x7F]/;
     my $status   = $self->{status}   = $self->prepare_status($args);
     my $body     = $self->{body}     = $self->prepare_body($args);
     my $type     = $self->{content_type}
@@ -53,7 +58,7 @@ sub prepare_body {
 sub prepare_content_type {
     my ($self, $args, %prepared) = @_;
     return $args->{content_type} if exists $args->{content_type};
-    return $self->default_content_type;
+    return $self->default_content_type // PAGI::Utils::media_type_for($args->{filename});
 }
 
 # The headers the start sends, worked out once from what the other steps
@@ -69,8 +74,19 @@ sub prepare_headers {
         if defined $prepared{body} && !$has{'content-length'} && !_without_content($prepared{status});
     push @headers, ['content-type', $prepared{content_type}]
         if defined $prepared{content_type} && !$has{'content-type'};
+    for my $header ($self->own_headers($args, %prepared)) {
+        next if $has{ $header->[0] }++;
+        push @headers, $header;
+    }
+    push @headers, ['content-disposition', PAGI::Utils::content_disposition($args->{inline} ? 'inline' : 'attachment', $args->{filename})]
+        if !$has{'content-disposition'} && (defined $args->{filename} || $args->{inline});
     return \@headers;
 }
+
+# The headers the class works out for itself when the response is built, a
+# redirect's Location say, as [name, value] pairs: prepare_headers adds
+# each where you gave none of its name. None here.
+sub own_headers { return () }
 
 # The getters. Given a value, each croaks: nothing about a response changes.
 
@@ -206,27 +222,59 @@ sub _without_content {
 # format sets its own.
 sub default_content_type { return undef }
 
-# Serving the response: the start, then the body as one event, the last.
+# Serving the response. This request gets a head of its own, the status and
+# a copy of the headers (a middleware may edit it); start looks at the
+# request, adjusts the head, and returns what sends the body. The start is
+# sent from the head, by send_start, just before the first body event, so
+# a body that fails before it sends anything has sent nothing. With nothing
+# to send the body, or when it sent no event, the start goes with an empty
+# body.
 async sub call {
     my ($self, $scope, $receive, $send) = @_;
-    await $self->send_start($send);
-    await $self->send_body($send);
+    my $head = PAGI::Response::Head->new(status => $self->status, headers => $self->headers);
+    $head->declare_trailers if $self->has_trailers;
+    my $sender = $self->start($head, $scope);
+    my $started;
+    if ($sender) {
+        # An event once the start has gone. Awaited, not chained with then:
+        # a start that is cancelled must fail the send, not leave it waiting.
+        my $after_start = async sub {
+            my ($event) = @_;
+            await $started;
+            await $send->($event);
+            return;
+        };
+        await $sender->(sub {
+            my ($event) = @_;
+            return $send->($event) if $started && $started->is_done;
+            $started //= $self->send_start($send, $head);
+            return $after_start->($event);
+        });
+        return if $started;
+    }
+    await $self->send_start($send, $head);
+    await $send->({ type => 'http.response.body', body => '', more => 0 });
     return;
 }
 
-# The start: the status, a copy of the headers (a middleware may edit it),
-# and whether trailers follow.
-sub send_start {
-    my ($self, $send) = @_;
-    return $send->({
-        type    => 'http.response.start',
-        status  => $self->status,
-        headers => [map { [@$_] } @{ $self->headers }],
-        ($self->has_trailers ? (trailers => 1) : ()),
-    });
+# What this request gets: the head is its status and headers, to adjust
+# (a file's length and validators, a 304), and what is returned sends the
+# body events, given a $send; or undef, for no body. Here: send_body, and
+# the head as it was built. A class whose body depends on the request, or
+# is written as it is made, overrides this.
+sub start {
+    my ($self, $head, $scope) = @_;
+    return sub { $self->send_body($_[0]) };
 }
 
-# The body: one event, the last.
+# The start, from this request's head. Every start a response sends goes
+# through here, once.
+sub send_start {
+    my ($self, $send, $head) = @_;
+    return $send->($head->event);
+}
+
+# The body of a response that has it in hand: one event, the last.
 sub send_body {
     my ($self, $send) = @_;
     return $send->({ type => 'http.response.body', body => $self->body, more => 0 });

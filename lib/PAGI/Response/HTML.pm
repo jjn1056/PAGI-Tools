@@ -4,7 +4,7 @@ use v5.24;
 use warnings;
 use parent 'PAGI::Response::Text';
 
-sub default_content_type { return 'text/html; charset=utf-8' }
+sub default_content_type { return 'text/html; charset=' . $_[0]->charset }
 
 1;
 

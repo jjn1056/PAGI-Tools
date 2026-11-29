@@ -16,10 +16,6 @@ sub prepare {
     Carp::croak('fh is required: an open filehandle to send') unless defined $fh;
     Carp::croak('fh must be an open filehandle') unless defined Scalar::Util::openhandle($fh);
     Carp::croak('a filehandle response has no content: give fh, not content') if exists $args->{content};
-    my $filename = $args->{filename};
-    Carp::croak('filename must be a string, not a reference') if ref $filename;
-    Carp::croak('filename contains a control character')
-        if defined $filename && $filename =~ /[\x00-\x1F\x7F]/;
     for my $key ('offset', 'length') {
         Carp::croak("$key must be a whole number of bytes, 0 or more")
             if defined $args->{$key} && $args->{$key} !~ /\A[0-9]+\z/;
@@ -32,19 +28,15 @@ sub prepare {
     # where it is can't be trusted to be a place to seek to.
     my $plain = _plain_file($fh);
     $self->{fh}       = $fh;
-    $self->{filename} = $filename;
     $self->{offset}   = defined $args->{offset} ? 0 + $args->{offset} : $plain ? tell $fh : undef;
     $self->{length}   = _length($fh, $plain, $self->{offset}, $args->{length});
-    $self->SUPER::prepare($args);
+    return $self->SUPER::prepare($args);
+}
 
-    # A Content-Length you gave is the one sent.
-    push @{ $self->{headers} }, ['content-length', $self->{length}]
-        if defined $self->{length} && !grep { $_->[0] eq 'content-length' } @{ $self->{headers} };
-    my $has_disposition = grep { $_->[0] eq 'content-disposition' } @{ $self->{headers} };
-    push @{ $self->{headers} },
-        ['content-disposition', PAGI::Utils::content_disposition($args->{inline} ? 'inline' : 'attachment', $filename)]
-        if !$has_disposition && (defined $filename || $args->{inline});
-    return;
+# The length, when it's known; a Content-Length you gave is sent instead.
+sub own_headers {
+    my ($self) = @_;
+    return defined $self->{length} ? ['content-length', $self->{length}] : ();
 }
 
 # The status: yours, else 200, and not one with no body: the handle is sent.
@@ -62,9 +54,9 @@ sub prepare_body { return undef }
 # The type you gave, else the one the filename's extension names, else
 # application/octet-stream: a handle has no name of its own to tell by.
 sub prepare_content_type {
-    my ($self, $args) = @_;
+    my ($self, $args, %prepared) = @_;
     return $args->{content_type} if exists $args->{content_type};
-    return PAGI::Utils::media_type_for($self->{filename}) // 'application/octet-stream';
+    return $self->SUPER::prepare_content_type($args, %prepared) // 'application/octet-stream';
 }
 
 # The one body event: the handle, and the slice you asked for.

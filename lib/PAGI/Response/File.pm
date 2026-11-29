@@ -6,7 +6,6 @@ use parent 'PAGI::Response';
 use Carp ();
 use Digest::MD5 ();
 use File::Spec;
-use Future::AsyncAwait;
 use PAGI::Utils ();
 
 # The configuration, checked here, once; the file itself is looked at per
@@ -19,20 +18,10 @@ sub prepare {
     Carp::croak('path contains a NUL byte') if $path =~ /\0/;
     Carp::croak("path must be absolute: the server opens it, not your working directory (use File::Spec->rel2abs)")
         unless File::Spec->file_name_is_absolute($path);
-    my $filename = $args->{filename};
-    Carp::croak('filename must be a string, not a reference') if ref $filename;
-    Carp::croak('filename contains a control character')
-        if defined $filename && $filename =~ /[\x00-\x1F\x7F]/;
     $self->{path}     = $path;
-    $self->{filename} = $filename;
     $self->{etag}     = $args->{etag}   // 1;
     $self->{ranges}   = $args->{ranges} // 1;
-    $self->SUPER::prepare($args);
-    # Yours is the one sent, if you gave one, as for Content-Type.
-    my $has_disposition = grep { $_->[0] eq 'content-disposition' } @{ $self->{headers} };
-    push @{ $self->{headers} }, ['content-disposition', PAGI::Utils::content_disposition($args->{inline} ? 'inline' : 'attachment', $filename)]
-        if !$has_disposition && (defined $filename || $args->{inline});
-    return;
+    return $self->SUPER::prepare($args);
 }
 
 # The status: yours, else 200. File always sends the file, so not a status
@@ -55,25 +44,26 @@ sub prepare_body { return undef }
 sub prepare_content_type {
     my ($self, $args, %prepared) = @_;
     return $args->{content_type} if exists $args->{content_type};
-    return PAGI::Utils::media_type_for($self->{filename}) // PAGI::Utils::media_type_for($self->{path})
+    return $self->SUPER::prepare_content_type($args, %prepared) // PAGI::Utils::media_type_for($self->{path})
         // 'application/octet-stream';
 }
 
-# Serving the file: looked at now, then the start and one file event.
-async sub call {
-    my ($self, $scope, $receive, $send) = @_;
+# The file, looked at now, and what this request asks of it: the head gets
+# its length and validators, and the status when it changes (304, 206,
+# 416); what is returned sends the one file event, or nothing.
+sub start {
+    my ($self, $head, $scope) = @_;
     my $path = $self->{path};
     my @stat = stat $path or Carp::croak("can't serve $path: $!");
     Carp::croak("can't serve $path: not a regular file") unless -f _;
     Carp::croak("can't serve $path: not readable") unless -r _;
-    my $size    = $stat[7];
-    my @headers = map { [@$_] } @{ $self->headers };
+    my $size = $stat[7];
 
     # A header you gave is the one sent; File adds only what you didn't, and
     # compares conditional requests against what's sent, yours or its own.
     # Your own Content-Length or Content-Range turns ranges off: File won't
     # send a part under a length or range it didn't make.
-    my %given         = map { $_->[0] => $_->[1] } @headers;
+    my %given         = map { $_ => ($head->get($_))[0] } grep { $head->get($_) } qw(etag last-modified content-length content-range accept-ranges);
     my $etag          = exists $given{etag} ? $given{etag} : $self->{etag} ? _etag(@stat) : undef;
     my $last_modified = $given{'last-modified'} // PAGI::Response::_date($stat[9]);
     my $mtime         = exists $given{'last-modified'} ? _parse_http_date($last_modified) : $stat[9];
@@ -84,30 +74,26 @@ async sub call {
     my @length        = exists $given{'content-length'} ? () : ['content-length', $size];
 
     if ($self->_not_modified($scope, $etag, $mtime)) {
-        await $send->({ type => 'http.response.start', status => 304, headers => [@headers, @validators] });
-        await $send->({ type => 'http.response.body', body => '', more => 0 });
-        return;
+        $head->status(304);
+        $head->add(@$_) for @validators;
+        return undef;    # no body
     }
 
     my @range = $ranges ? $self->_requested_range($scope, $size, $etag, $last_modified) : ();
     if (@range == 1) {    # unsatisfiable
-        await $send->({ type => 'http.response.start', status => 416,
-            headers => [@headers, ['content-range', "bytes */$size"], ['content-length', 0], @accept, @validators] });
-        await $send->({ type => 'http.response.body', body => '', more => 0 });
-        return;
+        $head->status(416);
+        $head->add(@$_) for ['content-range', "bytes */$size"], ['content-length', 0], @accept, @validators;
+        return undef;    # no body
     }
     if (@range == 2) {
         my ($first, $last) = @range;
         my $length = $last - $first + 1;
-        await $send->({ type => 'http.response.start', status => 206,
-            headers => [@headers, ['content-length', $length], ['content-range', "bytes $first-$last/$size"], @accept, @validators] });
-        await $send->({ type => 'http.response.body', file => $path, offset => $first, length => $length });
-        return;
+        $head->status(206);
+        $head->add(@$_) for ['content-length', $length], ['content-range', "bytes $first-$last/$size"], @accept, @validators;
+        return sub { $_[0]->({ type => 'http.response.body', file => $path, offset => $first, length => $length }) };
     }
-    await $send->({ type => 'http.response.start', status => $self->status,
-        headers => [@headers, @length, @accept, @validators] });
-    await $send->({ type => 'http.response.body', file => $path });
-    return;
+    $head->add(@$_) for @length, @accept, @validators;
+    return sub { $_[0]->({ type => 'http.response.body', file => $path }) };
 }
 
 # The byte range the request asks for, if File serves it: (first, last)
