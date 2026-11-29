@@ -20,7 +20,6 @@ sub BUILD {
 # around exists, and applied later, as a builder does.
 sub wrap {
     my ($self, $app) = @_;
-    Carp::croak("wrap is called on a middleware you have built: $self->new(...)->wrap(\$app)") unless ref $self;
     $self->app(_application($app));
     return $self->to_app;
 }
@@ -109,8 +108,7 @@ C<wrap>'s to set.
     my $wrapped = MyMiddleware->new(%options)->wrap($app);
 
 Sets the middleware's C<app> to C<$app>, and returns the middleware as an
-application, a code reference. Call it on a middleware you've built; on
-the class it dies, saying so.
+application, a code reference. Call it on a middleware you've built.
 
 C<$app> is a code reference, or an object with C<to_app>, such as a
 L<PAGI::App>; anything else dies.

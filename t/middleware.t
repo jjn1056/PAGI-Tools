@@ -60,12 +60,6 @@ subtest 'built now, applied later: a list of configured middleware' => sub {
     is get($app), 'inner', 'each applied in turn; the one nearest the app has the last word';
 };
 
-subtest 'wrap is for a middleware you have built, not the class' => sub {
-    like dies { Local::Tag->wrap($inner, tag => 'a') },
-        qr/\Awrap is called on a middleware you have built: Local::Tag->new\(\.\.\.\)->wrap\(\$app\) at \Q${\ __FILE__}\E line/,
-        'says how';
-};
-
 subtest 'an application provider is wrapped like a code reference' => sub {
     my $middleware = Local::Tag->new(tag => 'c');
     is get($middleware->wrap(Local::Provider->new)), 'c', 'an object with to_app';
