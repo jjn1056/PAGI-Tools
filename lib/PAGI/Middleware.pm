@@ -30,7 +30,7 @@ sub _application {
     my ($app) = @_;
     return $app if ref $app eq 'CODE';
     return $app->to_app if Scalar::Util::blessed($app) && $app->can('to_app');
-    Carp::croak('wrap takes an application: a code reference or an object with to_app');
+    Carp::croak('app must be an application: a code reference or an object with to_app');
 }
 
 1;
@@ -58,6 +58,8 @@ PAGI::Middleware - The base class for PAGI middleware
 
     my $wrapped = MyApp::Tag->wrap($app, tag => 'blue');     # a code reference
     my $same    = MyApp::Tag->new(tag => 'blue')->wrap($app);
+    my $object  = MyApp::Tag->new(app => $app, tag => 'blue'); # an application provider
+    my $too     = $object->to_app;                             # and its code reference
 
 =head1 INHERITANCE
 
@@ -75,6 +77,12 @@ middleware as an application, a code reference a server can call.
 Options are your class's own L<Class::Tiny> attributes, given as name/value
 pairs, to C<wrap> after the app or to C<new>.
 
+You can also build one with the app it wraps, C<< new(app => $app, ...) >>,
+as Starlette's middleware are built. That's a middleware object, an
+application provider like any L<PAGI::App>: a server calls its C<to_app>,
+and so can you, and it can be given to another middleware's C<wrap> as it
+is.
+
 One instance wraps one application: calling C<wrap> on an instance again
 replaces its C<app>. To wrap two applications, use two instances, or C<wrap>
 on the class.
@@ -91,6 +99,20 @@ set in it leaks out to them, and on a WebSocket it stays there for every
 event of the connection. A copy keeps your key for the layers inside you.
 The copy is shallow, so what the scope's values point to, the
 C<pagi.connection> object say, is still shared, as it must be.
+
+=head1 CONSTRUCTOR ARGUMENTS
+
+C<new> takes your class's own options, and:
+
+=over 4
+
+=item app
+
+The application to wrap: a code reference, or an object with C<to_app>,
+such as a L<PAGI::App>, which is made into its code reference; anything
+else dies. Optional: without it, C<wrap> gives the middleware its app.
+
+=back
 
 =head1 METHODS
 

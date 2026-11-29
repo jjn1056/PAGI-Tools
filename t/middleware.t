@@ -68,13 +68,13 @@ subtest 'app given to new is a code reference too' => sub {
     is ref $middleware->app, 'CODE', 'a provider given to new';
     is get($middleware->to_app), 'e', 'and it runs';
     like dies { Local::Tag->new(app => [], tag => 'x') },
-        qr/\Awrap takes an application: a code reference or an object with to_app/, 'new refuses the same';
+        qr/\Aapp must be an application: a code reference or an object with to_app at \Q${\ __FILE__}\E line/, 'new refuses the same';
 };
 
 subtest 'wrap refuses what is not an application' => sub {
     for my $value ([], undef, {}, 'a string') {
         like dies { Local::Tag->wrap($value, tag => 'x') },
-            qr/\Awrap takes an application: a code reference or an object with to_app/,
+            qr/\Aapp must be an application: a code reference or an object with to_app at \Q${\ __FILE__}\E line/,
             defined $value ? (ref $value || 'a string') : 'undef';
     }
 };
