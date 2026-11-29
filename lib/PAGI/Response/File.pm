@@ -63,7 +63,11 @@ sub start {
     # compares conditional requests against what's sent, yours or its own.
     # Your own Content-Length or Content-Range turns ranges off: File won't
     # send a part under a length or range it didn't make.
-    my %given         = map { $_ => ($head->get($_))[0] } grep { $head->get($_) } qw(etag last-modified content-length content-range accept-ranges);
+    my %given;
+    for my $name (qw(etag last-modified content-length content-range accept-ranges)) {
+        my ($yours) = $head->get($name);
+        $given{$name} = $yours if defined $yours;
+    }
     my $etag          = exists $given{etag} ? $given{etag} : $self->{etag} ? _etag(@stat) : undef;
     my $last_modified = $given{'last-modified'} // PAGI::Response::_date($stat[9]);
     my $mtime         = exists $given{'last-modified'} ? _parse_http_date($last_modified) : $stat[9];

@@ -246,4 +246,37 @@ subtest "own_headers: a class's own, where you gave none" => sub {
     is [PAGI::Response->own_headers], [], 'the base has none';
 };
 
+{
+    package Local::Logged;
+    use parent -norequire, q{PAGI::Response::Text};
+    our @log;
+    sub send_body { my ($self, $send) = @_; push @log, q{send_body}; return $self->SUPER::send_body($send) }
+}
+
+subtest q{send_body: the body in hand, called before the start goes} => sub {
+    my @sent;
+    my $call = Local::Logged->new(content => q{hi})->call({ type => q{http}, method => q{GET} }, sub { Future->new },
+        sub { push @sent, $_[0]; push @Local::Logged::log, $_[0]{type}; Future->done });
+    is \@Local::Logged::log, [qw(send_body http.response.start http.response.body)],
+        q{an override runs first; the start goes just before its event};
+    ok !PAGI::Response::File->can(q{send_body}) || PAGI::Response::File->can(q{send_body}) == PAGI::Response->can(q{send_body}),
+        q{File has none of its own};
+    my $calls = 0;
+    no warnings q{redefine};
+    local *PAGI::Response::send_body = sub { $calls++; Future->done };
+    recorded(PAGI::Response::File->new(path => $path));
+    recorded(PAGI::Response::Stream->new(body => async sub { await $_[0]->write(q{a}) }));
+    is $calls, 0, q{a file and a stream have no body in hand: they do not call it};
+};
+
+subtest q{a stream to a client that has gone: the body never runs; the start and an empty body are sent to nobody} => sub {
+    my $connection = PAGI::Test::ConnectionState->new;
+    $connection->_mark_disconnected(q{client_closed});
+    my $ran = 0;
+    my ($call, $sent) = recorded(PAGI::Response::Stream->new(body => async sub { $ran++ }), q{pagi.connection} => $connection);
+    is [$call->is_done, $ran], [1, 0], q{the body never ran};
+    is [map { $_->{type} } @$sent], [qw(http.response.start http.response.body)],
+        q{the engine sends the start and an empty body: a send to a closed connection does nothing, by the spec};
+};
+
 done_testing;
