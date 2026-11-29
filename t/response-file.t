@@ -199,6 +199,9 @@ subtest 'headers you give are the ones sent; File adds the rest' => sub {
     is get($response, headers => { 'if-modified-since' => 'Sun, 31 Dec 2023 00:00:00 GMT' })->status, 200,
         'a date before yours: the file';
     is get($response, headers => { range => 'bytes=0-9', 'if-range' => $mine })->status, 206, 'If-Range: your ETag';
+    my $dated = PAGI::Response::File->new(path => $hundred, etag => 0, headers => [['Last-Modified', $date]]);
+    is get($dated, headers => { range => 'bytes=0-9', 'if-range' => $date })->status, 206,
+        'If-Range: your Last-Modified';
 
     my $length = get(PAGI::Response::File->new(path => $hundred, headers => [['Content-Length', 100]]),
         headers => { range => 'bytes=0-9' });
