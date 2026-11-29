@@ -55,8 +55,12 @@ PAGI::Middleware - The base class for PAGI middleware
         }
     }
 
-    my $tag     = MyApp::Tag->new(tag => 'blue');   # configured now
-    my $wrapped = $tag->wrap($app);                 # applied to the app: a code reference
+    # The app is already made: give it to new.
+    my $tagged = MyApp::Tag->new(app => $app, tag => 'blue');
+
+    # The middleware is wanted before the app: build it, and wrap the app later.
+    my $tag     = MyApp::Tag->new(tag => 'blue');
+    my $wrapped = $tag->wrap($app);                 # a code reference
 
 =head1 INHERITANCE
 
@@ -68,17 +72,29 @@ PAGI::Middleware - The base class for PAGI middleware
 
 A middleware is an application that holds the application it wraps. It's
 L<Plack::Middleware>'s contract on L<PAGI::App>: you write C<call>, which
-does its work around a call to C<< $self->app >>, and C<wrap> gives you the
-middleware as an application, a code reference a server can call.
+does its work around a call to C<< $self->app >>.
 
-You build a middleware with C<new>, given its options, your class's own
-L<Class::Tiny> attributes, as name/value pairs; then C<wrap> applies it to
-an app. They're two steps so a middleware can be configured before the app
-it goes around exists, kept in a list, and applied later, as a builder or a
-framework does:
+You build one with C<new>, given its options, your class's own
+L<Class::Tiny> attributes, as name/value pairs. Then there are two ways to
+give it the app it wraps:
+
+=over 4
+
+=item * When the app is already made, give it to C<new> as C<app>. The
+middleware is then an application provider like any L<PAGI::App>: a server
+calls its C<to_app>, and so can you.
+
+    my $tagged = MyApp::Tag->new(app => $app, tag => 'blue');
+
+=item * When you need the middleware before the app, build it without one,
+and C<wrap> the app when it's there. C<wrap> returns the middleware as an
+application, a code reference. That's how a middleware is configured, kept
+in a list, and applied later, as a builder or a framework does:
 
     my @middleware = (MyApp::Tag->new(tag => 'blue'), PAGI::Middleware::ErrorHandler->new);
     $app = $_->wrap($app) for reverse @middleware;   # the first is outermost
+
+=back
 
 One instance wraps one application: calling C<wrap> on an instance again
 replaces its C<app>. To wrap two applications, build two.
@@ -98,8 +114,18 @@ C<pagi.connection> object say, is still shared, as it must be.
 
 =head1 CONSTRUCTOR ARGUMENTS
 
-C<new> takes your class's own options. C<app>, the application wrapped, is
-C<wrap>'s to set.
+C<new> takes your class's own options, and:
+
+=over 4
+
+=item app
+
+The application to wrap, when it's already made: a code reference, or an
+object with C<to_app>, such as a L<PAGI::App>, made into its code
+reference; anything else dies. Leave it out to give the middleware its app
+later, with L</wrap>.
+
+=back
 
 =head1 METHODS
 
