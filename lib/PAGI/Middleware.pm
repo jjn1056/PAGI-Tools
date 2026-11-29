@@ -14,14 +14,14 @@ sub BUILD {
     return;
 }
 
-# Plack's wrap: on an instance it sets app; on the class it builds one with
-# the options given after the app. Either way the result is the middleware
-# as an application, a code reference.
+# Plack's wrap, on a middleware you've built: it sets app, and returns the
+# middleware as an application, a code reference. Building and wrapping are
+# two steps so a middleware can be configured before the app it goes
+# around exists, and applied later, as a builder does.
 sub wrap {
-    my ($self, $app, @options) = @_;
-    $app = _application($app);
-    return $self->new(@options, app => $app)->to_app unless ref $self;
-    $self->app($app);
+    my ($self, $app) = @_;
+    Carp::croak("wrap is called on a middleware you have built: $self->new(...)->wrap(\$app)") unless ref $self;
+    $self->app(_application($app));
     return $self->to_app;
 }
 
@@ -56,10 +56,8 @@ PAGI::Middleware - The base class for PAGI middleware
         }
     }
 
-    my $wrapped = MyApp::Tag->wrap($app, tag => 'blue');     # a code reference
-    my $same    = MyApp::Tag->new(tag => 'blue')->wrap($app);
-    my $object  = MyApp::Tag->new(app => $app, tag => 'blue'); # an application provider
-    my $too     = $object->to_app;                             # and its code reference
+    my $tag     = MyApp::Tag->new(tag => 'blue');   # configured now
+    my $wrapped = $tag->wrap($app);                 # applied to the app: a code reference
 
 =head1 INHERITANCE
 
@@ -74,18 +72,17 @@ L<Plack::Middleware>'s contract on L<PAGI::App>: you write C<call>, which
 does its work around a call to C<< $self->app >>, and C<wrap> gives you the
 middleware as an application, a code reference a server can call.
 
-Options are your class's own L<Class::Tiny> attributes, given as name/value
-pairs, to C<wrap> after the app or to C<new>.
+You build a middleware with C<new>, given its options, your class's own
+L<Class::Tiny> attributes, as name/value pairs; then C<wrap> applies it to
+an app. They're two steps so a middleware can be configured before the app
+it goes around exists, kept in a list, and applied later, as a builder or a
+framework does:
 
-You can also build one with the app it wraps, C<< new(app => $app, ...) >>,
-as Starlette's middleware are built. That's a middleware object, an
-application provider like any L<PAGI::App>: a server calls its C<to_app>,
-and so can you, and it can be given to another middleware's C<wrap> as it
-is.
+    my @middleware = (MyApp::Tag->new(tag => 'blue'), PAGI::Middleware::ErrorHandler->new);
+    $app = $_->wrap($app) for reverse @middleware;   # the first is outermost
 
 One instance wraps one application: calling C<wrap> on an instance again
-replaces its C<app>. To wrap two applications, use two instances, or C<wrap>
-on the class.
+replaces its C<app>. To wrap two applications, build two.
 
 =head2 Hand the inner app a copy of the scope
 
@@ -102,28 +99,18 @@ C<pagi.connection> object say, is still shared, as it must be.
 
 =head1 CONSTRUCTOR ARGUMENTS
 
-C<new> takes your class's own options, and:
-
-=over 4
-
-=item app
-
-The application to wrap: a code reference, or an object with C<to_app>,
-such as a L<PAGI::App>, which is made into its code reference; anything
-else dies. Optional: without it, C<wrap> gives the middleware its app.
-
-=back
+C<new> takes your class's own options. C<app>, the application wrapped, is
+C<wrap>'s to set.
 
 =head1 METHODS
 
 =head2 wrap
 
-    my $wrapped = MyMiddleware->wrap($app, %options);
     my $wrapped = MyMiddleware->new(%options)->wrap($app);
 
-Returns the middleware around C<$app> as an application, a code reference.
-On the class, it builds the middleware with C<%options> first. On an
-instance, it sets the instance's C<app>.
+Sets the middleware's C<app> to C<$app>, and returns the middleware as an
+application, a code reference. Call it on a middleware you've built; on
+the class it dies, saying so.
 
 C<$app> is a code reference, or an object with C<to_app>, such as a
 L<PAGI::App>; anything else dies.

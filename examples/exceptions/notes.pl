@@ -53,4 +53,4 @@ my $app = async sub ($scope, $receive, $send) {
     await PAGI::Response::JSON->new(content => find_note($id))->call($scope, $receive, $send);
 };
 
-Notes::Errors->wrap($app);
+Notes::Errors->new->wrap($app);

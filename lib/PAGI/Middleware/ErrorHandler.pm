@@ -84,7 +84,7 @@ PAGI::Middleware::ErrorHandler - Answers the HTTP errors an application throws
         ...
     };
 
-    PAGI::Middleware::ErrorHandler->wrap($app);
+    PAGI::Middleware::ErrorHandler->new->wrap($app);
 
 =head1 INHERITANCE
 
@@ -156,7 +156,7 @@ for HTTP errors, then leave the rest to this one:
         }
     }
 
-    MyApp::Errors->wrap($app);
+    MyApp::Errors->new->wrap($app);
 
 An answer from 500 up is still rethrown after it's sent, so a page you send
 for a plain C<die> doesn't keep the error from the server.

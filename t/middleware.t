@@ -47,14 +47,23 @@ package Local::Closure {
 
 sub get { PAGI::Test::Client->new(app => $_[0])->get('/')->content }
 
-subtest 'wrap on the class: options after the app, a code reference back' => sub {
-    my $app = Local::Tag->wrap($inner, tag => 'a');
+subtest 'built, then wrapped: a code reference back' => sub {
+    my $app = Local::Tag->new(tag => 'b')->wrap($inner);
     is ref $app, 'CODE', 'a code reference';
-    is get($app), 'a', 'the middleware ran, with its option';
+    is get($app), 'b', 'the middleware ran, with its option';
 };
 
-subtest 'wrap on an instance: main\'s call sites' => sub {
-    is get(Local::Tag->new(tag => 'b')->wrap($inner)), 'b', 'new(%options)->wrap($app)';
+subtest 'built now, applied later: a list of configured middleware' => sub {
+    my @middleware = (Local::Tag->new(tag => 'outer'), Local::Tag->new(tag => 'inner'));
+    my $app = $inner;
+    $app = $_->wrap($app) for reverse @middleware;
+    is get($app), 'inner', 'each applied in turn; the one nearest the app has the last word';
+};
+
+subtest 'wrap is for a middleware you have built, not the class' => sub {
+    like dies { Local::Tag->wrap($inner, tag => 'a') },
+        qr/\Awrap is called on a middleware you have built: Local::Tag->new\(\.\.\.\)->wrap\(\$app\) at \Q${\ __FILE__}\E line/,
+        'says how';
 };
 
 subtest 'an application provider is wrapped like a code reference' => sub {
@@ -73,14 +82,14 @@ subtest 'app given to new is a code reference too' => sub {
 
 subtest 'wrap refuses what is not an application' => sub {
     for my $value ([], undef, {}, 'a string') {
-        like dies { Local::Tag->wrap($value, tag => 'x') },
+        like dies { Local::Tag->new(tag => 'x')->wrap($value) },
             qr/\Aapp must be an application: a code reference or an object with to_app at \Q${\ __FILE__}\E line/,
             defined $value ? (ref $value || 'a string') : 'undef';
     }
 };
 
 subtest 'the inner app gets a copy of the scope' => sub {
-    my $client = PAGI::Test::Client->new(app => Local::Tag->wrap($inner, tag => 'd'));
+    my $client = PAGI::Test::Client->new(app => Local::Tag->new(tag => 'd')->wrap($inner));
     $client->get('/');
     is $seen->{tag}, 'd', 'the inner app sees the tag';
 };

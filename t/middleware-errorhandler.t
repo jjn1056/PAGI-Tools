@@ -22,7 +22,7 @@ sub http_error { PAGI::Exception::HTTP->new(@_) }
 
 sub get {
     my ($app) = @_;
-    return PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->wrap($app))->get('/');
+    return PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap($app))->get('/');
 }
 
 package Local::Gone {
@@ -108,16 +108,16 @@ subtest 'a 5xx is answered, then goes on to the server' => sub {
         'the error goes on to the server, which logs it with its cause');
     is [$res->status, $res->content, $res->header('retry-after')], [503, 'Resting.', '30'],
         'the answer: the message shown for a 5xx too';
-    my $raising = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->wrap(throws($error)),
+    my $raising = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap(throws($error)),
         raise_app_exceptions => 1);
     is dies { $raising->get('/') }, exact_ref($error), 'the same error, unchanged';
 };
 
 subtest 'a subclass answers its own exceptions' => sub {
-    my $res = PAGI::Test::Client->new(app => Local::Errors->wrap(throws(Local::Gone->new)))->get('/');
+    my $res = PAGI::Test::Client->new(app => Local::Errors->new->wrap(throws(Local::Gone->new)))->get('/');
     is [$res->status, $res->json], [410, { error => 'deleted' }], "the subclass's answer";
     is $res->exception, undef, 'handled';
-    is(PAGI::Test::Client->new(app => Local::Errors->wrap(throws(http_error(status_code => 404))))->get('/')->status,
+    is(PAGI::Test::Client->new(app => Local::Errors->new->wrap(throws(http_error(status_code => 404))))->get('/')->status,
         404, 'and the parent still answers HTTP errors');
 };
 
@@ -128,7 +128,7 @@ package Local::Page500 {
 
 subtest 'a 500 page of your own still lets the error go on' => sub {
     my $res;
-    like(warning { $res = PAGI::Test::Client->new(app => Local::Page500->wrap(throws("boom\n")))->get('/') },
+    like(warning { $res = PAGI::Test::Client->new(app => Local::Page500->new->wrap(throws("boom\n")))->get('/') },
         qr/\Aexception after response completed: boom/, 'the error reaches the server');
     is [$res->status, $res->content], [500, 'Sorry.'], 'after the page is sent';
 };
@@ -150,13 +150,13 @@ subtest 'once the response started, it goes on to the server' => sub {
         await $send->({ type => 'http.response.body', body => 'part', more => 1 });
         die $error;
     };
-    my $res = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->wrap($app))->stream('/')->response;
+    my $res = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap($app))->stream('/')->response;
     is [$res->status, $res->content], [200, 'part'], 'what was sent stands: no second start';
     is $res->exception, exact_ref($error), 'and the error goes on';
 };
 
 subtest 'a WebSocket before accept is refused with an HTTP response' => sub {
-    my $client = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->wrap(
+    my $client = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap(
         throws(http_error(status_code => 403, client_message => 'No.'))));
     my $ws = $client->websocket('/');
     ok $ws->refused, 'refused';
@@ -164,7 +164,7 @@ subtest 'a WebSocket before accept is refused with an HTTP response' => sub {
 };
 
 subtest 'an SSE stream before start is refused the same way' => sub {
-    my $client = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->wrap(
+    my $client = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap(
         throws(http_error(status_code => 404))));
     my $res = $client->sse('/');
     is [$res->status, $res->content], [404, 'Not Found'], 'an HTTP 404';
@@ -186,27 +186,27 @@ subtest 'lifespan passes straight through' => sub {
             }
         }
     };
-    my $client = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->wrap($inner), lifespan => 1);
+    my $client = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap($inner), lifespan => 1);
     $client->start;
     is $client->state->{ready}, 'yes', "the inner app's startup ran, and its state is there";
     $client->stop;
 
-    my $declining = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->wrap(throws("no lifespan here\n")),
+    my $declining = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap(throws("no lifespan here\n")),
         lifespan => 1);
     like dies { $declining->start }, qr/no lifespan here/, "a lifespan app's own error goes on as it is";
 };
 
 subtest 'an answer that dies: one error naming both' => sub {
-    my $res = PAGI::Test::Client->new(app => Local::BadAnswer->wrap(throws(http_error(status_code => 404))))->get('/');
+    my $res = PAGI::Test::Client->new(app => Local::BadAnswer->new->wrap(throws(http_error(status_code => 404))))->get('/');
     is $res->status, 500, "the client's 500";
     is $res->exception, "the error handler's answer failed: bad answer (while answering: 404 Not Found)\n",
         'the failure, then the error it was answering';
 
-    $res = PAGI::Test::Client->new(app => Local::NotAResponse->wrap(throws(http_error(status_code => 404))))->get('/');
+    $res = PAGI::Test::Client->new(app => Local::NotAResponse->new->wrap(throws(http_error(status_code => 404))))->get('/');
     like $res->exception, qr/\Athe error handler's answer failed: .+ \(while answering: 404 Not Found\)\n\z/s,
         'an answer that is not a response fails the same way';
 
-    $res = PAGI::Test::Client->new(app => Local::AnswersWithAnApp->wrap(throws(http_error(status_code => 404))))
+    $res = PAGI::Test::Client->new(app => Local::AnswersWithAnApp->new->wrap(throws(http_error(status_code => 404))))
         ->get('/');
     is $res->status, 500, 'an answer with no status: nothing of it is sent';
     like $res->exception, qr/\Athe error handler's answer failed: .+ \(while answering: 404 Not Found\)\n\z/s,
@@ -225,9 +225,9 @@ subtest 'a message outside ASCII is sent as UTF-8' => sub {
 
 subtest 'only the layers outside it add to its answer' => sub {
     my $app = throws(http_error(status_code => 404));
-    my $outside = PAGI::Test::Client->new(app => Local::AddHeader->wrap(PAGI::Middleware::ErrorHandler->wrap($app)));
+    my $outside = PAGI::Test::Client->new(app => Local::AddHeader->new->wrap(PAGI::Middleware::ErrorHandler->new->wrap($app)));
     is $outside->get('/')->header('x-layer'), 'yes', 'a layer outside it: its header is on the 404';
-    my $inside = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->wrap(Local::AddHeader->wrap($app)));
+    my $inside = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap(Local::AddHeader->new->wrap($app)));
     is $inside->get('/')->header('x-layer'), undef, 'a layer inside it: not';
 };
 
