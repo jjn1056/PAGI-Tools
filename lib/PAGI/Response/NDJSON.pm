@@ -11,7 +11,8 @@ use PAGI::Response::JSON;
 # known now: their lines are made here, so one JSON can't carry dies when
 # you build the response, and they are sent whole, with their length. A
 # source of items, an object with next_item, is asked for each as the
-# stream goes. body is code that writes them; a source goes in items.
+# stream goes. body is Stream's, as it is: code that writes, or a source of
+# chunks, bytes that are NDJSON already.
 sub prepare_body {
     my ($self, $args) = @_;
     Carp::croak('give items or body, not both: items for the values, body for code that writes them')
@@ -19,18 +20,19 @@ sub prepare_body {
     Carp::croak('items or body is required: items => \@items, or a source (an object with a next_item method), '
         . 'or body => async sub { my ($writer) = @_; ... }')
         unless exists $args->{items} || exists $args->{body};
-    if (!exists $args->{items}) {
-        return $args->{body} if ref $args->{body} eq 'CODE';
-        Carp::croak('body must be code, an async sub given the writer: a source of items goes in items');
-    }
     my $items = $args->{items};
     return join '', map { $self->format_item($_) } @$items if ref $items eq 'ARRAY';
-    return $items if Scalar::Util::blessed($items) && $items->can('next_item');
-    Carp::croak('items must be an array reference, or a source: an object with a next_item method');
+    Carp::croak('items must be an array reference, or a source: an object with a next_item method')
+        if exists $args->{items} && !(Scalar::Util::blessed($items) && $items->can('next_item'));
+    return $self->SUPER::prepare_body($args);    # a source of items, or Stream's body
 }
 
-# A source is asked for items, each written as a line.
-sub source_methods { return ('next_item', 'write_item') }
+# Stream's, and a source given as items: asked for items, each written as
+# a line.
+sub source_methods {
+    my ($self) = @_;
+    return ($self->SUPER::source_methods, items => ['next_item', 'write_item']);
+}
 
 sub default_content_type { return 'application/x-ndjson' }
 
@@ -92,9 +94,10 @@ as JSON, encoded as UTF-8, then a newline. JSON escapes a newline inside a
 string, so each item is one line. The type is C<application/x-ndjson>
 unless you give one.
 
-The items come one of three ways: an array of them, a source that is asked
-for each, or code that writes each with
-C<< $writer->write_item($value) >> (L</CONSTRUCTOR ARGUMENTS>). Everything
+The items come as C<items>, an array of them or a source that is asked for
+each; or as Stream's C<body>, code that writes each with
+C<< $writer->write_item($value) >>, or a source of bytes that are NDJSON
+already (L</CONSTRUCTOR ARGUMENTS>). Everything
 else, the writer, the end, cancellation when the client leaves and
 C<on_close>, is Stream's.
 
@@ -158,11 +161,16 @@ Anything else given as C<items> dies at C<new>.
 
 =item body
 
-For control over the writing: code, an async sub given the writer, which
+L<PAGI::Response::Stream>'s C<body>, exactly: what Stream takes, NDJSON
+takes.
+
+Code, an async sub given the writer, for control over the writing: it
 writes each item with C<write_item>, and can mix in C<on_close>, trailers,
 or a decision between items. C<undef> written this way is a C<null> line.
-Only code: a source of items goes in C<items>, and an object here dies at
-C<new>.
+
+Or a source of chunks, an object with C<next_chunk>: bytes that are NDJSON
+already, sent as they are and not encoded again. That is how an upstream
+NDJSON stream is relayed. A source of items goes in C<items>.
 
 =back
 
@@ -171,13 +179,14 @@ C<new>.
 =head2 prepare_body
 
 The body: C<items> made into lines now (an array), the source of items, or
-the C<body> code; it dies unless exactly one of C<items> and C<body> is
+Stream's C<body>; it dies unless exactly one of C<items> and C<body> is
 given.
 
 =head2 source_methods
 
-L<PAGI::Response::Stream/source_methods>: C<next_item> and C<write_item>, so
-a source gives items and each is written as a line.
+L<PAGI::Response::Stream/source_methods>, with C<items> added: a source
+given as C<items> is asked with C<next_item> and each item is written with
+C<write_item>, as a line. One given as C<body> is Stream's, chunks.
 
 =head2 format_item
 

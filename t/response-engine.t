@@ -527,7 +527,7 @@ subtest q{trailers are this request's: the writer ends by what the head declared
     package Local::CSVRows;    # a third-party item format: rows from a source of items, a line of CSV each
     use parent -norequire, q{PAGI::Response::Stream};
     sub default_content_type { q{text/csv; charset=utf-8} }
-    sub source_methods { return (q{next_item}, q{write_item}) }
+    sub source_methods { my ($self) = @_; return ($self->SUPER::source_methods, rows => [q{next_item}, q{write_item}]) }
     sub format_item { my ($self, $row) = @_; return Encode::encode(q{UTF-8}, join(q{,}, @$row) . "\r\n") }
 
     package Local::Orders;     # its source: next_item gives a row, undef at the end; close is counted
@@ -536,27 +536,31 @@ subtest q{trailers are this request's: the writer ends by what the head declared
     sub close { $_[0]{closed}++; return }
 }
 
-subtest q{source_methods: a format says how its sources are piped, and takes a source of items} => sub {
-    is [PAGI::Response::Stream->source_methods], [qw(next_chunk write)], q{Stream: chunks, written as they are};
+subtest q{source_methods: a format names an argument of its own for a source of items} => sub {
+    is { PAGI::Response::Stream->source_methods }, { body => [qw(next_chunk write)] }, q{Stream: a body source gives chunks, written as they are};
     my $orders = Local::Orders->new(rows => [[1, q{Zoë}], [2, q{Ada}]]);
-    my $response = Local::CSVRows->new(body => $orders, filename => q{orders.csv});
+    my $response = Local::CSVRows->new(rows => $orders, filename => q{orders.csv});
     my ($call, $sent) = recorded($response);
     is [map { $_->{body} // q{start} } @$sent], [q{start}, "1,Zo\xc3\xab\r\n", "2,Ada\r\n", q{}],
         q{each row the source gives is formatted by format_item and written, then the end};
     is [$orders->{calls}, $orders->{closed}], [3, 1], q{asked until undef, and closed once};
+    is $response->body, exact_ref($orders), q{the source is the body};
     is $response->headers, [[q{content-type}, q{text/csv; charset=utf-8}], [q{content-disposition}, q{attachment; filename="orders.csv"}]],
         q{typed and named as any response};
-    ($call, $sent) = recorded(Local::CSVRows->new(body => Local::Orders->new(rows => [[7]], futures => 1)));
+    ($call, $sent) = recorded(Local::CSVRows->new(rows => Local::Orders->new(rows => [[7]], futures => 1)));
     is [map { $_->{body} // q{start} } @$sent], [q{start}, "7\r\n", q{}], q{its next_item may return Futures};
-    is get_content(Local::CSVRows->new(body => async sub { await $_[0]->write_item([8, 9]) })), "8,9\r\n", q{code is still a body};
+
+    is get_content(Local::CSVRows->new(body => async sub { await $_[0]->write_item([8, 9]) })), "8,9\r\n", q{body is still its parent's: code};
+    is get_content(Local::CSVRows->new(body => Local::Rows->new(rows => [[5, 6]]))), "5,6\r\n",
+        q{or a source of chunks, sent as they are, not through format_item};
 
     my $at = qr/ at \Q${\ __FILE__}\E line/;
-    like dies { Local::CSVRows->new(body => Local::Rows->new(rows => [])) },
-        qr/\Abody must be a source or code: an object with a next_item method, or an async sub given the writer, .+$at/,
-        q{an object without the method the format asks with is refused, and the message names it};
-    like dies { PAGI::Response::Stream->new(body => $orders) }, qr/\Abody must be a source or code: an object with a next_chunk method, /,
-        q{Stream itself asks with next_chunk};
-    ok !PAGI::Response::Stream->can(q{_source_methods}), q{the hook is public: no private twin};
+    like dies { Local::CSVRows->new(rows => Local::Rows->new(rows => [])) }, qr/\Arows must be a source: an object with a next_item method$at/,
+        q{its own argument takes an object with the method it names, and says so};
+    like dies { Local::CSVRows->new(rows => [[1]]) }, qr/\Arows must be a source: an object with a next_item method$at/, q{not an array};
+    like dies { Local::CSVRows->new(body => $orders) }, qr/\Abody must be a source or code: an object with a next_chunk method, /,
+        q{and as body an object needs next_chunk, as for Stream};
+    like dies { Local::CSVRows->new }, qr/\Abody must be a source or code: /, q{neither: Stream's message};
 };
 
 sub get_content { return PAGI::Test::Client->new(app => $_[0])->get(q{/})->content }

@@ -203,11 +203,33 @@ subtest 'items or body, one of them' => sub {
         like dies { PAGI::Response::NDJSON->new(items => $bad) },
             qr/\Aitems must be an array reference, or a source: an object with a next_item method$at/, 'items: ' . (ref $bad || 'a string');
     }
-    for my $bad (q{abc}, Local::Items->new(items => [1])) {
-        like dies { PAGI::Response::NDJSON->new(body => $bad) }, qr/\Abody must be code, an async sub given the writer: a source of items goes in items$at/,
-            q{body is code only: } . (ref $bad ? q{a source goes in items} : q{a string});
-    }
+    like dies { PAGI::Response::NDJSON->new(body => q{abc}) }, qr/\Abody must be a source or code: an object with a next_chunk method, .+$at/,
+        q{body is Stream's body, checked as Stream checks it};
+    like dies { PAGI::Response::NDJSON->new(body => Local::Items->new(items => [1])) }, qr/\Abody must be a source or code: an object with a next_chunk method, /,
+        q{a source of items given as body has no next_chunk: it goes in items};
     is get(PAGI::Response::NDJSON->new(body => writes({ a => 1 }, undef)))->content, qq({"a":1}\nnull\n), 'the code form writes items still, null included';
+};
+
+{
+    package Local::Lines;    # a source of chunks: bytes that are NDJSON already, as an upstream stream relayed
+    sub new { my ($class, @chunks) = @_; return bless { chunks => [@chunks], closed => 0 }, $class }
+    sub next_chunk { return shift @{ $_[0]{chunks} } }
+    sub close { $_[0]{closed}++; return }
+}
+
+subtest "body is Stream's body: code, or a source of chunks sent as they are" => sub {
+    my $upstream = Local::Lines->new(qq({"a":1}\n{"b"), qq(:2}\n));
+    my $response = PAGI::Response::NDJSON->new(body => $upstream);
+    isa_ok $response, 'PAGI::Response::Stream';
+    my ($call, $sent) = recorded($response);
+    is [map { $_->{body} // 'start' } @$sent], ['start', qq({"a":1}\n{"b"), qq(:2}\n), ''],
+        'a next_chunk source: its bytes as given, not encoded again, whatever the chunk boundaries';
+    is [$response->headers, $upstream->{closed}], [[['content-type', 'application/x-ndjson']], 1], 'typed as NDJSON, no length, and closed once';
+    is get(PAGI::Response::NDJSON->new(body => writes({ a => 1 }, 'two')))->content, qq({"a":1}\n"two"\n), 'code writes items, as before';
+    is get(PAGI::Response::NDJSON->new(items => Local::Items->new(items => [{ a => 1 }, 'two'])))->content, qq({"a":1}\n"two"\n),
+        'and a source given as items gives items, each encoded';
+    is { PAGI::Response::NDJSON->source_methods }, { body => [qw(next_chunk write)], items => [qw(next_item write_item)] },
+        'source_methods: by the argument the source came as';
 };
 
 done_testing;
