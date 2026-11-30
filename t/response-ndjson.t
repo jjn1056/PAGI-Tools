@@ -3,6 +3,7 @@ use warnings;
 use utf8;
 use Test2::V0;
 use Future;
+use Scalar::Util ();
 use Future::AsyncAwait;
 use PAGI::Test::Client;
 use Test::Lib;
@@ -231,6 +232,23 @@ subtest "body is Stream's body: code, or a source of chunks sent as they are" =>
         'and a source given as items gives items, each encoded';
     isa_ok(PAGI::Response::NDJSON->new(items => Local::Items->new(items => [1]))->body, 'PAGI::Response::Stream::Items');
     is(PAGI::Response::NDJSON->new(body => $upstream)->body, exact_ref($upstream), 'a body source is the body, as given');
+};
+
+{
+    package Local::Numbered;    # a format of NDJSON's own, with an argument of its own that format_item uses
+    use parent -norequire, 'PAGI::Response::NDJSON';
+    sub prepare { my ($self, $args) = @_; $self->{from} = $args->{from}; return $self->SUPER::prepare($args) }
+    sub format_item { my ($self, $item) = @_; return $self->{from}++ . ' ' . $self->SUPER::format_item($item) }
+}
+
+subtest "format_item: the response's own, for every way the items come" => sub {
+    is get(Local::Numbered->new(from => 5, items => ['a', 'b']))->content, qq(5 "a"\n6 "b"\n), 'an array';
+    is get(Local::Numbered->new(from => 5, items => Local::Items->new(items => ['a', 'b'])))->content, qq(5 "a"\n6 "b"\n),
+        "a source: this response's format_item, with what it was built with";
+    is get(Local::Numbered->new(from => 5, body => writes('a', 'b')))->content, qq(5 "a"\n6 "b"\n), 'and write_item in code';
+    my $weak = Local::Numbered->new(from => 1, items => Local::Items->new(items => []));
+    Scalar::Util::weaken($weak);
+    is $weak, undef, 'a response built with a source of items, and dropped, is freed: its body does not keep it';
 };
 
 done_testing;
