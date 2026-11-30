@@ -401,8 +401,9 @@ subtest q{headers for a subclass author: one value read plainly, and no field se
     }
 
     package Local::Callable;    # a blessed code reference that is also a source
-    sub new { my $n = 0; return bless sub { die "called as code\n" }, shift }
-    sub next_chunk { return $Local::Callable::done++ ? undef : q{from next_chunk} }
+    my $asked = 0;
+    sub new { return bless sub { die "called as code\n" }, shift }
+    sub next_chunk { return $asked++ ? undef : q{from next_chunk} }
 }
 
 subtest q{body, a source: the stream asks it for each chunk and writes it} => sub {
@@ -435,6 +436,60 @@ subtest q{body, a source: the stream asks it for each chunk and writes it} => su
 
     ($call, $sent) = recorded(PAGI::Response::Stream->new(body => Local::Rows->new(rows => [[1]]), has_trailers => 1));
     is $sent->[-1], { type => q{http.response.trailers}, headers => [] }, q{a source returns no trailers: declared, they are an empty list};
+};
+
+{
+    package Local::Closing;    # rows with a close, counted
+    use parent -norequire, q{Local::Rows};
+    sub close { my ($self) = @_; $self->{closed}++; return $self->{close_future} // () }
+}
+
+subtest q{close: a source that has one is closed once, however the stream ends} => sub {
+    my $finished = Local::Closing->new(rows => [[1], [2]]);
+    my ($call, $sent) = recorded(PAGI::Response::Stream->new(body => $finished));
+    is [$call->is_done, $finished->{closed}, $sent->[-1]{more}], [1, 1, 0], q{finished: closed once, after the end was sent};
+
+    my $connection = PAGI::Test::ConnectionState->new;
+    my $left = Local::Closing->new(rows => [[1], [2], [3]], futures => 1, gate => 2);
+    ($call) = recorded(PAGI::Response::Stream->new(body => $left), q{pagi.connection} => $connection);
+    is $left->{closed}, 0, q{not while the stream runs};
+    $connection->_mark_disconnected(q{client_closed});
+    is [$call->is_done, $left->{closed}], [1, 1], q{the client leaves: closed once, with rows still to give};
+
+    my $early = Local::Closing->new(rows => [[1]], dies_at => 1);
+    ($call) = recorded(PAGI::Response::Stream->new(body => $early));
+    is [$call->failure, $early->{closed}], ["no cursor\n", 1], q{it dies before its first chunk: closed once, and call fails with its error};
+    my $late = Local::Closing->new(rows => [[1], [2]], dies_at => 2);
+    ($call) = recorded(PAGI::Response::Stream->new(body => $late));
+    is [$call->failure, $late->{closed}], ["no cursor\n", 1], q{it dies later: closed once};
+
+    my $gone = PAGI::Test::ConnectionState->new;
+    $gone->_mark_disconnected(q{client_closed});
+    my $never = Local::Closing->new(rows => [[1]]);
+    ($call) = recorded(PAGI::Response::Stream->new(body => $never), q{pagi.connection} => $gone);
+    is [$call->is_done, $never->{calls}, $never->{closed}], [1, 0, 1], q{the client had gone before the stream began: never asked, and still closed once};
+
+    my $slow = Local::Closing->new(rows => [[1]], close_future => Future->new);
+    ($call) = recorded(PAGI::Response::Stream->new(body => $slow));
+    ok !$call->is_ready, q{a close that returns a Future is waited for};
+    $slow->{close_future}->done;
+    ok $call->is_done, q{and call is done once it is};
+
+    my $plain = Local::Rows->new(rows => [[1]]);
+    ($call) = recorded(PAGI::Response::Stream->new(body => $plain));
+    ok $call->is_done && !$plain->{closed}, q{a source with no close is left alone};
+
+    my $piped = Local::Closing->new(rows => [[1]]);
+    my ($outcome, $closed_when_piped);
+    ($call, $sent) = recorded(PAGI::Response::Stream->new(body => async sub {
+        my ($writer) = @_;
+        $writer->on_close(sub { $outcome = $_[0]->outcome . q{, closed } . $piped->{closed} });
+        await $writer->write(q{head});
+        await $writer->pipe_from($piped);
+        $closed_when_piped = $piped->{closed};
+    }));
+    is $closed_when_piped, 0, q{pipe_from: not closed when its last chunk is written};
+    is [$piped->{closed}, $outcome], [1, q{finished, closed 0}], q{but once the stream has ended, after the callbacks set before it};
 };
 
 subtest q{body: a source or code, and nothing else} => sub {

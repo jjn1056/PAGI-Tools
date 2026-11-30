@@ -36,11 +36,28 @@ sub write_item {
 
 # Every chunk of a source, written in turn: its next_chunk returns bytes or
 # a Future of them, and undef when there are no more.
-async sub pipe_from {
+sub pipe_from {
     my ($self, $source) = @_;
-    while (defined(my $chunk = await Future->wrap($source->next_chunk))) {
-        await $self->write($chunk);
+    return $self->_pipe($source, 'next_chunk', 'write');
+}
+
+# A source's pieces, each asked for with one method and written with
+# another, until it gives undef. Its close, if it has one, is called when
+# the stream ends, however it ends.
+async sub _pipe {
+    my ($self, $source, $next, $write) = @_;
+    $self->_closes($source);
+    while (defined(my $piece = await Future->wrap($source->$next))) {
+        await $self->$write($piece);
     }
+    return;
+}
+
+# A source with a close has it called once the stream has ended: finished,
+# left or failed. As WSGI, Rack and PSGI call an optional close on a body.
+sub _closes {
+    my ($self, $source) = @_;
+    $self->on_close(sub { $source->close }) if $source->can('close');
     return;
 }
 
@@ -155,6 +172,13 @@ object with C<next_chunk>, returning bytes or a Future of them; each chunk
 is written, and waited for, before the next is asked for. Empty chunks are
 skipped. The source should be the request's own: a client leaving cancels
 the Future C<next_chunk> returned.
+
+If the source has a C<close> method, it is called once when the stream
+ends, however it ends: finished, the client gone, or failed, and whether or
+not the source had given its last chunk. It is called as an C<on_close>
+callback is, after the outcome is set, and may return a Future, which is
+waited for. A source without one is left alone. WSGI (PEP 3333), Rack and
+PSGI give a response body the same optional C<close>.
 
 =head2 on_close
 

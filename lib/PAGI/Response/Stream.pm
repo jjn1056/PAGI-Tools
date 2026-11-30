@@ -68,9 +68,13 @@ sub start {
     return async sub {
         my ($send) = @_;
         my $connection = $scope->{'pagi.connection'};
-        return if defined $connection->disconnect_reason;   # gone before we began
-
         my $writer = $self->writer_class->_new(response => $self, head => $head, send => $send, connection => $connection);
+        if (defined $connection->disconnect_reason) {    # gone before we began: nothing runs
+            return unless $source;
+            $writer->_closes($source);              # but a source is still closed
+            await $writer->_ended('disconnected');
+            return;
+        }
         my $ok = eval {
             # The body's own Future goes to run_until_end, so a cancel of it is
             # reported; its trailers are what the body returned. A call that
@@ -291,6 +295,18 @@ C<undef>, or a Future of it, is the end. Empty chunks are skipped. It is
 the same contract as L<PAGI::Response::Writer/pipe_from>, which is what the
 stream uses. A source that dies before its first chunk has sent nothing,
 so the error can still be answered with another response.
+
+A source may have a C<close> method. It is called exactly once when the
+stream ends, for any reason: the source gave its last chunk, the client
+left, something failed, or the client had gone before the stream began and
+the source was never asked. That is where a cursor is finished or a handle
+closed:
+
+        sub close ($self) { $self->{cursor}->finish }
+
+It may return a Future, which is waited for; a C<close> that dies is warned
+about, as an C<on_close> callback is. WSGI (PEP 3333), Rack and PSGI call
+an optional C<close> on a response body in the same way.
 
 Code is for control over the writing: text and bytes mixed, items of a
 format (C<write_item>), several sources one after another, a decision
