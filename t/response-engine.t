@@ -279,4 +279,50 @@ subtest q{a stream to a client that has gone: the body never runs; the start and
         q{the engine sends the start and an empty body: a send to a closed connection does nothing, by the spec};
 };
 
+{
+    package Local::Missing;    # a File that answers 404 with the file as the page, whatever the request asks
+    use parent -norequire, q{PAGI::Response::File};
+    sub start { my ($self, $head, $scope) = @_; $head->status(404); return $self->SUPER::start($head, $scope) }
+
+    package Local::Digest;     # a File with an ETag of its own, added to the head for each request
+    use parent -norequire, q{PAGI::Response::File};
+    sub start { my ($self, $head, $scope) = @_; $head->add(q{etag}, q{"v7"}); return $self->SUPER::start($head, $scope) }
+
+    package Local::Cached;     # a stream with trailers that answers a client that has it with a bare 304
+    use parent -norequire, q{PAGI::Response::Stream};
+    sub start {
+        my ($self, $head, $scope) = @_;
+        return $self->SUPER::start($head, $scope) unless grep { $_->[0] eq q{if-none-match} } @{ $scope->{headers} };
+        $head->status(304);
+        return undef;
+    }
+}
+
+subtest q{the head decides: what a subclass sets before SUPER::start is what its parent goes by} => sub {
+    my $whole = { type => q{http.response.body}, file => $path };
+    for my $request ([q{range}, q{bytes=0-9}], [q{if-none-match}, q{*}], [q{if-modified-since}, q{Mon, 01 Jan 2035 00:00:00 GMT}]) {
+        my (undef, $sent) = recorded(Local::Missing->new(path => $path), headers => [$request]);
+        is [$sent->[0]{status}, $sent->[1]], [404, $whole], "File: a 404 set on the head stays a 404 with $request->[0], and the whole file goes";
+        is [map { $_->[1] } grep { $_->[0] eq q{content-length} } @{ $sent->[0]{headers} }], [100], q{with its whole length};
+    }
+    my $digest = Local::Digest->new(path => $path);
+    my (undef, $sent) = recorded($digest);
+    is [map { $_->[1] } grep { $_->[0] eq q{etag} } @{ $sent->[0]{headers} }], [q{"v7"}], q{File: an ETag a subclass adds to the head is the only one sent};
+    (undef, $sent) = recorded($digest, headers => [[q{if-none-match}, q{"v7"}]]);
+    is $sent->[0]{status}, 304, q{If-None-Match is compared against it};
+    (undef, $sent) = recorded($digest, headers => [[q{range}, q{bytes=0-9}], [q{if-range}, q{"v7"}]]);
+    is $sent->[0]{status}, 206, q{and If-Range};
+    (undef, $sent) = recorded($digest, headers => [[q{range}, q{bytes=0-9}], [q{if-range}, q{"other"}]]);
+    is $sent->[0]{status}, 200, q{another: the whole file};
+
+    my $cached = Local::Cached->new(has_trailers => 1, body => async sub { await $_[0]->write(q{a}); return [[q{x-sum}, 1]] });
+    (undef, $sent) = recorded($cached, headers => [[q{if-none-match}, q{"x"}]]);
+    is $sent, [{ type => q{http.response.start}, status => 304, headers => [] }, { type => q{http.response.body}, body => q{}, more => 0 }],
+        q{Stream: a subclass that answers 304 from start sends a clean one, no trailers promised};
+    (undef, $sent) = recorded($cached);
+    is [$sent->[0]{trailers}, map { $_->{type} } @$sent], [1, qw(http.response.start http.response.body http.response.body http.response.trailers)],
+        q{and its 200 still declares and sends its trailers};
+    is $sent->[-1]{headers}, [[q{x-sum}, 1]], q{the ones the body returned};
+};
+
 done_testing;

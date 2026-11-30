@@ -58,11 +58,11 @@ sub connection { return $_[0]{connection} }
 sub outcome { return $_[0]{outcome} }
 
 # The end: the last body event, then the
-# trailers if the response declared them (none given is an empty list).
+# trailers if this request's head declared them (none given is an empty list).
 async sub _end {
     my ($self, $trailers) = @_;
     await $self->{send}->({ type => 'http.response.body', body => '', more => 0 });
-    return unless $self->{response}->has_trailers;
+    return unless $self->{head}->trailers;
     await $self->{send}->({ type => 'http.response.trailers', headers => $trailers // [] });
     return;
 }

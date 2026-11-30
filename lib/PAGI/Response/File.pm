@@ -77,13 +77,16 @@ sub start {
     my @accept        = $ranges && !exists $given{'accept-ranges'} ? ['accept-ranges', 'bytes'] : ();
     my @length        = exists $given{'content-length'} ? () : ['content-length', $size];
 
-    if ($self->_not_modified($scope, $etag, $mtime)) {
+    # From here the head decides: conditions and ranges are for a 200, the
+    # status this request has now, which a subclass may have changed.
+    my $ok = $head->status eq '200';
+    if ($ok && _not_modified($scope, $etag, $mtime)) {
         $head->status(304);
         $head->add(@$_) for @validators;
         return undef;    # no body
     }
 
-    my @range = $ranges ? $self->_requested_range($scope, $size, $etag, $last_modified) : ();
+    my @range = $ok && $ranges ? _requested_range($scope, $size, $etag, $last_modified) : ();
     if (@range == 1) {    # unsatisfiable
         $head->status(416);
         $head->add(@$_) for ['content-range', "bytes */$size"], ['content-length', 0], @accept, @validators;
@@ -105,8 +108,8 @@ sub start {
 # for a GET of a 200 with ranges on, one bytes= range (RFC 9110 14.2 lets
 # a server ignore the rest), and an If-Range naming this file as it is.
 sub _requested_range {
-    my ($self, $scope, $size, $etag, $last_modified) = @_;
-    return () unless $self->{ranges} && $self->status eq '200' && ($scope->{method} // '') eq 'GET';
+    my ($scope, $size, $etag, $last_modified) = @_;
+    return () unless ($scope->{method} // '') eq 'GET';
     my $range = _request_header($scope, 'range');
     return () unless defined $range;
     my $if_range = _request_header($scope, 'if-range');
@@ -119,9 +122,9 @@ sub _requested_range {
 # alone: a weak match of any tag it lists, or *, means not modified.
 # Otherwise If-Modified-Since: not modified unless the file is newer.
 sub _not_modified {
-    my ($self, $scope, $etag, $mtime) = @_;
+    my ($scope, $etag, $mtime) = @_;
     my $method = $scope->{method} // '';
-    return 0 unless $self->status eq '200' && ($method eq 'GET' || $method eq 'HEAD');
+    return 0 unless $method eq 'GET' || $method eq 'HEAD';
     my $if_none_match = _request_header($scope, 'if-none-match');
     if (defined $if_none_match) {
         return 1 if $if_none_match =~ /\A\s*\*\s*\z/;

@@ -232,7 +232,6 @@ sub default_content_type { return undef }
 async sub call {
     my ($self, $scope, $receive, $send) = @_;
     my $head = PAGI::Response::Head->new(status => $self->status, headers => $self->headers);
-    $head->declare_trailers if $self->has_trailers;
     my $sender = $self->start($head, $scope);
     my $started;
     if ($sender) {

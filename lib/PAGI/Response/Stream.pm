@@ -54,12 +54,15 @@ sub format_item {
 # disconnect_reason, which knows at once.
 sub start {
     my ($self, $head, $scope) = @_;
+    # Streaming is what this request gets, so its trailers are declared now,
+    # on its head; a subclass that answers some other way never gets here.
+    $head->declare_trailers if $self->has_trailers;
     return async sub {
         my ($send) = @_;
         my $connection = $scope->{'pagi.connection'};
         return if defined $connection->disconnect_reason;   # gone before we began
 
-        my $writer = $self->writer_class->_new(response => $self, send => $send, connection => $connection);
+        my $writer = $self->writer_class->_new(response => $self, head => $head, send => $send, connection => $connection);
         my $ok = eval {
             # The body's own Future goes to run_until_end, so a cancel of it is
             # reported; its trailers are what the body returned. A call that

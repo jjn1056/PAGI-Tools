@@ -51,6 +51,9 @@ sub declare_trailers {
     return $self;
 }
 
+# Whether trailers were declared for this request.
+sub trailers { return $_[0]{trailers} ? 1 : 0 }
+
 # The http.response.start event.
 sub event {
     my ($self) = @_;
@@ -102,6 +105,10 @@ C<get> returns the head.
     $head->declare_trailers;
 
 The start will say trailers follow the body.
+
+=head2 trailers
+
+True if C<declare_trailers> was called for this request.
 
 =head2 event
 
