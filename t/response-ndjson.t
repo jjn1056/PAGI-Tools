@@ -190,8 +190,8 @@ subtest 'items, a source with a close: closed once, however the stream ends' => 
     ($call) = recorded(PAGI::Response::NDJSON->new(items => $never), $gone);
     is [$never->{calls}, $never->{closed}], [0, 1], 'the client had gone before it began: never asked, still closed';
     my $plain = Local::Items->new(items => [1]);
-    ($call) = recorded(PAGI::Response::NDJSON->new(items => $plain));
-    ok $call->is_done && !$plain->{closed}, 'a source with no close is left alone';
+    is warnings { ($call) = recorded(PAGI::Response::NDJSON->new(items => $plain)) }, [], q{a source with no close: nothing is called, nothing warned};
+    ok $call->is_done && !$plain->{closed}, q{and the stream ends as any other};
 };
 
 subtest 'items or body, one of them' => sub {

@@ -476,8 +476,8 @@ subtest q{close: a source that has one is closed once, however the stream ends} 
     ok $call->is_done, q{and call is done once it is};
 
     my $plain = Local::Rows->new(rows => [[1]]);
-    ($call) = recorded(PAGI::Response::Stream->new(body => $plain));
-    ok $call->is_done && !$plain->{closed}, q{a source with no close is left alone};
+    is warnings { ($call) = recorded(PAGI::Response::Stream->new(body => $plain)) }, [], q{a source with no close: nothing is called, nothing warned};
+    ok $call->is_done && !$plain->{closed}, q{and the stream ends as any other};
 
     my $piped = Local::Closing->new(rows => [[1]]);
     my ($outcome, $closed_when_piped);
