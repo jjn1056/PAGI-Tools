@@ -203,7 +203,10 @@ subtest 'items or body, one of them' => sub {
         like dies { PAGI::Response::NDJSON->new(items => $bad) },
             qr/\Aitems must be an array reference, or a source: an object with a next_item method$at/, 'items: ' . (ref $bad || 'a string');
     }
-    like dies { PAGI::Response::NDJSON->new(body => 'abc') }, qr/\Abody must be a source or code: /, "body is Stream's, checked as Stream checks it";
+    for my $bad (q{abc}, Local::Items->new(items => [1])) {
+        like dies { PAGI::Response::NDJSON->new(body => $bad) }, qr/\Abody must be code, an async sub given the writer: a source of items goes in items$at/,
+            q{body is code only: } . (ref $bad ? q{a source goes in items} : q{a string});
+    }
     is get(PAGI::Response::NDJSON->new(body => writes({ a => 1 }, undef)))->content, qq({"a":1}\nnull\n), 'the code form writes items still, null included';
 };
 

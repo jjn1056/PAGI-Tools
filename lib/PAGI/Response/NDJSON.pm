@@ -7,18 +7,11 @@ use Carp ();
 use Scalar::Util ();
 use PAGI::Response::JSON;
 
-# Whether the body came as items is kept for when a source is piped.
-sub prepare {
-    my ($self, $args) = @_;
-    $self->{from_items} = exists $args->{items} ? 1 : 0;
-    return $self->SUPER::prepare($args);
-}
-
 # The body, from items or from body, one of them. Items in an array are all
 # known now: their lines are made here, so one JSON can't carry dies when
 # you build the response, and they are sent whole, with their length. A
 # source of items, an object with next_item, is asked for each as the
-# stream goes. body is Stream's: code that writes, or a source of chunks.
+# stream goes. body is code that writes them; a source goes in items.
 sub prepare_body {
     my ($self, $args) = @_;
     Carp::croak('give items or body, not both: items for the values, body for code that writes them')
@@ -26,18 +19,18 @@ sub prepare_body {
     Carp::croak('items or body is required: items => \@items, or a source (an object with a next_item method), '
         . 'or body => async sub { my ($writer) = @_; ... }')
         unless exists $args->{items} || exists $args->{body};
-    return $self->SUPER::prepare_body($args) unless exists $args->{items};
+    if (!exists $args->{items}) {
+        return $args->{body} if ref $args->{body} eq 'CODE';
+        Carp::croak('body must be code, an async sub given the writer: a source of items goes in items');
+    }
     my $items = $args->{items};
     return join '', map { $self->format_item($_) } @$items if ref $items eq 'ARRAY';
     return $items if Scalar::Util::blessed($items) && $items->can('next_item');
     Carp::croak('items must be an array reference, or a source: an object with a next_item method');
 }
 
-# A source given as items is asked for items, each written as a line.
-sub _source_methods {
-    my ($self) = @_;
-    return $self->{from_items} ? ('next_item', 'write_item') : $self->SUPER::_source_methods;
-}
+# A source is asked for items, each written as a line.
+sub source_methods { return ('next_item', 'write_item') }
 
 sub default_content_type { return 'application/x-ndjson' }
 
@@ -165,10 +158,11 @@ Anything else given as C<items> dies at C<new>.
 
 =item body
 
-Stream's C<body>, for control over the writing: code, an async sub given
-the writer, which writes each item with C<write_item>, and can mix in
-C<on_close>, trailers, or a decision between items. C<undef> written this
-way is a C<null> line.
+For control over the writing: code, an async sub given the writer, which
+writes each item with C<write_item>, and can mix in C<on_close>, trailers,
+or a decision between items. C<undef> written this way is a C<null> line.
+Only code: a source of items goes in C<items>, and an object here dies at
+C<new>.
 
 =back
 
@@ -177,8 +171,13 @@ way is a C<null> line.
 =head2 prepare_body
 
 The body: C<items> made into lines now (an array), the source of items, or
-Stream's C<body>; it dies unless exactly one of C<items> and C<body> is
+the C<body> code; it dies unless exactly one of C<items> and C<body> is
 given.
+
+=head2 source_methods
+
+L<PAGI::Response::Stream/source_methods>: C<next_item> and C<write_item>, so
+a source gives items and each is written as a line.
 
 =head2 format_item
 

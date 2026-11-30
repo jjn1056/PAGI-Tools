@@ -523,6 +523,42 @@ subtest q{trailers are this request's: the writer ends by what the head declared
     is [exists $sent->[0]{trailers}, $sent->[-1]{type}], [q{}, q{http.response.body}], q{not declared for the next: none promised, none sent};
 };
 
+{
+    package Local::CSVRows;    # a third-party item format: rows from a source of items, a line of CSV each
+    use parent -norequire, q{PAGI::Response::Stream};
+    sub default_content_type { q{text/csv; charset=utf-8} }
+    sub source_methods { return (q{next_item}, q{write_item}) }
+    sub format_item { my ($self, $row) = @_; return Encode::encode(q{UTF-8}, join(q{,}, @$row) . "\r\n") }
+
+    package Local::Orders;     # its source: next_item gives a row, undef at the end; close is counted
+    sub new { my ($class, %args) = @_; return bless { closed => 0, calls => 0, %args }, $class }
+    sub next_item { my ($self) = @_; $self->{calls}++; my $row = shift @{ $self->{rows} }; return $self->{futures} ? Future->done($row) : $row }
+    sub close { $_[0]{closed}++; return }
+}
+
+subtest q{source_methods: a format says how its sources are piped, and takes a source of items} => sub {
+    is [PAGI::Response::Stream->source_methods], [qw(next_chunk write)], q{Stream: chunks, written as they are};
+    my $orders = Local::Orders->new(rows => [[1, q{Zoë}], [2, q{Ada}]]);
+    my $response = Local::CSVRows->new(body => $orders, filename => q{orders.csv});
+    my ($call, $sent) = recorded($response);
+    is [map { $_->{body} // q{start} } @$sent], [q{start}, "1,Zo\xc3\xab\r\n", "2,Ada\r\n", q{}],
+        q{each row the source gives is formatted by format_item and written, then the end};
+    is [$orders->{calls}, $orders->{closed}], [3, 1], q{asked until undef, and closed once};
+    is $response->headers, [[q{content-type}, q{text/csv; charset=utf-8}], [q{content-disposition}, q{attachment; filename="orders.csv"}]],
+        q{typed and named as any response};
+    ($call, $sent) = recorded(Local::CSVRows->new(body => Local::Orders->new(rows => [[7]], futures => 1)));
+    is [map { $_->{body} // q{start} } @$sent], [q{start}, "7\r\n", q{}], q{its next_item may return Futures};
+    is get_content(Local::CSVRows->new(body => async sub { await $_[0]->write_item([8, 9]) })), "8,9\r\n", q{code is still a body};
+
+    my $at = qr/ at \Q${\ __FILE__}\E line/;
+    like dies { Local::CSVRows->new(body => Local::Rows->new(rows => [])) },
+        qr/\Abody must be a source or code: an object with a next_item method, or an async sub given the writer, .+$at/,
+        q{an object without the method the format asks with is refused, and the message names it};
+    like dies { PAGI::Response::Stream->new(body => $orders) }, qr/\Abody must be a source or code: an object with a next_chunk method, /,
+        q{Stream itself asks with next_chunk};
+    ok !PAGI::Response::Stream->can(q{_source_methods}), q{the hook is public: no private twin};
+};
+
 sub get_content { return PAGI::Test::Client->new(app => $_[0])->get(q{/})->content }
 
 done_testing;

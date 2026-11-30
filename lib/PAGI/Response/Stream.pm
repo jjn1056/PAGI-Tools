@@ -23,15 +23,17 @@ sub prepare_has_trailers {
     return $args->{has_trailers} ? 1 : 0;
 }
 
-# The body: a source, an object whose next_chunk gives the chunks (pull),
-# or code, an async sub given the writer (push). An object is looked at
+# The body: a source, an object asked for each chunk (pull), with the
+# method source_methods names, next_chunk here; or code, an async sub given
+# the writer (push). An object is looked at
 # first, so a blessed code reference with a next_chunk is a source.
 sub prepare_body {
     my ($self, $args) = @_;
     my $body = $args->{body};
-    return $body if Scalar::Util::blessed($body) && $body->can('next_chunk');
+    my ($next) = $self->source_methods;
+    return $body if Scalar::Util::blessed($body) && $body->can($next);
     return $body if ref $body eq 'CODE';
-    Carp::croak('body must be a source or code: an object with a next_chunk method, '
+    Carp::croak("body must be a source or code: an object with a $next method, "
         . 'or an async sub given the writer, body => async sub { my ($writer) = @_; ... }');
 }
 
@@ -44,8 +46,9 @@ sub prepare_headers {
 }
 
 # How a source is piped: the method it is asked with, and the writer's
-# method each piece is written with. Chunks, written as they are.
-sub _source_methods { return ('next_chunk', 'write') }
+# method each piece it gives is written with. Chunks, written as they are.
+# A format whose sources give items says so here.
+sub source_methods { return ('next_chunk', 'write') }
 
 # The class of the writer the body is given. A subclass names its own.
 sub writer_class { return 'PAGI::Response::Writer' }
@@ -88,7 +91,7 @@ sub start {
             # resolves with the client still there means the body finished.
             my $body_work;
             await $connection->run_until_end(sub {
-                $body_work = Future->call(sub { $source ? $writer->_pipe($source, $self->_source_methods) : $body->($writer) });
+                $body_work = Future->call(sub { $source ? $writer->_pipe($source, $self->source_methods) : $body->($writer) });
             });
             await $writer->_end($body_work->get) if $connection->is_connected;
             1;
@@ -256,6 +259,18 @@ works; see L</SUBCLASSING>.
 
 The bytes L<PAGI::Response::Writer/write_item> writes for an item: here,
 the item as it is. A format overrides it; see L</SUBCLASSING>.
+
+=head2 source_methods
+
+    sub source_methods { ('next_item', 'write_item') }
+
+How a source given as the body is piped: the name of the method it is
+asked with for each next piece, and the name of the
+L<PAGI::Response::Writer> method each piece is written with. Here
+C<next_chunk> and C<write>: chunks of bytes, written as they are. A format
+whose sources give items returns C<next_item> and C<write_item>, so each
+goes through C<format_item>; see L</SUBCLASSING>. The first also decides
+which objects C<new> accepts as a C<body>.
 
 =head2 prepare_body
 
@@ -480,6 +495,22 @@ of CSV:
     my $response = CSV::Rows->new(body => async sub ($writer) {
         for my $id (1 .. 3) { await $writer->write_item([$id, "row $id"]) }
     });
+
+For such a format to take a source of items as its C<body>, it says how a
+source is piped, with C<source_methods>: the method the source is asked
+with, and the writer's method each thing it gives is written with. With
+this added to the class above,
+
+        sub source_methods { ('next_item', 'write_item') }
+
+its body may be an object with C<next_item>, each row it gives formatted by
+C<format_item>; its optional C<close> is called once when the stream ends,
+as any source's is (L</PULL OR PUSH>):
+
+    my $response = CSV::Rows->new(body => Orders->new(cursor => $cursor), filename => 'orders.csv');
+
+Code still works as the body, and the check at C<new> names the method an
+object needs.
 
 A format whose content can also be all in hand returns it, as bytes, from
 C<prepare_body>: such a response isn't streamed, but sent whole, with its
