@@ -14,17 +14,7 @@ use PAGI::Response::Writer;
 sub prepare {
     my ($self, $args) = @_;
     $self->{has_trailers} = $self->prepare_has_trailers($args);
-    $self->{source_argument} = $self->prepare_source_argument($args);
     return $self->SUPER::prepare($args);
-}
-
-# Which argument carries the body: one of those source_methods names that
-# you gave, a format's own before body; body when you gave none of them.
-sub prepare_source_argument {
-    my ($self, $args) = @_;
-    my %methods = $self->source_methods;
-    my ($given) = grep { exists $args->{$_} } sort { ($a eq 'body') <=> ($b eq 'body') || $a cmp $b } keys %methods;
-    return $given // 'body';
 }
 
 # Trailers follow if you say so.
@@ -33,19 +23,16 @@ sub prepare_has_trailers {
     return $args->{has_trailers} ? 1 : 0;
 }
 
-# The body: a source, an object asked for each piece (pull) with the method
-# source_methods names for the argument it came by, next_chunk for body; or,
-# as body, code: an async sub given the writer (push). An object is looked
-# at first, so a blessed code reference with a next_chunk is a source.
+# The body: a source, an object asked for each chunk with next_chunk (pull),
+# or code, an async sub given the writer (push). An object is looked at
+# first, so a blessed code reference with a next_chunk is a source. A
+# format with another way to give its content makes it into one of these.
 sub prepare_body {
     my ($self, $args) = @_;
-    my $from   = $self->{source_argument};
-    my $body   = $args->{$from};
-    my ($next) = @{ { $self->source_methods }->{$from} };
-    return $body if Scalar::Util::blessed($body) && $body->can($next);
-    Carp::croak("$from must be a source: an object with a $next method") if $from ne 'body';
+    my $body = $args->{body};
+    return $body if Scalar::Util::blessed($body) && $body->can('next_chunk');
     return $body if ref $body eq 'CODE';
-    Carp::croak("body must be a source or code: an object with a $next method, "
+    Carp::croak('body must be a source or code: an object with a next_chunk method, '
         . 'or an async sub given the writer, body => async sub { my ($writer) = @_; ... }');
 }
 
@@ -56,12 +43,6 @@ sub prepare_headers {
     my ($self, $args, %prepared) = @_;
     return $self->SUPER::prepare_headers($args, %prepared, body => ref $prepared{body} ? undef : $prepared{body});
 }
-
-# How a source is piped, by the argument it is given as: the method it is
-# asked with, and the writer's method each piece it gives is written with.
-# As body: chunks, written as they are. A format with an argument of its
-# own for a source of items adds it here.
-sub source_methods { return (body => ['next_chunk', 'write']) }
 
 # The class of the writer the body is given. A subclass names its own.
 sub writer_class { return 'PAGI::Response::Writer' }
@@ -104,7 +85,7 @@ sub start {
             # resolves with the client still there means the body finished.
             my $body_work;
             await $connection->run_until_end(sub {
-                $body_work = Future->call(sub { $source ? $writer->_pipe($source, @{ { $self->source_methods }->{ $self->{source_argument} } }) : $body->($writer) });
+                $body_work = Future->call(sub { $source ? $writer->pipe_from($source) : $body->($writer) });
             });
             await $writer->_end($body_work->get) if $connection->is_connected;
             1;
@@ -273,33 +254,9 @@ works; see L</SUBCLASSING>.
 The bytes L<PAGI::Response::Writer/write_item> writes for an item: here,
 the item as it is. A format overrides it; see L</SUBCLASSING>.
 
-=head2 source_methods
-
-    sub source_methods ($self) { ($self->SUPER::source_methods, rows => ['next_item', 'write_item']) }
-
-How a source is piped, by the argument it is given as: for each argument
-name, the method the source is asked with for its next piece, and the
-L<PAGI::Response::Writer> method each piece is written with. Here there is
-one, C<< body => ['next_chunk', 'write'] >>: chunks of bytes, written as
-they are.
-
-A format adds an argument of its own for a source of items, after its
-parent's, as above: then C<< rows => $source >> is accepted at C<new> if
-the object has C<next_item>, and each item it gives is written with
-C<write_item>, so through C<format_item>. C<body> stays what it is here.
-See L</SUBCLASSING>.
-
-=head2 prepare_source_argument
-
-    my $name = $response->prepare_source_argument($args);
-
-Which argument carries the body: one of those C<source_methods> names that
-you gave, a format's own before C<body>; C<body> when you gave none.
-
 =head2 prepare_body
 
-The body, from the argument that carries it: C<body>, checked to be a
-source or code, or a format's own argument, checked to be a source.
+C<body>, checked to be a source or code.
 
 =head2 prepare_has_trailers
 
@@ -526,24 +483,39 @@ of CSV:
         for my $id (1 .. 3) { await $writer->write_item([$id, "row $id"]) }
     });
 
-For such a format to take a source of items, it names an argument of its
-own for one, with C<source_methods>: the method the source is asked with,
-and the writer's method each thing it gives is written with. With this
-added to the class above,
+Stream knows one kind of source, an object with C<next_chunk>, and a
+format doesn't teach it another. A format with an argument of its own for
+its content converts that argument into a C<body> when the response is
+built, and everything after is Stream's. For a source of items there is
+L<PAGI::Response::Stream::Items>, which makes one into a source of chunks,
+given the code that formats an item. With this added to the class above,
+C<rows> may be an object with C<next_item>:
 
-        sub source_methods ($self) {
-            return ($self->SUPER::source_methods, rows => ['next_item', 'write_item']);
+        use PAGI::Response::Stream::Items;
+
+        sub line ($row) { Encode::encode('UTF-8', join(',', @$row) . "\r\n") }
+
+        sub format_item ($self, $row) { line($row) }    # in place of the one above
+
+        sub prepare ($self, $args) {
+            $args = { %$args, body => PAGI::Response::Stream::Items->new(source => $args->{rows}, format => \&line) }
+                if exists $args->{rows};
+            return $self->SUPER::prepare($args);
         }
-
-C<rows> may be an object with C<next_item>, each row it gives formatted by
-C<format_item>; its optional C<close> is called once when the stream ends,
-as any source's is (L</PULL OR PUSH>):
 
     my $response = CSV::Rows->new(rows => Orders->new(cursor => $cursor), filename => 'orders.csv');
 
-C<body> is still Stream's, code or a source of chunks sent as they are: a
-subclass adds to what its parent takes, and refuses none of it. Anything
-else given as C<rows> dies at C<new>, naming the method an object needs.
+Each row the source gives is formatted and sent; its optional C<close> is
+called once when the stream ends, with the outcome, as any source's is
+(L</PULL OR PUSH>). What isn't a source of items dies at C<new>, from
+Items. C<body> is still Stream's, code or a source of chunks: a subclass
+adds to what its parent takes, and refuses none of it. This class doesn't
+check that only one of C<rows> and C<body> was given: C<rows> replaces a
+C<body> given with it. L<PAGI::Response::NDJSON> does check, for C<items>.
+
+The formatter is a plain function here, not a closure over C<$self>: the
+response holds its body, so a body that held the response would be a
+cycle.
 
 A format whose content can also be all in hand returns it, as bytes, from
 C<prepare_body>: such a response isn't streamed, but sent whole, with its
@@ -581,6 +553,6 @@ kept and awaited together; see L<PAGI::Response::Writer/DESCRIPTION>.
 
 =head1 SEE ALSO
 
-L<PAGI::Response::Writer>, L<PAGI::Response>
+L<PAGI::Response::Writer>, L<PAGI::Response::Stream::Items>, L<PAGI::Response>
 
 =cut

@@ -36,19 +36,11 @@ sub write_item {
 
 # Every chunk of a source, written in turn: its next_chunk returns bytes or
 # a Future of them, and undef when there are no more.
-sub pipe_from {
+async sub pipe_from {
     my ($self, $source) = @_;
-    return $self->_pipe($source, 'next_chunk', 'write');
-}
-
-# A source's pieces, each asked for with one method and written with
-# another, until it gives undef. Its close, if it has one, is called when
-# the stream ends, however it ends.
-async sub _pipe {
-    my ($self, $source, $next, $write) = @_;
     $self->_closes($source);
-    while (defined(my $piece = await Future->wrap($source->$next))) {
-        await $self->$write($piece);
+    while (defined(my $chunk = await Future->wrap($source->next_chunk))) {
+        await $self->write($chunk);
     }
     return;
 }

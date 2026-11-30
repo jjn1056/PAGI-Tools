@@ -6,13 +6,14 @@ use parent 'PAGI::Response::Stream';
 use Carp ();
 use Scalar::Util ();
 use PAGI::Response::JSON;
+use PAGI::Response::Stream::Items;
 
-# The body, from items or from body, one of them. Items in an array are all
-# known now: their lines are made here, so one JSON can't carry dies when
-# you build the response, and they are sent whole, with their length. A
-# source of items, an object with next_item, is asked for each as the
-# stream goes. body is Stream's, as it is: code that writes, or a source of
-# chunks, bytes that are NDJSON already.
+# The body, from items or from body, one of them; items are made into what
+# Stream takes. In an array they are all known now: their lines are made
+# here, so one JSON can't carry dies when you build the response, and they
+# are sent whole, with their length. A source of items, an object with
+# next_item, becomes a source of chunks, each item its line. body is
+# Stream's, as it is.
 sub prepare_body {
     my ($self, $args) = @_;
     Carp::croak('give items or body, not both: items for the values, body for code that writes them')
@@ -22,16 +23,13 @@ sub prepare_body {
         unless exists $args->{items} || exists $args->{body};
     my $items = $args->{items};
     return join '', map { $self->format_item($_) } @$items if ref $items eq 'ARRAY';
+    return $self->SUPER::prepare_body($args) unless exists $args->{items};
     Carp::croak('items must be an array reference, or a source: an object with a next_item method')
-        if exists $args->{items} && !(Scalar::Util::blessed($items) && $items->can('next_item'));
-    return $self->SUPER::prepare_body($args);    # a source of items, or Stream's body
-}
-
-# Stream's, and a source given as items: asked for items, each written as
-# a line.
-sub source_methods {
-    my ($self) = @_;
-    return ($self->SUPER::source_methods, items => ['next_item', 'write_item']);
+        unless Scalar::Util::blessed($items) && $items->can('next_item');
+    # The response holds its body, so the body holds the response weakly:
+    # it is only asked for a chunk while the response is being served.
+    Scalar::Util::weaken(my $response = $self);
+    return PAGI::Response::Stream::Items->new(source => $items, format => sub { $response->format_item($_[0]) });
 }
 
 sub default_content_type { return 'application/x-ndjson' }
@@ -129,9 +127,11 @@ anything is sent. They go as one body event, with a Content-Length, as a
 L<PAGI::Response::JSON>'s body does; nothing is streamed. An C<undef> in
 the array is a C<null> line.
 
-Or a source: an object with a C<next_item> method. The stream calls it for
-each next item and writes the item as a line, waiting for the write before
-it asks again, so there is no length. C<next_item> may return the item or a
+Or a source: an object with a C<next_item> method. It is asked for each
+next item, and the item is written as a line, the write waited for before
+it is asked again, so there is no length. (It is made into Stream's kind
+of source, of chunks, with L<PAGI::Response::Stream::Items> and
+C<format_item>; C<< $response->body >> is that.) C<next_item> may return the item or a
 Future of it (an C<async sub> does). C<undef>, or a Future of it, is the
 end, as a cursor says it has no more; so a source can't send a C<null>
 line, and an array can.
@@ -178,15 +178,9 @@ NDJSON stream is relayed. A source of items goes in C<items>.
 
 =head2 prepare_body
 
-The body: C<items> made into lines now (an array), the source of items, or
-Stream's C<body>; it dies unless exactly one of C<items> and C<body> is
+The body: C<items> made into what Stream takes, lines in hand (an array)
+or a source of chunks (a source of items), or Stream's C<body>; it dies unless exactly one of C<items> and C<body> is
 given.
-
-=head2 source_methods
-
-L<PAGI::Response::Stream/source_methods>, with C<items> added: a source
-given as C<items> is asked with C<next_item> and each item is written with
-C<write_item>, as a line. One given as C<body> is Stream's, chunks.
 
 =head2 format_item
 

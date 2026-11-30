@@ -229,8 +229,8 @@ subtest "body is Stream's body: code, or a source of chunks sent as they are" =>
     is get(PAGI::Response::NDJSON->new(body => writes({ a => 1 }, 'two')))->content, qq({"a":1}\n"two"\n), 'code writes items, as before';
     is get(PAGI::Response::NDJSON->new(items => Local::Items->new(items => [{ a => 1 }, 'two'])))->content, qq({"a":1}\n"two"\n),
         'and a source given as items gives items, each encoded';
-    is { PAGI::Response::NDJSON->source_methods }, { body => [qw(next_chunk write)], items => [qw(next_item write_item)] },
-        'source_methods: by the argument the source came as';
+    isa_ok(PAGI::Response::NDJSON->new(items => Local::Items->new(items => [1]))->body, 'PAGI::Response::Stream::Items');
+    is(PAGI::Response::NDJSON->new(body => $upstream)->body, exact_ref($upstream), 'a body source is the body, as given');
 };
 
 done_testing;
