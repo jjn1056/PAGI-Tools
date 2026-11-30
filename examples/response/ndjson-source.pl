@@ -8,7 +8,8 @@
 #   curl -N http://localhost:5000/sorted          # the same, keys in order
 #   curl -N http://localhost:5000/broken          # a record JSON can't carry ends it
 #
-# When each source is closed is logged to the server's STDERR.
+# How each stream ended is logged to the server's STDERR, from the
+# source's close.
 
 use v5.40;
 use utf8;
@@ -18,7 +19,7 @@ use PAGI::Response::NDJSON;
 
 # People, one at a time, as a database cursor would give them: a source of
 # items. next_item gives the next, or undef when there are no more; close
-# is called once the stream has ended, however it ended.
+# is called once the stream has ended, and told how.
 package People {
     use Future::AsyncAwait;
 
@@ -36,7 +37,7 @@ package People {
         return $person;                           # one line of JSON
     }
 
-    sub close ($self) { warn "people closed\n" }
+    sub close ($self, $outcome) { warn "people ended: $outcome\n" }
 }
 
 # Items already in hand, given one at a time. (In an array they would be
@@ -45,7 +46,7 @@ package People {
 package Each {
     sub new ($class, @items) { return bless { items => [@items] }, $class }
     sub next_item ($self) { return shift @{ $self->{items} } }
-    sub close ($self) { warn "items closed\n" }
+    sub close ($self, $outcome) { warn "items ended: $outcome\n" }
 }
 
 # A format of NDJSON's own: its keys sorted, by giving it an encoder.

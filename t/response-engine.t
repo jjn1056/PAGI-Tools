@@ -581,6 +581,8 @@ subtest q{source_methods: a format names an argument of its own for a source of 
     is [map { $_->{body} // q{start} } @$sent], [q{start}, "7\r\n", q{}], q{its next_item may return Futures};
 
     is get_content(Local::CSVRows->new(body => async sub { await $_[0]->write_item([8, 9]) })), "8,9\r\n", q{body is still its parent's: code};
+    is get_content(Local::CSVRows->new(body => async sub { await $_[0]->write(q{from body}) }, rows => Local::Orders->new(rows => [[3]]))), "3\r\n",
+        q{given both, the format's own argument carries the body};
     is get_content(Local::CSVRows->new(body => Local::Rows->new(rows => [[5, 6]]))), "5,6\r\n",
         q{or a source of chunks, sent as they are, not through format_item};
 

@@ -20,7 +20,8 @@
 #   curl 'http://localhost:5000/publish?Gr%C3%BC%C3%9Fe%20%F0%9F%8C%8D'   # from another terminal: Grüße 🌍
 #   curl -N http://localhost:5000/feed-10s
 #
-# When each source is closed is logged to the server's STDERR. A source
+# How each stream ended is logged to the server's STDERR, from the
+# source's close. A source
 # gives bytes: text is encoded as UTF-8 before it is returned.
 
 use v5.40;
@@ -47,7 +48,7 @@ package Lines {
         return Encode::encode('UTF-8', "Line $n of $self->{count} ✔\n");
     }
 
-    sub close ($self) { warn "lines closed\n" }
+    sub close ($self, $outcome) { warn "lines ended: $outcome\n" }
 }
 
 # Cities, half a second apart: a source of items, for NDJSON to encode.
@@ -62,7 +63,7 @@ package Cities {
         return { id => ++$self->{id}, city => $city };    # characters; NDJSON encodes
     }
 
-    sub close ($self) { warn "cities closed\n" }
+    sub close ($self, $outcome) { warn "cities ended: $outcome\n" }
 }
 
 # One feed for the whole application. Each client that follows it gets a
@@ -121,9 +122,9 @@ package Feed::Follower {
         return Encode::encode('UTF-8', "$message\n");    # characters, sent as UTF-8
     }
 
-    sub close ($self) {
+    sub close ($self, $outcome) {
         $self->{feed}->unsubscribe($self->{subscription});
-        warn "feed closed\n";
+        warn "feed ended: $outcome\n";
     }
 }
 
