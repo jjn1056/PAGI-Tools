@@ -22,12 +22,24 @@ sub prepare_has_trailers {
     return $args->{has_trailers} ? 1 : 0;
 }
 
-# The body is code: an async sub, given the writer.
+# The body is code: an async sub, given the writer. A class that writes the
+# body itself, by overriding produce, needs none.
 sub prepare_body {
     my ($self, $args) = @_;
+    return $args->{body} if ref $args->{body} eq 'CODE';
     Carp::croak('body must be code: an async sub given the writer, body => async sub { my ($writer) = @_; ... }')
-        unless ref $args->{body} eq 'CODE';
-    return $args->{body};
+        if exists $args->{body} || $self->can('produce') == \&produce;
+    return undef;
+}
+
+# Writing the body, with the writer: here, your body code is called. A
+# class of its own kind of stream overrides this and writes; what it
+# returns, or the Future it returns resolves with, is the trailers. Either
+# way it runs as a body does: cancelled when the client leaves, with the
+# end, the trailers and the on_close callbacks seen to around it.
+sub produce {
+    my ($self, $writer) = @_;
+    return $self->body->($writer);
 }
 
 # The base's headers, without the derived length: a stream's isn't known.
@@ -69,7 +81,7 @@ sub start {
             # resolves with the client still there means the body finished.
             my $body_work;
             await $connection->run_until_end(sub {
-                $body_work = Future->call($self->body, $writer);
+                $body_work = Future->call(sub { $self->produce($writer) });
             });
             await $writer->_end($body_work->get) if $connection->is_connected;
             1;
@@ -224,9 +236,36 @@ works; see L</SUBCLASSING>.
 The bytes L<PAGI::Response::Writer/write_item> writes for an item: here,
 the item as it is. A format overrides it; see L</SUBCLASSING>.
 
+=head2 produce
+
+    async sub produce ($self, $writer) { ...; return $trailers }
+
+Writes the body with the writer: here, by calling C<body>. A named stream
+class overrides it and writes its own rows, from its own arguments, and
+then needs no C<body>:
+
+    package ReportExport {
+        use parent 'PAGI::Response::Stream';
+        sub default_content_type { 'text/csv; charset=utf-8' }
+        sub prepare ($self, $args) { $self->{report} = $args->{report}; return $self->SUPER::prepare($args) }
+        async sub produce ($self, $writer) {
+            while (defined(my $row = await $self->{report}->next_row)) {
+                await $writer->write_text(join(',', @$row) . "\r\n");
+            }
+            return;
+        }
+    }
+
+    ReportExport->new(report => $report, filename => 'report.csv');
+
+It runs exactly as a C<body> does: cancelled when the client leaves, with
+the end, the trailers it returns (if C<has_trailers>) and the C<on_close>
+callbacks handled around it.
+
 =head2 prepare_body
 
-C<body>, checked to be code.
+C<body>, checked to be code; or C<undef> when the class overrides
+C<produce>. With neither, C<new> dies.
 
 =head2 prepare_has_trailers
 

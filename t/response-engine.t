@@ -361,4 +361,55 @@ subtest q{headers for a subclass author: one value read plainly, and no field se
         q{where the base derived none, the class supplies its own});
 };
 
+{
+    package Local::ReportExport;    # a named stream: its own arguments, and produce in place of a body
+    use parent -norequire, q{PAGI::Response::Stream};
+    use Future::AsyncAwait;
+    sub default_content_type { q{text/csv; charset=utf-8} }
+    sub prepare { my ($self, $args) = @_; $self->{rows} = $args->{rows}; $self->{gate} = $args->{gate}; return $self->SUPER::prepare($args) }
+    async sub produce {
+        my ($self, $writer) = @_;
+        use strict;
+        $writer->on_close(sub { push @Local::ReportExport::closed, $_[0]->outcome });
+        my $count = 0;
+        for my $row (@{ $self->{rows} }) {
+            await $self->{gate} if $self->{gate} && $count;
+            await $writer->write_text(join(q{,}, @$row) . "\r\n");
+            $count++;
+        }
+        return [[q{x-rows}, $count]];
+    }
+}
+
+subtest q{produce: a named stream writes its own rows, and Stream does the rest around it} => sub {
+    @Local::ReportExport::closed = ();
+    my $report = Local::ReportExport->new(rows => [[1, q{Zoë}], [2, q{Ada}]], has_trailers => 1, filename => q{report.csv});
+    is $report->body, undef, q{no body callback};
+    my $res = PAGI::Test::Client->new(app => $report)->get(q{/});
+    is [$res->status, $res->content, $res->header(q{content-type}), $res->header(q{content-disposition})],
+        [200, "1,Zo\xc3\xab\r\n2,Ada\r\n", q{text/csv; charset=utf-8}, q{attachment; filename="report.csv"}], q{its rows, typed and named};
+    is $res->trailer_pairs, [[q{x-rows}, 2]], q{the trailers it returned};
+    is \@Local::ReportExport::closed, [q{finished}], q{on_close ran, with the outcome};
+
+    @Local::ReportExport::closed = ();
+    my $connection = PAGI::Test::ConnectionState->new;
+    my $gate = Future->new;
+    my ($call, $sent) = recorded(Local::ReportExport->new(rows => [[1], [2]], gate => $gate), q{pagi.connection} => $connection);
+    is [map { $_->{body} // q{start} } @$sent], [q{start}, "1\r\n"], q{the start goes with its first write};
+    $connection->_mark_disconnected(q{client_closed});
+    ok $gate->is_cancelled, q{the client leaves: produce is cancelled where it waits};
+    is [$call->is_done, scalar @$sent, @Local::ReportExport::closed], [1, 2, q{disconnected}], q{nothing more is sent, and on_close says why};
+
+    my ($failed, $none) = recorded(Local::ReportExport->new(rows => [q{not a row}]));
+    ok $failed->is_failed && !@$none, q{a produce that dies before it writes has sent nothing};
+
+    my $at = qr/ at \Q${\ __FILE__}\E line/;
+    like dies { PAGI::Response::Stream->new }, qr/\Abody must be code: .+$at/, q{Stream itself still needs a body};
+    like dies { Local::ReportExport->new(rows => [], body => q{abc}) }, qr/\Abody must be code: /, q{and a body given must be code, even with a produce};
+    my $written = get_content(PAGI::Response::Stream->new(body => async sub { await $_[0]->write(q{plain}) }));
+    is $written, q{plain}, q{the stock produce calls the body};
+};
+
+sub get_content { return PAGI::Test::Client->new(app => $_[0])->get(q{/})->content }
+
 done_testing;
