@@ -70,10 +70,13 @@ sub prepare_headers {
     my ($self, $args, %prepared) = @_;
     my @headers = map { my $name = $_->[0]; $name =~ tr/A-Z/a-z/; [$name, $_->[1]] } @{ $args->{headers} // [] };
     my %has = map { $_->[0] => 1 } @headers;
+    # Each derived field is noted as it is added, so a class's own headers
+    # fill only what is still missing; a field you repeated (Set-Cookie)
+    # is as you gave it.
     push @headers, ['content-length', length $prepared{body}]
-        if defined $prepared{body} && !$has{'content-length'} && !_without_content($prepared{status});
+        if defined $prepared{body} && !_without_content($prepared{status}) && !$has{'content-length'}++;
     push @headers, ['content-type', $prepared{content_type}]
-        if defined $prepared{content_type} && !$has{'content-type'};
+        if defined $prepared{content_type} && !$has{'content-type'}++;
     for my $header ($self->own_headers($args, %prepared)) {
         next if $has{ $header->[0] }++;
         push @headers, $header;
@@ -619,7 +622,9 @@ you gave one.
 
 The headers the class works out for itself when the response is built, as
 C<[name, value]> pairs with lowercase names: C<prepare_headers> adds each
-where you gave none of its name, so yours is the one sent. None here.
+where there is none of its name yet, neither yours nor the Content-Length
+and Content-Type it worked out, so yours is the one sent and no field is
+sent twice. None here.
 L<PAGI::Response::Redirect>'s Location and
 L<PAGI::Response::Filehandle>'s Content-Length are added this way.
 

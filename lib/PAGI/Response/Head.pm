@@ -18,10 +18,20 @@ sub status {
     return $self->{status};
 }
 
-# The values of a header, in order. Names are lowercase, here and below.
-sub get {
+# A header's first value, or undef: one value, whatever the context. Names
+# are lowercase, here and below.
+sub header {
     my ($self, $name) = @_;
-    return map { $_->[1] } grep { $_->[0] eq $name } @{ $self->{headers} };
+    for my $header (@{ $self->{headers} }) {
+        return $header->[1] if $header->[0] eq $name;
+    }
+    return undef;
+}
+
+# Every value of a header, in order, as an array reference.
+sub header_all {
+    my ($self, $name) = @_;
+    return [map { $_->[1] } grep { $_->[0] eq $name } @{ $self->{headers} }];
 }
 
 # One more header, after those there.
@@ -88,17 +98,23 @@ L<PAGI::Response/start>). Changing it changes this request only.
     my $status = $head->status;
     $head->status(206);
 
-=head2 get, add, set, remove
+=head2 header, header_all
 
-    my @values = $head->get('vary');
+    my $etag   = $head->header('etag');        # the first value, or undef
+    my $values = $head->header_all('vary');    # every value, in order: ['a', 'b']
+
+Named as L<PAGI::Test::Response>'s are. C<header> returns one value in any
+context, so C<< my $etag = $head->header('etag') >> is the value.
+
+=head2 add, set, remove
+
     $head->add('content-range', 'bytes 0-99/1000');
     $head->set('content-length', 100);
     $head->remove('content-length');
 
-Names are lowercase. C<get> returns every value of a name, in order.
-C<add> puts one more header after those there; C<set> replaces every
-header of the name with one; C<remove> takes every one away. Each but
-C<get> returns the head.
+Names are lowercase. C<add> puts one more header after those there; C<set> replaces every
+header of the name with one; C<remove> takes every one away. Each returns
+the head.
 
 =head2 declare_trailers
 

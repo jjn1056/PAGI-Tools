@@ -325,4 +325,40 @@ subtest q{the head decides: what a subclass sets before SUPER::start is what its
     is $sent->[-1]{headers}, [[q{x-sum}, 1]], q{the ones the body returned};
 };
 
+{
+    package Local::Sized;     # a buffered class whose own headers repeat what the base derives
+    use parent -norequire, q{PAGI::Response::Text};
+    sub own_headers { return ([q{content-length}, 999], [q{content-type}, q{text/x-own}], [q{set-cookie}, q{own=1}], [q{x-own}, 1]) }
+
+    package Local::Echo;      # reads the head as an author would, in scalar context
+    use parent -norequire, q{PAGI::Response::Text};
+    our @read;
+    sub start {
+        my ($self, $head, $scope) = @_;
+        my $type = $head->header(q{content-type});
+        my $none = $head->header(q{etag});
+        @read = ($type, $none, $head->header_all(q{vary}), scalar $head->header(q{vary}));
+        $head->add(q{x-saw}, $type);
+        return $self->SUPER::start($head, $scope);
+    }
+}
+
+subtest q{headers for a subclass author: one value read plainly, and no field sent twice} => sub {
+    my (undef, $sent) = recorded(Local::Echo->new(content => q{hi}, headers => [[Vary => q{a}], [Vary => q{b}]]));
+    is \@Local::Echo::read, [q{text/plain; charset=utf-8}, undef, [q{a}, q{b}], q{a}],
+        q{header: the first value, or undef, in scalar context; header_all: every value, in order};
+    is [map { $_->[1] } grep { $_->[0] eq q{x-saw} } @{ $sent->[0]{headers} }], [q{text/plain; charset=utf-8}], q{and the value is usable as one};
+    ok !PAGI::Response::Head->can(q{get}), q{one name for each: no get};
+
+    is(Local::Sized->new(content => q{hi})->headers,
+        [[q{content-length}, 2], [q{content-type}, q{text/plain; charset=utf-8}], [q{set-cookie}, q{own=1}], [q{x-own}, 1]],
+        q{own_headers fills only what is still missing: the derived length and type are the ones sent, once});
+    is(Local::Sized->new(content => q{hi}, headers => [[q{Set-Cookie}, q{a=1}], [q{Set-Cookie}, q{b=2}], [q{X-Own}, q{mine}]])->headers,
+        [[q{set-cookie}, q{a=1}], [q{set-cookie}, q{b=2}], [q{x-own}, q{mine}], [q{content-length}, 2], [q{content-type}, q{text/plain; charset=utf-8}]],
+        q{a field you repeated is as you gave it, and yours win});
+    is(Local::Sized->new(content => q{hi}, status => 204, content_type => undef)->headers,
+        [[q{content-length}, 999], [q{content-type}, q{text/x-own}], [q{set-cookie}, q{own=1}], [q{x-own}, 1]],
+        q{where the base derived none, the class supplies its own});
+};
+
 done_testing;

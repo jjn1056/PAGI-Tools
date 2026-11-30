@@ -65,7 +65,7 @@ sub start {
     # send a part under a length or range it didn't make.
     my %given;
     for my $name (qw(etag last-modified content-length content-range accept-ranges)) {
-        my ($yours) = $head->get($name);
+        my $yours = $head->header($name);
         $given{$name} = $yours if defined $yours;
     }
     my $etag          = exists $given{etag} ? $given{etag} : $self->{etag} ? _etag(@stat) : undef;
