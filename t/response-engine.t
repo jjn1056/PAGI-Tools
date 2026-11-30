@@ -5,6 +5,7 @@ use Test2::V0;
 use Encode ();
 use Future;
 use Future::AsyncAwait;
+use Carp ();
 use Scalar::Util ();
 use Test::TempDir::Tiny;
 
@@ -555,76 +556,81 @@ subtest q{trailers are this request's: the writer ends by what the head declared
 };
 
 {
-    package Local::CSVRows;    # a third-party item format: it makes its rows argument into a body, and that is all
+    package Local::CSVRows;    # a third-party item format, in the shape NDJSON has: rows kept as the body, wrapped per request
     use parent -norequire, q{PAGI::Response::Stream};
     use PAGI::Response::Stream::Items;
     sub default_content_type { q{text/csv; charset=utf-8} }
-    sub line { my ($row) = @_; return Encode::encode(q{UTF-8}, join(q{,}, @$row) . "\r\n") }
-    sub format_item { my ($self, $row) = @_; return line($row) }
-    sub prepare {
+    sub format_item { my ($self, $row) = @_; return Encode::encode(q{UTF-8}, join($self->separator, @$row) . "\r\n") }
+    sub separator { return q{,} }
+    sub prepare { my ($self, $args) = @_; $self->{from_rows} = exists $args->{rows} ? 1 : 0; return $self->SUPER::prepare($args) }
+    sub prepare_body {
         my ($self, $args) = @_;
-        $args = { %$args, body => PAGI::Response::Stream::Items->new(source => $args->{rows}, format => \&line) } if exists $args->{rows};
-        return $self->SUPER::prepare($args);
+        return $self->SUPER::prepare_body($args) unless exists $args->{rows};
+        Carp::croak(q{rows must be a source: an object with a next_item method})
+            unless Scalar::Util::blessed($args->{rows}) && $args->{rows}->can(q{next_item});
+        return $args->{rows};
+    }
+    sub stream_body {
+        my ($self) = @_;
+        my $body = $self->SUPER::stream_body;
+        return $body unless $self->{from_rows};
+        return PAGI::Response::Stream::Items->new(source => $body, format => sub { $self->format_item($_[0]) });
     }
 
-    package Local::Orders;     # its source: next_item gives a row, undef at the end; close is counted and told why
+    package Local::CSVSemicolon;    # a subclass of it that overrides what formats a row
+    use parent -norequire, q{Local::CSVRows};
+    sub format_item { my ($self, $row) = @_; return join(q{;}, @$row) . "\n" }
+
+    package Local::Orders;     # a source of items: next_item gives a row, undef at the end; close is counted and told why
     sub new { my ($class, %args) = @_; return bless { closed => 0, calls => 0, %args }, $class }
     sub next_item { my ($self) = @_; $self->{calls}++; my $row = shift @{ $self->{rows} }; return $self->{futures} ? Future->done($row) : $row }
     sub close { my ($self, @given) = @_; $self->{closed}++; $self->{given} = [@given]; return }
+
+    package Local::Both;       # an object that is a source of items and of chunks
+    sub new { my ($class) = @_; return bless { items => [[q{an item}]], chunks => [q{a chunk}] }, $class }
+    sub next_item  { return shift @{ $_[0]{items} } }
+    sub next_chunk { return shift @{ $_[0]{chunks} } }
 }
 
-subtest q{a format with an argument of its own converts it into a body, with Stream::Items} => sub {
+subtest q{a format with an argument of its own: the source kept as the body, wrapped per request in stream_body} => sub {
+    my $code = async sub { };
+    is(PAGI::Response::Stream->new(body => $code)->stream_body, exact_ref($code), q{Stream's stream_body: the body, as built});
+
     my $orders = Local::Orders->new(rows => [[1, q{Zoë}], [2, q{Ada}]]);
     my $response = Local::CSVRows->new(rows => $orders, filename => q{orders.csv});
-    isa_ok $response->body, q{PAGI::Response::Stream::Items};
+    is $response->body, exact_ref($orders), q{the response keeps the item source, as given};
+    isa_ok $response->stream_body, q{PAGI::Response::Stream::Items};
     my ($call, $sent) = recorded($response);
     is [map { $_->{body} // q{start} } @$sent], [q{start}, "1,Zo\xc3\xab\r\n", "2,Ada\r\n", q{}],
-        q{each row the source gives is formatted and written, then the end};
+        q{each row the source gives goes through format_item and is written, then the end};
     is [$orders->{calls}, $orders->{closed}, $orders->{given}], [3, 1, [q{finished}]], q{asked until undef, and closed once, told it finished};
     is $response->headers, [[q{content-type}, q{text/csv; charset=utf-8}], [q{content-disposition}, q{attachment; filename="orders.csv"}]],
         q{typed and named as any response};
+    Scalar::Util::weaken($response);
+    undef $call;
+    is $response, undef, q{and the response is freed once served: what wrapped its rows lasted only for the request};
     ($call, $sent) = recorded(Local::CSVRows->new(rows => Local::Orders->new(rows => [[7]], futures => 1)));
     is [map { $_->{body} // q{start} } @$sent], [q{start}, "7\r\n", q{}], q{its next_item may return Futures};
 
+    is get_content(Local::CSVSemicolon->new(rows => Local::Orders->new(rows => [[1, q{a}]]))), "1;a\n",
+        q{a subclass that overrides format_item changes what rows => a source sends};
+    is get_content(Local::CSVSemicolon->new(body => async sub { await $_[0]->write_item([1, q{a}]) })), "1;a\n",
+        q{and what write_item in a body sends, alike};
+
     is get_content(Local::CSVRows->new(body => async sub { await $_[0]->write_item([8, 9]) })), "8,9\r\n", q{body is still its parent's: code};
     is get_content(Local::CSVRows->new(body => Local::Rows->new(rows => [[5, 6]]))), "5,6\r\n", q{or a source of chunks, sent as they are};
+    my $as_body = Local::CSVRows->new(body => Local::Both->new);
+    is [$as_body->stream_body, get_content($as_body)], [exact_ref($as_body->body), q{a chunk}],
+        q{an object with next_item and next_chunk, given as body, is a source of chunks: stream_body goes by the argument};
+    is get_content(Local::CSVRows->new(rows => Local::Both->new)), "an item\r\n", q{and given as rows, a source of items};
 
-    like dies { Local::CSVRows->new(rows => [[1]]) }, qr/\Asource must be a source of items: an object with a next_item method/,
+    my $at = qr/ at \Q${\ __FILE__}\E line/;
+    like dies { Local::CSVRows->new(rows => [[1]]) }, qr/\Arows must be a source: an object with a next_item method/,
         q{what is not a source of items is refused when the response is built};
     like dies { Local::CSVRows->new(body => $orders) }, qr/\Abody must be a source or code: an object with a next_chunk method, /,
         q{as body an object needs next_chunk, as for Stream};
     like dies { Local::CSVRows->new }, qr/\Abody must be a source or code: /, q{neither: Stream's message};
     ok !PAGI::Response::Stream->can($_), "Stream has no $_: it knows one kind of source" for qw(source_methods prepare_source_argument);
-};
-
-{
-    package Local::Delimited;    # an item format whose formatter uses the response: it converts per request
-    use parent -norequire, q{PAGI::Response::Stream};
-    use PAGI::Response::Stream::Items;
-    sub prepare { my ($self, $args) = @_; $self->{by} = $args->{by} // q{,}; return $self->SUPER::prepare($args) }
-    sub prepare_body { my ($self, $args) = @_; return exists $args->{rows} ? $args->{rows} : $self->SUPER::prepare_body($args) }
-    sub format_item { my ($self, $row) = @_; return join($self->{by}, @$row) . "\n" }
-    sub stream_body {
-        my ($self) = @_;
-        my $body = $self->SUPER::stream_body;
-        return $body unless Scalar::Util::blessed($body) && $body->can(q{next_item});
-        return PAGI::Response::Stream::Items->new(source => $body, format => sub { $self->format_item($_[0]) });
-    }
-}
-
-subtest q{stream_body: what a request streams, where a format converts with something that uses the response} => sub {
-    my $code = async sub { };
-    is(PAGI::Response::Stream->new(body => $code)->stream_body, exact_ref($code), q{Stream: the body, as built});
-    my $orders = Local::Orders->new(rows => [[1, 2], [3, 4]]);
-    my $response = Local::Delimited->new(rows => $orders, by => q{;});
-    is $response->body, exact_ref($orders), q{the response keeps the item source, as given};
-    my ($call, $sent) = recorded($response);
-    is [map { $_->{body} // q{start} } @$sent], [q{start}, "1;2\n", "3;4\n", q{}], q{each request streams it through the response's own format_item};
-    is [$orders->{closed}, $orders->{given}], [1, [q{finished}]], q{the item source is closed once, told how};
-    Scalar::Util::weaken($response);
-    undef $call;
-    is $response, undef, q{and the response is freed once served: the adapter that held it lasted only for the request};
-    is get_content(Local::Delimited->new(by => q{;}, body => async sub { await $_[0]->write_item([5, 6]) })), "5;6\n", q{code is still a body};
 };
 
 sub get_content { return PAGI::Test::Client->new(app => $_[0])->get(q{/})->content }

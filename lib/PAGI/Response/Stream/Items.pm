@@ -66,8 +66,8 @@ queue. This makes one into the other: it asks an item source for each next
 item, and gives the item formatted as bytes.
 
 It is how a format with an argument of its own for items takes a source of
-them: the format converts the argument into a C<body> with this when the
-response is built, and everything after is Stream's.
+them: the format keeps the source as its body, and wraps it in this for
+each request, in C<stream_body>; everything after is Stream's.
 L<PAGI::Response::NDJSON> does it for C<items>;
 L<PAGI::Response::Stream/SUBCLASSING> shows a format of your own doing it.
 
@@ -92,11 +92,9 @@ Required: code that makes one item into bytes, C<< sub ($item) { ... } >>.
 It is called for each item, never for the end. If it dies, the stream
 fails there, as it does when a chunk source dies.
 
-If the adapter is kept as a response's C<body>, keep the formatter free of
-that response: the response holds its body, so code that closed over the
-response would make a cycle. A formatter that needs the response belongs
-to an adapter made for one request
-(L<PAGI::Response::Stream/stream_body>).
+Don't keep one whose formatter closes over a response as that response's
+C<body>: that is a cycle. Make it for each request, in
+L<PAGI::Response::Stream/stream_body>.
 
 =back
 

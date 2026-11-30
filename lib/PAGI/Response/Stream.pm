@@ -265,9 +265,9 @@ the item as it is. A format overrides it; see L</SUBCLASSING>.
     my $body = $response->stream_body;
 
 What a request streams: here, C<body>, as it was built. C<start> asks for
-it once for each request. A format overrides it to make its body into what
-a stream takes, a source of chunks or code, with something that uses the
-response; see L</SUBCLASSING>.
+it once for each request. A format with an argument of its own for its
+content overrides it to make what it kept as the body into what a stream
+takes; see L</SUBCLASSING>.
 
 =head2 prepare_body
 
@@ -500,54 +500,58 @@ of CSV:
 
 Stream knows one kind of source, an object with C<next_chunk>, and a
 format doesn't teach it another. A format with an argument of its own for
-its content converts that argument into a C<body> when the response is
-built, and everything after is Stream's. For a source of items there is
+its content makes that argument into what a stream takes, and everything
+after is Stream's. For a source of items there is
 L<PAGI::Response::Stream::Items>, which makes one into a source of chunks,
-given the code that formats an item. With this added to the class above,
-C<rows> may be an object with C<next_item>:
+given the code that formats an item.
 
+The way to do it: keep the item source as the body (C<prepare_body>), note
+that it came by your argument (C<prepare>), and wrap it for each request in
+C<stream_body>, formatting through the response's own C<format_item>. With
+this added to the class above, C<rows> may be an object with C<next_item>:
+
+        use Carp ();
+        use Scalar::Util ();
         use PAGI::Response::Stream::Items;
 
-        sub line ($row) { Encode::encode('UTF-8', join(',', @$row) . "\r\n") }
-
-        sub format_item ($self, $row) { line($row) }    # in place of the one above
-
         sub prepare ($self, $args) {
-            $args = { %$args, body => PAGI::Response::Stream::Items->new(source => $args->{rows}, format => \&line) }
-                if exists $args->{rows};
+            $self->{from_rows} = exists $args->{rows} ? 1 : 0;
             return $self->SUPER::prepare($args);
+        }
+
+        sub prepare_body ($self, $args) {
+            return $self->SUPER::prepare_body($args) unless exists $args->{rows};
+            Carp::croak('rows must be a source: an object with a next_item method')
+                unless Scalar::Util::blessed($args->{rows}) && $args->{rows}->can('next_item');
+            return $args->{rows};
+        }
+
+        sub stream_body ($self) {
+            my $body = $self->SUPER::stream_body;
+            return $body unless $self->{from_rows};
+            return PAGI::Response::Stream::Items->new(source => $body, format => sub ($row) { $self->format_item($row) });
         }
 
     my $response = CSV::Rows->new(rows => Orders->new(cursor => $cursor), filename => 'orders.csv');
 
 Each row the source gives is formatted and sent; its optional C<close> is
 called once when the stream ends, with the outcome, as any source's is
-(L</PULL OR PUSH>). What isn't a source of items dies at C<new>, from
-Items. C<body> is still Stream's, code or a source of chunks: a subclass
-adds to what its parent takes, and refuses none of it. This class doesn't
-check that only one of C<rows> and C<body> was given: C<rows> replaces a
-C<body> given with it. L<PAGI::Response::NDJSON> does check, for C<items>.
+(L</PULL OR PUSH>). Since the rows go through C<format_item>, a subclass
+that overrides it changes what C<< rows => $source >> sends and what
+C<write_item> in a C<body> sends, alike. L<PAGI::Response::NDJSON> is built
+this way for C<items>.
 
-The formatter is a plain function here, not a closure over C<$self>: the
-response holds its body, so a body that held the response would be a
-cycle. Converting in C<prepare> is right when the formatter needs nothing
-of the response, as here.
+C<stream_body> goes by which argument the source came as, not by what
+methods it has: an object with both C<next_item> and C<next_chunk>, given
+as C<body>, is a source of chunks. C<body> is still Stream's, code or a
+source of chunks: a subclass adds to what its parent takes, and refuses
+none of it. This class doesn't check that only one of C<rows> and C<body>
+was given: C<rows> is used. L<PAGI::Response::NDJSON> does check, for
+C<items>.
 
-When it does, the response's own C<format_item> or something the response
-was built with, convert for each request instead, in C<stream_body>: keep
-the item source as the body, and wrap it there. The adapter then holds the
-response only while that request is served. L<PAGI::Response::NDJSON> does
-this for C<items>, so a subclass's C<format_item> applies:
-
-        sub prepare_body ($self, $args) {
-            return exists $args->{rows} ? $args->{rows} : $self->SUPER::prepare_body($args);
-        }
-
-        sub stream_body ($self) {
-            my $body = $self->SUPER::stream_body;
-            return $body unless Scalar::Util::blessed($body) && $body->can('next_item');
-            return PAGI::Response::Stream::Items->new(source => $body, format => sub ($row) { $self->format_item($row) });
-        }
+Don't convert in C<prepare> with a closure over the response: the response
+holds its body, so that is a cycle. Convert in C<stream_body>, where the
+adapter lasts only as long as the request.
 
 A format whose content can also be all in hand returns it, as bytes, from
 C<prepare_body>: such a response isn't streamed, but sent whole, with its
