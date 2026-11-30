@@ -6,6 +6,7 @@ use parent 'PAGI::Response';
 use Carp ();
 use Future;
 use Future::AsyncAwait;
+use Scalar::Util ();
 use PAGI::Response::Writer;
 
 # Whether trailers follow is worked out before the headers, as the start
@@ -22,24 +23,16 @@ sub prepare_has_trailers {
     return $args->{has_trailers} ? 1 : 0;
 }
 
-# The body is code: an async sub, given the writer. A class that writes the
-# body itself, by overriding produce, needs none.
+# The body: a source, an object whose next_chunk gives the chunks (pull),
+# or code, an async sub given the writer (push). An object is looked at
+# first, so a blessed code reference with a next_chunk is a source.
 sub prepare_body {
     my ($self, $args) = @_;
-    return $args->{body} if ref $args->{body} eq 'CODE';
-    Carp::croak('body must be code: an async sub given the writer, body => async sub { my ($writer) = @_; ... }')
-        if exists $args->{body} || $self->can('produce') == \&produce;
-    return undef;
-}
-
-# Writing the body, with the writer: here, your body code is called. A
-# class of its own kind of stream overrides this and writes; what it
-# returns, or the Future it returns resolves with, is the trailers. Either
-# way it runs as a body does: cancelled when the client leaves, with the
-# end, the trailers and the on_close callbacks seen to around it.
-sub produce {
-    my ($self, $writer) = @_;
-    return $self->body->($writer);
+    my $body = $args->{body};
+    return $body if Scalar::Util::blessed($body) && $body->can('next_chunk');
+    return $body if ref $body eq 'CODE';
+    Carp::croak('body must be a source or code: an object with a next_chunk method, '
+        . 'or an async sub given the writer, body => async sub { my ($writer) = @_; ... }');
 }
 
 # The base's headers, without the derived length: a stream's isn't known.
@@ -59,7 +52,8 @@ sub format_item {
 }
 
 # Serving the stream: the body runs with a writer until it returns, then
-# the end goes, and the trailers it returned if declared. The body runs in
+# the end goes, and the trailers it returned if declared. Code is called
+# with the writer; a source is piped to it, a chunk at a time. The body runs in
 # run_until_end, so a client leaving cancels it and nothing more is sent.
 # The news of a leave comes later, from the loop, and a body may return
 # normally before it arrives; whether the client has gone is read from
@@ -69,6 +63,8 @@ sub start {
     # Streaming is what this request gets, so its trailers are declared now,
     # on its head; a subclass that answers some other way never gets here.
     $head->declare_trailers if $self->has_trailers;
+    my $body   = $self->body;
+    my $source = Scalar::Util::blessed($body) ? $body : undef;
     return async sub {
         my ($send) = @_;
         my $connection = $scope->{'pagi.connection'};
@@ -81,7 +77,7 @@ sub start {
             # resolves with the client still there means the body finished.
             my $body_work;
             await $connection->run_until_end(sub {
-                $body_work = Future->call(sub { $self->produce($writer) });
+                $body_work = Future->call(sub { $source ? $writer->pipe_from($source) : $body->($writer) });
             });
             await $writer->_end($body_work->get) if $connection->is_connected;
             1;
@@ -131,10 +127,13 @@ PAGI::Response::Stream - a response whose body is written as it's made
 
 =head1 DESCRIPTION
 
-A L<PAGI::Response> whose body is code: an async sub, given a
-L<PAGI::Response::Writer>, that writes the body a chunk at a time, for a
-response whose length isn't known before it starts, or that never ends by
-itself (a feed). Like Starlette's C<StreamingResponse>.
+A L<PAGI::Response> whose body is sent a chunk at a time, as it's made:
+for a response whose length isn't known before it starts, or that never
+ends by itself (a feed). Like Starlette's C<StreamingResponse>.
+
+The body comes one of two ways (L</PULL OR PUSH>): a B<source>, an object
+the stream asks for each next chunk, or B<code>, an async sub given a
+L<PAGI::Response::Writer> that writes the chunks itself.
 
 C<call> runs the body until it returns, and returning ends the stream: the
 last body event goes, then the trailers if you declared them. The start goes
@@ -162,14 +161,25 @@ As L<PAGI::Response>'s, with these differences.
 
 =item body
 
-Required: an async sub, given the writer. Anything else dies at C<new>.
-What it returns is ignored, unless C<has_trailers> is declared: then it's
-the trailers.
+Required, in one of two forms (L</PULL OR PUSH>):
+
+A source: an object with a C<next_chunk> method. The stream calls it for
+each next chunk of bytes, writes the chunk, and waits for the write before
+it asks again; C<undef> ends the stream. C<next_chunk> may return the
+chunk or a Future of it. An object is looked at first, so a blessed code
+reference with a C<next_chunk> is a source.
+
+Or code: an async sub, given the writer. What it returns is ignored, unless
+C<has_trailers> is declared: then it's the trailers.
+
+Anything else dies at C<new>.
 
 =item has_trailers
 
 True if trailers follow the body. The start has to say so, so you declare
 it here; the body returns them, as a list of name and value pairs.
+Trailers need the code form: a source has no way to return them, so a
+stream with a source and C<has_trailers> sends an empty list.
 
 Trailers carry what's only known once the body has been sent, such as a
 checksum of it, or its length. A digest goes in C<Content-Digest>
@@ -236,36 +246,9 @@ works; see L</SUBCLASSING>.
 The bytes L<PAGI::Response::Writer/write_item> writes for an item: here,
 the item as it is. A format overrides it; see L</SUBCLASSING>.
 
-=head2 produce
-
-    async sub produce ($self, $writer) { ...; return $trailers }
-
-Writes the body with the writer: here, by calling C<body>. A named stream
-class overrides it and writes its own rows, from its own arguments, and
-then needs no C<body>:
-
-    package ReportExport {
-        use parent 'PAGI::Response::Stream';
-        sub default_content_type { 'text/csv; charset=utf-8' }
-        sub prepare ($self, $args) { $self->{report} = $args->{report}; return $self->SUPER::prepare($args) }
-        async sub produce ($self, $writer) {
-            while (defined(my $row = await $self->{report}->next_row)) {
-                await $writer->write_text(join(',', @$row) . "\r\n");
-            }
-            return;
-        }
-    }
-
-    ReportExport->new(report => $report, filename => 'report.csv');
-
-It runs exactly as a C<body> does: cancelled when the client leaves, with
-the end, the trailers it returns (if C<has_trailers>) and the C<on_close>
-callbacks handled around it.
-
 =head2 prepare_body
 
-C<body>, checked to be code; or C<undef> when the class overrides
-C<produce>. With neither, C<new> dies.
+C<body>, checked to be a source or code.
 
 =head2 prepare_has_trailers
 
@@ -278,6 +261,48 @@ C<prepare_*> step (L<PAGI::Response/prepare>).
 =head2 prepare_headers
 
 L<PAGI::Response>'s, without the derived Content-Length.
+
+=head1 PULL OR PUSH
+
+A source is the first choice for anything that isn't trivial. It is an
+object that produces chunks: it has its own arguments and its own state, it
+can be tested without a response, and a framework can hand one over as the
+body with no Stream subclass. The stream does the writing, at the pace the
+client reads:
+
+    package ReportRows {
+        use v5.40;
+        use Future::AsyncAwait;
+        sub new ($class, %args) { bless {%args}, $class }
+        async sub next_chunk ($self) {
+            my $row = await $self->{cursor}->next_row // return undef;    # undef: no more
+            return Encode::encode('UTF-8', join(',', @$row) . "\r\n");   # bytes
+        }
+    }
+
+    PAGI::Response::Stream->new(
+        content_type => 'text/csv; charset=utf-8',
+        filename     => 'report.csv',
+        body         => ReportRows->new(cursor => $cursor),
+    );
+
+C<next_chunk> returns bytes, or a Future of them (an C<async sub> does);
+C<undef>, or a Future of it, is the end. Empty chunks are skipped. It is
+the same contract as L<PAGI::Response::Writer/pipe_from>, which is what the
+stream uses. A source that dies before its first chunk has sent nothing,
+so the error can still be answered with another response.
+
+Code is for control over the writing: text and bytes mixed, items of a
+format (C<write_item>), several sources one after another, a decision
+between writes, trailers, or cleanup of your own with C<on_close>:
+
+    PAGI::Response::Stream->new(body => async sub ($writer) {
+        await $writer->write_text("# report\n");
+        await $writer->pipe_from($rows);
+    });
+
+Either way the body runs the same: it is cancelled when the client leaves,
+and the end is sent when it finishes.
 
 =head1 HOW A STREAM ENDS
 

@@ -47,8 +47,8 @@ sub sent_kinds {
 }
 
 subtest 'body: code, required' => sub {
-    like dies { PAGI::Response::Stream->new }, qr/\Abody must be code: /, 'none: says what to give';
-    like dies { PAGI::Response::Stream->new(body => 'abc') }, qr/\Abody must be code: /, 'not code: the same';
+    like dies { PAGI::Response::Stream->new }, qr/\Abody must be a source or code: /, 'none: says what to give';
+    like dies { PAGI::Response::Stream->new(body => 'abc') }, qr/\Abody must be a source or code: /, 'not code: the same';
     my $body = async sub { };
     is(PAGI::Response::Stream->new(body => $body)->body, exact_ref($body), 'body returns the code given');
 };

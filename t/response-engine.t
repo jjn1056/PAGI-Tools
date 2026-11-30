@@ -387,52 +387,65 @@ subtest q{headers for a subclass author: one value read plainly, and no field se
 };
 
 {
-    package Local::ReportExport;    # a named stream: its own arguments, and produce in place of a body
-    use parent -norequire, q{PAGI::Response::Stream};
-    use Future::AsyncAwait;
-    sub default_content_type { q{text/csv; charset=utf-8} }
-    sub prepare { my ($self, $args) = @_; $self->{rows} = $args->{rows}; $self->{gate} = $args->{gate}; return $self->SUPER::prepare($args) }
-    async sub produce {
-        my ($self, $writer) = @_;
-        use strict;
-        $writer->on_close(sub { push @Local::ReportExport::closed, $_[0]->outcome });
-        my $count = 0;
-        for my $row (@{ $self->{rows} }) {
-            await $self->{gate} if $self->{gate} && $count;
-            await $writer->write_text(join(q{,}, @$row) . "\r\n");
-            $count++;
-        }
-        return [[q{x-rows}, $count]];
+    package Local::Rows;    # a pull source: rows in, a line of bytes out each time it is asked
+    sub new { my ($class, %args) = @_; return bless { calls => 0, closed => 0, %args }, $class }
+    sub next_chunk {
+        my ($self) = @_;
+        $self->{calls}++;
+        die "no cursor\n" if $self->{dies_at} && $self->{calls} == $self->{dies_at};
+        my $row   = shift @{ $self->{rows} };
+        my $chunk = defined $row ? Encode::encode(q{UTF-8}, join(q{,}, @$row) . "\r\n") : undef;
+        return $chunk unless $self->{futures};
+        return $self->{pending} = Future->new if $self->{gate} && $self->{calls} == $self->{gate};
+        return Future->done($chunk);
     }
+
+    package Local::Callable;    # a blessed code reference that is also a source
+    sub new { my $n = 0; return bless sub { die "called as code\n" }, shift }
+    sub next_chunk { return $Local::Callable::done++ ? undef : q{from next_chunk} }
 }
 
-subtest q{produce: a named stream writes its own rows, and Stream does the rest around it} => sub {
-    @Local::ReportExport::closed = ();
-    my $report = Local::ReportExport->new(rows => [[1, q{Zoë}], [2, q{Ada}]], has_trailers => 1, filename => q{report.csv});
-    is $report->body, undef, q{no body callback};
-    my $res = PAGI::Test::Client->new(app => $report)->get(q{/});
-    is [$res->status, $res->content, $res->header(q{content-type}), $res->header(q{content-disposition})],
-        [200, "1,Zo\xc3\xab\r\n2,Ada\r\n", q{text/csv; charset=utf-8}, q{attachment; filename="report.csv"}], q{its rows, typed and named};
-    is $res->trailer_pairs, [[q{x-rows}, 2]], q{the trailers it returned};
-    is \@Local::ReportExport::closed, [q{finished}], q{on_close ran, with the outcome};
+subtest q{body, a source: the stream asks it for each chunk and writes it} => sub {
+    my $rows = Local::Rows->new(rows => [[1, q{Zoë}], [2, q{Ada}]]);
+    my $res = PAGI::Test::Client->new(app => PAGI::Response::Stream->new(
+        body => $rows, content_type => q{text/csv; charset=utf-8}, filename => q{report.csv}))->get(q{/});
+    is [$res->status, $res->content, $res->header(q{content-type}), $res->header(q{content-disposition}), $res->header(q{content-length})],
+        [200, "1,Zo\xc3\xab\r\n2,Ada\r\n", q{text/csv; charset=utf-8}, q{attachment; filename="report.csv"}, undef],
+        q{its chunks, typed and named, with no length};
+    is $rows->{calls}, 3, q{asked until it gave undef, and not again};
 
-    @Local::ReportExport::closed = ();
+    my ($call, $sent) = recorded(PAGI::Response::Stream->new(body => Local::Rows->new(rows => [[1], [2]], futures => 1)));
+    is [map { $_->{body} // q{start} } @$sent], [q{start}, "1\r\n", "2\r\n", q{}], q{next_chunk may return Futures: each is waited for, and one of undef ends it};
+    is get_content(PAGI::Response::Stream->new(body => Local::Callable->new)), q{from next_chunk},
+        q{an object is looked at first: a blessed code reference with next_chunk is a source};
+
     my $connection = PAGI::Test::ConnectionState->new;
-    my $gate = Future->new;
-    my ($call, $sent) = recorded(Local::ReportExport->new(rows => [[1], [2]], gate => $gate), q{pagi.connection} => $connection);
-    is [map { $_->{body} // q{start} } @$sent], [q{start}, "1\r\n"], q{the start goes with its first write};
+    my $waiting = Local::Rows->new(rows => [[1], [2], [3]], futures => 1, gate => 2);
+    ($call, $sent) = recorded(PAGI::Response::Stream->new(body => $waiting), q{pagi.connection} => $connection);
+    is [map { $_->{body} // q{start} } @$sent], [q{start}, "1\r\n"], q{the start goes with the first chunk};
     $connection->_mark_disconnected(q{client_closed});
-    ok $gate->is_cancelled, q{the client leaves: produce is cancelled where it waits};
-    is [$call->is_done, scalar @$sent, @Local::ReportExport::closed], [1, 2, q{disconnected}], q{nothing more is sent, and on_close says why};
+    ok $waiting->{pending}->is_cancelled, q{the client leaves: the Future the source returned is cancelled};
+    is [$call->is_done, scalar @$sent, $waiting->{calls}], [1, 2, 2], q{nothing more is sent, and the source is not asked again};
 
-    my ($failed, $none) = recorded(Local::ReportExport->new(rows => [q{not a row}]));
-    ok $failed->is_failed && !@$none, q{a produce that dies before it writes has sent nothing};
+    ($call, $sent) = recorded(PAGI::Response::Stream->new(body => Local::Rows->new(rows => [[1]], dies_at => 1)));
+    is [$call->failure, scalar @$sent], ["no cursor\n", 0], q{a source that dies before its first chunk: call fails, and nothing was sent};
+    ($call, $sent) = recorded(PAGI::Response::Stream->new(body => Local::Rows->new(rows => [[1], [2]], dies_at => 2)));
+    is [$call->failure, map { $_->{type} } @$sent], ["no cursor\n", qw(http.response.start http.response.body)],
+        q{one that dies later: what was sent stays sent, and no end goes};
 
+    ($call, $sent) = recorded(PAGI::Response::Stream->new(body => Local::Rows->new(rows => [[1]]), has_trailers => 1));
+    is $sent->[-1], { type => q{http.response.trailers}, headers => [] }, q{a source returns no trailers: declared, they are an empty list};
+};
+
+subtest q{body: a source or code, and nothing else} => sub {
     my $at = qr/ at \Q${\ __FILE__}\E line/;
-    like dies { PAGI::Response::Stream->new }, qr/\Abody must be code: .+$at/, q{Stream itself still needs a body};
-    like dies { Local::ReportExport->new(rows => [], body => q{abc}) }, qr/\Abody must be code: /, q{and a body given must be code, even with a produce};
-    my $written = get_content(PAGI::Response::Stream->new(body => async sub { await $_[0]->write(q{plain}) }));
-    is $written, q{plain}, q{the stock produce calls the body};
+    my $message = qr/\Abody must be a source or code: an object with a next_chunk method, or an async sub given the writer, .+$at/;
+    like dies { PAGI::Response::Stream->new }, $message, q{neither: says both forms, at your line};
+    like dies { PAGI::Response::Stream->new(body => q{abc}) }, $message, q{a string};
+    like dies { PAGI::Response::Stream->new(body => [1]) }, $message, q{an array};
+    like dies { PAGI::Response::Stream->new(body => bless {}, q{Local::NoChunks}) }, $message, q{an object with no next_chunk};
+    is get_content(PAGI::Response::Stream->new(body => async sub { await $_[0]->write(q{plain}) })), q{plain}, q{code is called with the writer};
+    ok !PAGI::Response::Stream->can(q{produce}), q{no produce hook: a source object is the body};
 };
 
 {
