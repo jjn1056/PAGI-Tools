@@ -345,16 +345,21 @@ stream uses. A source that dies before its first chunk has sent nothing,
 so the error can still be answered with another response.
 
 A source may have a C<close> method. It is called exactly once when the
-stream ends, for any reason: the source gave its last chunk, the client
-left, something failed, or the client had gone before the stream began and
-the source was never asked. That is where a cursor is finished or a handle
-closed:
+stream ends, for any reason, and told how it ended:
+C<< $source->close($outcome) >>, with C<finished> (the source gave its last
+chunk and the end was sent), C<disconnected> (the client left, or had gone
+before the stream began and the source was never asked) or C<failed>
+(something died). That is where a cursor is finished or a handle closed,
+and a source may ignore the outcome:
 
-        sub close ($self) { $self->{cursor}->finish }
+        sub close ($self, $outcome) {
+            $outcome eq 'finished' ? $self->{cursor}->commit : $self->{cursor}->rollback;
+        }
 
 It may return a Future, which is waited for; a C<close> that dies is warned
 about, as an C<on_close> callback is. WSGI (PEP 3333), Rack and PSGI call
-an optional C<close> on a response body in the same way.
+an optional C<close> on a response body in the same way, and pass it
+nothing; we pass the outcome, so a source can roll back on a failure.
 
 Code is for control over the writing: text and bytes mixed, items of a
 format (C<write_item>), several sources one after another, a decision

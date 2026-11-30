@@ -53,11 +53,13 @@ async sub _pipe {
     return;
 }
 
-# A source with a close has it called once the stream has ended: finished,
-# left or failed. As WSGI, Rack and PSGI call an optional close on a body.
+# A source with a close has it called once the stream has ended, and told
+# how: finished, disconnected or failed. WSGI, Rack and PSGI call an
+# optional close on a body too, with nothing; the outcome lets a source
+# roll back what a failure left half done.
 sub _closes {
     my ($self, $source) = @_;
-    $self->on_close(sub { $source->close }) if $source->can('close');
+    $self->on_close(sub { $source->close($_[0]->outcome) }) if $source->can('close');
     return;
 }
 
@@ -174,11 +176,14 @@ skipped. The source should be the request's own: a client leaving cancels
 the Future C<next_chunk> returned.
 
 If the source has a C<close> method, it is called once when the stream
-ends, however it ends: finished, the client gone, or failed, and whether or
-not the source had given its last chunk. It is called as an C<on_close>
-callback is, after the outcome is set, and may return a Future, which is
-waited for. A source without one is left alone. WSGI (PEP 3333), Rack and
-PSGI give a response body the same optional C<close>.
+ends, however it ends, and whether or not the source had given its last
+chunk. It is given the L</outcome>, C<< $source->close($outcome) >>:
+C<finished>, C<disconnected> or C<failed>. A source may ignore it; one
+that needs to can commit on C<finished> and roll back otherwise. It is
+called as an C<on_close> callback is, after the outcome is set, and may
+return a Future, which is waited for. A source without one is left alone.
+WSGI (PEP 3333), Rack and PSGI give a response body the same optional
+C<close>, and pass it nothing; we pass the outcome.
 
 =head2 on_close
 

@@ -441,7 +441,7 @@ subtest q{body, a source: the stream asks it for each chunk and writes it} => su
 {
     package Local::Closing;    # rows with a close, counted
     use parent -norequire, q{Local::Rows};
-    sub close { my ($self) = @_; $self->{closed}++; return $self->{close_future} // () }
+    sub close { my ($self, @given) = @_; $self->{closed}++; $self->{given} = [@given]; return $self->{close_future} // () }
 }
 
 subtest q{close: a source that has one is closed once, however the stream ends} => sub {
@@ -490,6 +490,36 @@ subtest q{close: a source that has one is closed once, however the stream ends} 
     }));
     is $closed_when_piped, 0, q{pipe_from: not closed when its last chunk is written};
     is [$piped->{closed}, $outcome], [1, q{finished, closed 0}], q{but once the stream has ended, after the callbacks set before it};
+};
+
+subtest q{close is told how the stream ended} => sub {
+    my $finished = Local::Closing->new(rows => [[1]]);
+    recorded(PAGI::Response::Stream->new(body => $finished));
+    is $finished->{given}, [q{finished}], q{finished: the one argument};
+
+    my $connection = PAGI::Test::ConnectionState->new;
+    my $left = Local::Closing->new(rows => [[1], [2], [3]], futures => 1, gate => 2);
+    my ($call) = recorded(PAGI::Response::Stream->new(body => $left), q{pagi.connection} => $connection);
+    $connection->_mark_disconnected(q{client_closed});
+    is [$call->is_done, $left->{given}], [1, [q{disconnected}]], q{the client left: disconnected};
+
+    my $early = Local::Closing->new(rows => [[1]], dies_at => 1);
+    recorded(PAGI::Response::Stream->new(body => $early));
+    my $late = Local::Closing->new(rows => [[1], [2]], dies_at => 2);
+    recorded(PAGI::Response::Stream->new(body => $late));
+    is [$early->{given}, $late->{given}], [[q{failed}], [q{failed}]], q{it died, before its first chunk or after: failed};
+
+    my $gone = PAGI::Test::ConnectionState->new;
+    $gone->_mark_disconnected(q{client_closed});
+    my $never = Local::Closing->new(rows => [[1]]);
+    recorded(PAGI::Response::Stream->new(body => $never), q{pagi.connection} => $gone);
+    is $never->{given}, [q{disconnected}], q{the client had gone before the stream began: disconnected};
+
+    my ($piped, $broken) = (Local::Closing->new(rows => [[1]]), Local::Closing->new(rows => [[1]]));
+    recorded(PAGI::Response::Stream->new(body => async sub { await $_[0]->pipe_from($piped) }));
+    recorded(PAGI::Response::Stream->new(body => async sub { await $_[0]->pipe_from($broken); die "after the source\n" }));
+    is [$piped->{given}, $broken->{given}], [[q{finished}], [q{failed}]],
+        q{pipe_from: the same, and the outcome is the stream's, not the source's: a body that dies after it is failed};
 };
 
 subtest q{body: a source or code, and nothing else} => sub {

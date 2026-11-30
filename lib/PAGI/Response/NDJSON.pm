@@ -141,7 +141,7 @@ line, and an array can.
         use Future::AsyncAwait;
         sub new ($class, %args) { bless {%args}, $class }
         async sub next_item ($self) { return await $self->{cursor}->next_row }   # a hash, or undef at the end
-        sub close ($self) { $self->{cursor}->finish }
+        sub close ($self, $outcome) { $self->{cursor}->finish }   # told how it ended; may ignore it
     }
 
 Nothing is sent until the first item is in hand, so a source that dies
@@ -154,7 +154,7 @@ The source is run as any stream body is: a client that leaves cancels it,
 it isn't asked again, and a Future it returned is cancelled where it was
 being waited for, so return a Future of your own for each item, not one
 shared with another request. If it has a C<close> method, that is called
-exactly once when the stream ends, however it ends
+exactly once when the stream ends, however it ends, and given the outcome
 (L<PAGI::Response::Stream/PULL OR PUSH>).
 
 Anything else given as C<items> dies at C<new>.

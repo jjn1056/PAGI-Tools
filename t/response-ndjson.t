@@ -108,7 +108,7 @@ subtest 'json_encoder: a subclass picks its settings' => sub {
 
     package Local::ClosingItems;
     use parent -norequire, 'Local::Items';
-    sub close { my ($self) = @_; $self->{closed}++; return }
+    sub close { my ($self, @given) = @_; $self->{closed}++; $self->{given} = [@given]; return }
 }
 
 # Calls a response with a connection still open and a $send that records.
@@ -174,21 +174,22 @@ subtest 'items, a source: asked for each item until undef, each written as it co
 subtest 'items, a source with a close: closed once, however the stream ends' => sub {
     my $finished = Local::ClosingItems->new(items => [1, 2]);
     my ($call) = recorded(PAGI::Response::NDJSON->new(items => $finished));
-    is [$call->is_done, $finished->{closed}], [1, 1], 'finished';
+    is [$call->is_done, $finished->{closed}, $finished->{given}], [1, 1, ['finished']], 'finished, and told so';
     my $connection = PAGI::Test::ConnectionState->new;
     my $left = Local::ClosingItems->new(items => [1, 2, 3], futures => 1, gate => 2);
     ($call) = recorded(PAGI::Response::NDJSON->new(items => $left), $connection);
     is $left->{closed}, 0, 'not while it runs';
     $connection->_mark_disconnected('client_closed');
-    is [$call->is_done, $left->{closed}], [1, 1], 'the client leaves';
+    is [$call->is_done, $left->{closed}, $left->{given}], [1, 1, ['disconnected']], 'the client leaves: disconnected';
     my $failed = Local::ClosingItems->new(items => [1, 2], dies_at => 2);
     ($call) = recorded(PAGI::Response::NDJSON->new(items => $failed));
-    is [$call->is_failed, $failed->{closed}], [1, 1], 'it fails';
+    is [$call->is_failed, $failed->{closed}, $failed->{given}], [1, 1, ['failed']], 'it fails: failed';
     my $gone = PAGI::Test::ConnectionState->new;
     $gone->_mark_disconnected('client_closed');
     my $never = Local::ClosingItems->new(items => [1]);
     ($call) = recorded(PAGI::Response::NDJSON->new(items => $never), $gone);
-    is [$never->{calls}, $never->{closed}], [0, 1], 'the client had gone before it began: never asked, still closed';
+    is [$never->{calls}, $never->{closed}, $never->{given}], [0, 1, ['disconnected']],
+        'the client had gone before it began: never asked, still closed, disconnected';
     my $plain = Local::Items->new(items => [1]);
     is warnings { ($call) = recorded(PAGI::Response::NDJSON->new(items => $plain)) }, [], q{a source with no close: nothing is called, nothing warned};
     ok $call->is_done && !$plain->{closed}, q{and the stream ends as any other};
