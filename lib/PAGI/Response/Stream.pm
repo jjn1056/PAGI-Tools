@@ -54,6 +54,12 @@ sub format_item {
     return $item;
 }
 
+# What a request streams: the body, as it was built. A format whose body
+# has to be made into what a stream takes with something that uses the
+# response does that here, for each request, so nothing the response keeps
+# holds the response.
+sub stream_body { return $_[0]->body }
+
 # Serving the stream: the body runs with a writer until it returns, then
 # the end goes, and the trailers it returned if declared. Code is called
 # with the writer; a source is piped to it, a chunk at a time. The body runs in
@@ -63,7 +69,7 @@ sub format_item {
 # disconnect_reason, which knows at once.
 sub start {
     my ($self, $head, $scope) = @_;
-    my $body = $self->body;
+    my $body = $self->stream_body;
     return $self->SUPER::start($head, $scope) unless ref $body;    # bytes in hand: sent whole
     # Streaming is what this request gets, so its trailers are declared now,
     # on its head; a subclass that answers some other way never gets here.
@@ -253,6 +259,15 @@ works; see L</SUBCLASSING>.
 
 The bytes L<PAGI::Response::Writer/write_item> writes for an item: here,
 the item as it is. A format overrides it; see L</SUBCLASSING>.
+
+=head2 stream_body
+
+    my $body = $response->stream_body;
+
+What a request streams: here, C<body>, as it was built. C<start> asks for
+it once for each request. A format overrides it to make its body into what
+a stream takes, a source of chunks or code, with something that uses the
+response; see L</SUBCLASSING>.
 
 =head2 prepare_body
 
@@ -515,7 +530,24 @@ C<body> given with it. L<PAGI::Response::NDJSON> does check, for C<items>.
 
 The formatter is a plain function here, not a closure over C<$self>: the
 response holds its body, so a body that held the response would be a
-cycle.
+cycle. Converting in C<prepare> is right when the formatter needs nothing
+of the response, as here.
+
+When it does, the response's own C<format_item> or something the response
+was built with, convert for each request instead, in C<stream_body>: keep
+the item source as the body, and wrap it there. The adapter then holds the
+response only while that request is served. L<PAGI::Response::NDJSON> does
+this for C<items>, so a subclass's C<format_item> applies:
+
+        sub prepare_body ($self, $args) {
+            return exists $args->{rows} ? $args->{rows} : $self->SUPER::prepare_body($args);
+        }
+
+        sub stream_body ($self) {
+            my $body = $self->SUPER::stream_body;
+            return $body unless Scalar::Util::blessed($body) && $body->can('next_item');
+            return PAGI::Response::Stream::Items->new(source => $body, format => sub ($row) { $self->format_item($row) });
+        }
 
 A format whose content can also be all in hand returns it, as bytes, from
 C<prepare_body>: such a response isn't streamed, but sent whole, with its

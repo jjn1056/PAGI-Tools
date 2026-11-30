@@ -230,7 +230,13 @@ subtest "body is Stream's body: code, or a source of chunks sent as they are" =>
     is get(PAGI::Response::NDJSON->new(body => writes({ a => 1 }, 'two')))->content, qq({"a":1}\n"two"\n), 'code writes items, as before';
     is get(PAGI::Response::NDJSON->new(items => Local::Items->new(items => [{ a => 1 }, 'two'])))->content, qq({"a":1}\n"two"\n),
         'and a source given as items gives items, each encoded';
-    isa_ok(PAGI::Response::NDJSON->new(items => Local::Items->new(items => [1]))->body, 'PAGI::Response::Stream::Items');
+    my $source = Local::Items->new(items => [1]);
+    my $from_items = PAGI::Response::NDJSON->new(items => $source);
+    is $from_items->body, exact_ref($source), 'an items source is the body, as given';
+    isa_ok $from_items->stream_body, 'PAGI::Response::Stream::Items';
+    isnt $from_items->stream_body, exact_ref($from_items->stream_body), 'made into a source of chunks for each request, a new one each time';
+    is(PAGI::Response::NDJSON->new(body => $upstream)->stream_body, exact_ref($upstream), 'a body source is streamed as it is');
+    is(PAGI::Response::NDJSON->new(items => [1, 2])->body, "1\n2\n", 'and an items array is its lines, in hand');
     is(PAGI::Response::NDJSON->new(body => $upstream)->body, exact_ref($upstream), 'a body source is the body, as given');
 };
 
@@ -246,9 +252,23 @@ subtest "format_item: the response's own, for every way the items come" => sub {
     is get(Local::Numbered->new(from => 5, items => Local::Items->new(items => ['a', 'b'])))->content, qq(5 "a"\n6 "b"\n),
         "a source: this response's format_item, with what it was built with";
     is get(Local::Numbered->new(from => 5, body => writes('a', 'b')))->content, qq(5 "a"\n6 "b"\n), 'and write_item in code';
-    my $weak = Local::Numbered->new(from => 1, items => Local::Items->new(items => []));
-    Scalar::Util::weaken($weak);
-    is $weak, undef, 'a response built with a source of items, and dropped, is freed: its body does not keep it';
+    my $unserved = Local::Numbered->new(from => 1, items => Local::Items->new(items => []));
+    Scalar::Util::weaken($unserved);
+    is $unserved, undef, 'a response built with a source of items, and dropped unserved, is freed';
+    my $served = Local::Numbered->new(from => 1, items => Local::ClosingItems->new(items => ['a']));
+    my ($call, $sent) = recorded($served);
+    is [$call->is_done, scalar @$sent], [1, 3], 'one served';
+    Scalar::Util::weaken($served);
+    undef $call;
+    is $served, undef, 'is freed afterwards: what made its items into chunks held it only for the request';
+    my $connection = PAGI::Test::ConnectionState->new;
+    my $waiting = Local::Items->new(items => ['a', 'b'], futures => 1, gate => 2);
+    my $left = Local::Numbered->new(from => 1, items => $waiting);
+    ($call) = recorded($left, $connection);
+    $connection->_mark_disconnected('client_closed');
+    Scalar::Util::weaken($left);
+    undef $call;
+    is $left, undef, 'and one whose client left is freed too';
 };
 
 done_testing;

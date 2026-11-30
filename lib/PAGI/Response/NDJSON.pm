@@ -8,12 +8,19 @@ use Scalar::Util ();
 use PAGI::Response::JSON;
 use PAGI::Response::Stream::Items;
 
+# Whether the body came as items is kept for when a request streams it.
+sub prepare {
+    my ($self, $args) = @_;
+    $self->{from_items} = exists $args->{items} ? 1 : 0;
+    return $self->SUPER::prepare($args);
+}
+
 # The body, from items or from body, one of them; items are made into what
 # Stream takes. In an array they are all known now: their lines are made
 # here, so one JSON can't carry dies when you build the response, and they
 # are sent whole, with their length. A source of items, an object with
-# next_item, becomes a source of chunks, each item its line. body is
-# Stream's, as it is.
+# next_item, is kept as it is, and made into a source of chunks for each
+# request (stream_body). body is Stream's, as it is.
 sub prepare_body {
     my ($self, $args) = @_;
     Carp::croak('give items or body, not both: items for the values, body for code that writes them')
@@ -26,10 +33,17 @@ sub prepare_body {
     return $self->SUPER::prepare_body($args) unless exists $args->{items};
     Carp::croak('items must be an array reference, or a source: an object with a next_item method')
         unless Scalar::Util::blessed($items) && $items->can('next_item');
-    # The response holds its body, so the body holds the response weakly:
-    # it is only asked for a chunk while the response is being served.
-    Scalar::Util::weaken(my $response = $self);
-    return PAGI::Response::Stream::Items->new(source => $items, format => sub { $response->format_item($_[0]) });
+    return $items;
+}
+
+# What a request streams. A source of items is made into a source of
+# chunks here, each item its line by this response's format_item: the
+# adapter holds the response, and lasts only as long as the request.
+sub stream_body {
+    my ($self) = @_;
+    my $body = $self->SUPER::stream_body;
+    return $body unless $self->{from_items} && Scalar::Util::blessed($body);
+    return PAGI::Response::Stream::Items->new(source => $body, format => sub { $self->format_item($_[0]) });
 }
 
 sub default_content_type { return 'application/x-ndjson' }
@@ -129,9 +143,7 @@ the array is a C<null> line.
 
 Or a source: an object with a C<next_item> method. It is asked for each
 next item, and the item is written as a line, the write waited for before
-it is asked again, so there is no length. (It is made into Stream's kind
-of source, of chunks, with L<PAGI::Response::Stream::Items> and
-C<format_item>; C<< $response->body >> is that.) C<next_item> may return the item or a
+it is asked again, so there is no length. C<next_item> may return the item or a
 Future of it (an C<async sub> does). C<undef>, or a Future of it, is the
 end, as a cursor says it has no more; so a source can't send a C<null>
 line, and an array can.
@@ -159,6 +171,9 @@ exactly once when the stream ends, however it ends, and given the outcome
 
 Anything else given as C<items> dies at C<new>.
 
+C<< $response->body >> is the array's lines, as bytes, or the source of
+items as you gave it.
+
 =item body
 
 L<PAGI::Response::Stream>'s C<body>, exactly: what Stream takes, NDJSON
@@ -172,15 +187,24 @@ Or a source of chunks, an object with C<next_chunk>: bytes that are NDJSON
 already, sent as they are and not encoded again. That is how an upstream
 NDJSON stream is relayed. A source of items goes in C<items>.
 
+C<< $response->body >> is the code or the source, as you gave it.
+
 =back
 
 =head1 METHODS
 
 =head2 prepare_body
 
-The body: C<items> made into what Stream takes, lines in hand (an array)
-or a source of chunks (a source of items), or Stream's C<body>; it dies unless exactly one of C<items> and C<body> is
+The body: the lines of an C<items> array, in hand; or the source of items,
+as given; or Stream's C<body>; it dies unless exactly one of C<items> and C<body> is
 given.
+
+=head2 stream_body
+
+L<PAGI::Response::Stream/stream_body>: a source of items is made into a
+source of chunks for the request, with L<PAGI::Response::Stream::Items>,
+each item formatted by this response's C<format_item>. Anything else is
+streamed as it is.
 
 =head2 format_item
 

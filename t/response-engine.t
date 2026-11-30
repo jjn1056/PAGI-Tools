@@ -5,6 +5,7 @@ use Test2::V0;
 use Encode ();
 use Future;
 use Future::AsyncAwait;
+use Scalar::Util ();
 use Test::TempDir::Tiny;
 
 use PAGI::Response;
@@ -594,6 +595,36 @@ subtest q{a format with an argument of its own converts it into a body, with Str
         q{as body an object needs next_chunk, as for Stream};
     like dies { Local::CSVRows->new }, qr/\Abody must be a source or code: /, q{neither: Stream's message};
     ok !PAGI::Response::Stream->can($_), "Stream has no $_: it knows one kind of source" for qw(source_methods prepare_source_argument);
+};
+
+{
+    package Local::Delimited;    # an item format whose formatter uses the response: it converts per request
+    use parent -norequire, q{PAGI::Response::Stream};
+    use PAGI::Response::Stream::Items;
+    sub prepare { my ($self, $args) = @_; $self->{by} = $args->{by} // q{,}; return $self->SUPER::prepare($args) }
+    sub prepare_body { my ($self, $args) = @_; return exists $args->{rows} ? $args->{rows} : $self->SUPER::prepare_body($args) }
+    sub format_item { my ($self, $row) = @_; return join($self->{by}, @$row) . "\n" }
+    sub stream_body {
+        my ($self) = @_;
+        my $body = $self->SUPER::stream_body;
+        return $body unless Scalar::Util::blessed($body) && $body->can(q{next_item});
+        return PAGI::Response::Stream::Items->new(source => $body, format => sub { $self->format_item($_[0]) });
+    }
+}
+
+subtest q{stream_body: what a request streams, where a format converts with something that uses the response} => sub {
+    my $code = async sub { };
+    is(PAGI::Response::Stream->new(body => $code)->stream_body, exact_ref($code), q{Stream: the body, as built});
+    my $orders = Local::Orders->new(rows => [[1, 2], [3, 4]]);
+    my $response = Local::Delimited->new(rows => $orders, by => q{;});
+    is $response->body, exact_ref($orders), q{the response keeps the item source, as given};
+    my ($call, $sent) = recorded($response);
+    is [map { $_->{body} // q{start} } @$sent], [q{start}, "1;2\n", "3;4\n", q{}], q{each request streams it through the response's own format_item};
+    is [$orders->{closed}, $orders->{given}], [1, [q{finished}]], q{the item source is closed once, told how};
+    Scalar::Util::weaken($response);
+    undef $call;
+    is $response, undef, q{and the response is freed once served: the adapter that held it lasted only for the request};
+    is get_content(Local::Delimited->new(by => q{;}, body => async sub { await $_[0]->write_item([5, 6]) })), "5;6\n", q{code is still a body};
 };
 
 sub get_content { return PAGI::Test::Client->new(app => $_[0])->get(q{/})->content }

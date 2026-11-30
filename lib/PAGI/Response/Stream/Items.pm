@@ -92,8 +92,11 @@ Required: code that makes one item into bytes, C<< sub ($item) { ... } >>.
 It is called for each item, never for the end. If it dies, the stream
 fails there, as it does when a chunk source dies.
 
-Keep it free of the response: code that closes over the response it is
-given to makes a cycle, since the response holds its body.
+If the adapter is kept as a response's C<body>, keep the formatter free of
+that response: the response holds its body, so code that closed over the
+response would make a cycle. A formatter that needs the response belongs
+to an adapter made for one request
+(L<PAGI::Response::Stream/stream_body>).
 
 =back
 
