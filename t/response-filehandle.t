@@ -89,12 +89,12 @@ sub declared_length {
     return $length;
 }
 
-# The body event send_body sends, captured.
+# The body event the response sends, captured: the one after the start.
 sub body_event {
     my ($response) = @_;
-    my $event;
-    $response->send_body(sub { $event = shift; Future->done })->get;
-    return $event;
+    my @events;
+    $response->call({ type => q{http}, method => q{GET} }, sub { Future->new }, sub { push @events, shift; Future->done })->get;
+    return $events[1];
 }
 
 package Local::TiedReader {

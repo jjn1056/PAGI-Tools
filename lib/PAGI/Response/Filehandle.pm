@@ -7,7 +7,7 @@ use Carp ();
 use Scalar::Util ();
 use PAGI::Utils ();
 
-# The handle, checked, kept for send_body, then the base's steps; then the
+# The handle, checked, kept for start, then the base's steps; then the
 # headers only a handle can tell: its size, when it has one, and a
 # Content-Disposition from filename and inline, unless yours is there.
 sub prepare {
@@ -59,15 +59,17 @@ sub prepare_content_type {
     return $self->SUPER::prepare_content_type($args, %prepared) // 'application/octet-stream';
 }
 
-# The one body event: the handle, and the slice you asked for.
-sub send_body {
-    my ($self, $send) = @_;
-    return $send->({
+# What sends the one body event: the handle, and the slice you asked for.
+sub start {
+    my ($self, $head, $scope) = @_;
+    return sub {
+        $_[0]->({
         type => 'http.response.body',
         fh   => $self->{fh},
         (defined $self->{offset} ? (offset => $self->{offset}) : ()),
         (defined $self->{length} ? (length => $self->{length}) : ()),
     });
+    };
 }
 
 # Whether the handle is on a plain file: then it has a size, and a place to
@@ -252,11 +254,11 @@ C<undef>: there's no body to buffer.
 The type you gave, else the one C<filename>'s extension names, else
 C<application/octet-stream>.
 
-=head2 send_body
+=head2 start
 
-    await $response->send_body($send);
+    my $sender = $response->start($head, $scope);
 
-Sends the handle, as one C<http.response.body> event with C<fh>, and
+L<PAGI::Response/start>, for a handle: what it returns sends the handle, as one C<http.response.body> event with C<fh>, and
 C<offset> and C<length> when you gave them.
 
 =head1 COOKBOOK

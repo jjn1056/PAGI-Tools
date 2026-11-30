@@ -4,7 +4,7 @@
 #   /csv     rows as CSV: Text's as_text makes the text, Text encodes it
 #   /sorted  JSON with its keys sorted: JSON's json_encoder
 #   /latin1  text in another charset: the base's prepare_body
-#   /timed   a body send timed, to STDERR: send_body, wrapped
+#   /timed   the whole response timed, to STDERR: call, wrapped
 #
 #   pagi-server --app examples/response/subclass.pl --port 5000
 #   curl -i http://localhost:5000/csv
@@ -55,15 +55,15 @@ package Latin1 {
     }
 }
 
-# Any text response, with its body's send timed.
+# Any text response, timed: the start and the body, from call to done.
 package TimedText {
     use v5.40;
     use parent 'PAGI::Response::Text';
 
-    sub send_body ($self, $send) {
+    sub call ($self, @args) {
         my $started = Time::HiRes::time();
-        return $self->SUPER::send_body($send)->on_done(sub {
-            warn sprintf "body of %d bytes sent in %.3fms\n", length $self->body, 1000 * (Time::HiRes::time() - $started);
+        return $self->SUPER::call(@args)->on_done(sub {
+            warn sprintf "response with a body of %d bytes sent in %.3fms\n", length $self->body, 1000 * (Time::HiRes::time() - $started);
         });
     }
 }

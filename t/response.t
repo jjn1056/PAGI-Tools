@@ -213,24 +213,25 @@ subtest 'call: the start, then the body as one event, once the start has gone' =
     ok $call->is_done, 'and is done once it has gone';
     is [$call->get], [], 'with nothing';
     ok !PAGI::Response->can('send_trailers'), 'no send_trailers';
-    can_ok 'PAGI::Response', 'send_start', 'send_body';
+    can_ok q{PAGI::Response}, q{send_start}, q{start};
+    ok !PAGI::Response->can(q{send_body}), q{no send_body: start returns what sends the body};
 };
 
 {
     package Local::CountedBody;
     use parent -norequire, 'PAGI::Response';
     our @log;
-    sub send_body {
-        my ($self, $send) = @_;
-        push @log, 'before';
-        return $self->SUPER::send_body($send)->on_done(sub { push @log, 'after' });
+    sub call {
+        my ($self, @args) = @_;
+        push @log, q{before};
+        return $self->SUPER::call(@args)->on_done(sub { push @log, q{after} });
     }
 }
 
-subtest 'send_body: a subclass wraps the body send' => sub {
+subtest q{call: a subclass wraps the whole response} => sub {
     my ($call, $sent) = call_recorded(Local::CountedBody->new(content => 'abc'));
+    is [\@Local::CountedBody::log, scalar @$sent], [[q{before}], 1], q{its code runs before the start is sent};
     $sent->[0]{future}->done;
-    is \@Local::CountedBody::log, ['before'], 'its code runs once the start has gone';
     is $sent->[1]{event}, { type => 'http.response.body', body => 'abc', more => 0 }, 'and the body is sent as before';
     $sent->[1]{future}->done;
     is \@Local::CountedBody::log, ['before', 'after'], 'it sees the send finish';

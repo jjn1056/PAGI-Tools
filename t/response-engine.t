@@ -247,26 +247,27 @@ subtest "own_headers: a class's own, where you gave none" => sub {
 };
 
 {
-    package Local::Logged;
+    package Local::Logged;    # logs when its start runs, and returns the sender it inherits
     use parent -norequire, q{PAGI::Response::Text};
     our @log;
-    sub send_body { my ($self, $send) = @_; push @log, q{send_body}; return $self->SUPER::send_body($send) }
+    sub start { my ($self, @args) = @_; push @log, q{start}; return $self->SUPER::start(@args) }
 }
 
-subtest q{send_body: the body in hand, called before the start goes} => sub {
-    my @sent;
+subtest q{start returns what sends the body, on every class; there is no send_body} => sub {
+    @Local::Logged::log = ();
     my $call = Local::Logged->new(content => q{hi})->call({ type => q{http}, method => q{GET} }, sub { Future->new },
-        sub { push @sent, $_[0]; push @Local::Logged::log, $_[0]{type}; Future->done });
-    is \@Local::Logged::log, [qw(send_body http.response.start http.response.body)],
-        q{an override runs first; the start goes just before its event};
-    ok !PAGI::Response::File->can(q{send_body}) || PAGI::Response::File->can(q{send_body}) == PAGI::Response->can(q{send_body}),
-        q{File has none of its own};
-    my $calls = 0;
-    no warnings q{redefine};
-    local *PAGI::Response::send_body = sub { $calls++; Future->done };
-    recorded(PAGI::Response::File->new(path => $path));
-    recorded(PAGI::Response::Stream->new(body => async sub { await $_[0]->write(q{a}) }));
-    is $calls, 0, q{a file and a stream have no body in hand: they do not call it};
+        sub { push @Local::Logged::log, $_[0]{type}; Future->done });
+    is \@Local::Logged::log, [qw(start http.response.start http.response.body)], q{start runs, then the start goes just before the body event};
+    my $head = PAGI::Response::Head->new(status => 200, headers => []);
+    my @sent;
+    PAGI::Response->new(content => q{abc})->start($head, {})->(sub { push @sent, $_[0]; Future->done });
+    is \@sent, [{ type => q{http.response.body}, body => q{abc}, more => 0 }], q{the base: the body in hand, one event, the last, and no start};
+    open my $fh, q{<:raw}, $path or die $!;
+    @sent = ();
+    PAGI::Response::Filehandle->new(fh => $fh, offset => 10, length => 5)->start($head, {})->(sub { push @sent, $_[0]; Future->done });
+    is \@sent, [{ type => q{http.response.body}, fh => $fh, offset => 10, length => 5 }], q{Filehandle: the handle and its slice, and no start};
+    is [grep { $_->can(q{send_body}) } map { "PAGI::Response$_" } q{}, qw(::Text ::HTML ::JSON ::NDJSON ::Redirect ::File ::Filehandle ::Stream)], [],
+        q{no class has a send_body};
 };
 
 subtest q{a stream to a client that has gone: the body never runs; the start and an empty body are sent to nobody} => sub {

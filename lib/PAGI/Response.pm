@@ -261,12 +261,13 @@ async sub call {
 
 # What this request gets: the head is its status and headers, to adjust
 # (a file's length and validators, a 304), and what is returned sends the
-# body events, given a $send; or undef, for no body. Here: send_body, and
-# the head as it was built. A class whose body depends on the request, or
+# body events, given a $send; or undef, for no body. Here: the body in
+# hand, as one event, the last, and the head as it was built. A class whose body depends on the request, or
 # is written as it is made, overrides this.
 sub start {
     my ($self, $head, $scope) = @_;
-    return sub { $self->send_body($_[0]) };
+    my $body = $self->body;
+    return sub { $_[0]->({ type => 'http.response.body', body => $body, more => 0 }) };
 }
 
 # The start, from this request's head. Every start a response sends goes
@@ -274,12 +275,6 @@ sub start {
 sub send_start {
     my ($self, $send, $head) = @_;
     return $send->($head->event);
-}
-
-# The body of a response that has it in hand: one event, the last.
-sub send_body {
-    my ($self, $send) = @_;
-    return $send->({ type => 'http.response.body', body => $self->body, more => 0 });
 }
 
 1;
@@ -491,11 +486,19 @@ calls it. It builds a L<PAGI::Response::Head> for this request, the status
 and a copy of C<headers>, and asks C<start> for what sends the body. The
 start is sent from the head (C<send_start>) just before the first body
 event, and the body follows once the start's send has succeeded: here as
-one event, the last (C<send_body>). When there is nothing to send the
+one event, the last. When there is nothing to send the
 body, or it sent no event, the start goes with an empty body. On a 204 or
 304 the body is sent as it is, and the server discards it.
 
 Every class is served this way: none overrides C<call>.
+
+To change what is sent, override C<start>. To do something around the
+whole response, log it or time it say, wrap this:
+
+    sub call ($self, @args) {
+        my $started = time;
+        return $self->SUPER::call(@args)->on_done(sub { say 'sent in ', time - $started, 's' });
+    }
 
 It awaits each send, as any application does: it fails with a send's error
 when one fails (no body is sent if the start failed), and is done once the
@@ -519,10 +522,10 @@ body events, given a C<$send> and returning a Future; or C<undef> when
 there is no body to send. It never sends the start: C<call> does, before
 the first body event.
 
-Here it leaves the head as it was built and returns code that calls
-C<send_body>. L<PAGI::Response::File> overrides it (a file's length and
+Here it leaves the head as it was built and returns code that sends the
+body in hand, as one event, the last. L<PAGI::Response::File> overrides it (a file's length and
 validators, 304, 206, 416) and so does L<PAGI::Response::Stream> (the body
-run with a writer). A format that answers conditional requests does the
+run with a writer), and L<PAGI::Response::Filehandle> (the handle). A format that answers conditional requests does the
 same:
 
     sub start ($self, $head, $scope) {
@@ -540,22 +543,6 @@ same:
 Sends the start, from this request's head. Every start a response sends
 goes through here, once, whatever the class and whatever the status
 C<start> left in the head. It returns the send's Future.
-
-=head2 send_body
-
-    await $response->send_body($send);
-
-The body of a response that has it in hand, as one event, the last. It
-returns the send's Future. It is what C<start> returns here, so it sends
-the body of every class that doesn't override C<start>; a file and a
-stream have no body in hand, and don't call it. The start goes just
-before its event. A subclass that wants to do something around the body's
-send, log it or time it say, wraps this:
-
-    sub send_body ($self, $send) {
-        my $started = time;
-        return $self->SUPER::send_body($send)->on_done(sub { say 'body sent in ', time - $started, 's' });
-    }
 
 =head2 prepare
 
