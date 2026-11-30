@@ -33,10 +33,13 @@ sub prepare {
     return $self->SUPER::prepare($args);
 }
 
-# The length, when it's known; a Content-Length you gave is sent instead.
-sub own_headers {
-    my ($self) = @_;
-    return defined $self->{length} ? ['content-length', $self->{length}] : ();
+# The base's headers, then the length, when it's known; a Content-Length
+# you gave is sent instead.
+sub prepare_headers {
+    my ($self, $args, %prepared) = @_;
+    my $headers = $self->SUPER::prepare_headers($args, %prepared);
+    PAGI::Utils::add_header_unless_present($headers, 'content-length' => $self->{length}) if defined $self->{length};
+    return $headers;
 }
 
 # The status: yours, else 200, and not one with no body: the handle is sent.
@@ -237,9 +240,10 @@ size to send, and the body goes without one, chunked on HTTP/1.1.
 Checks the handle and works out the slice, then does L<PAGI::Response>'s
 steps.
 
-=head2 own_headers
+=head2 prepare_headers
 
-The Content-Length, when it's known; one you gave is sent instead.
+L<PAGI::Response>'s, then the Content-Length, when it's known; one you
+gave is sent instead.
 
 =head2 prepare_status
 

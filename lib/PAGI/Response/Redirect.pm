@@ -18,10 +18,13 @@ sub prepare {
     return $self->SUPER::prepare($args);
 }
 
-# The Location, made from url; one you gave is sent instead.
-sub own_headers {
-    my ($self, $args) = @_;
-    return ['location', _location(PAGI::Utils::stringified($args->{url}, 'url'))];
+# The base's headers, then the Location, made from url; one you gave is
+# sent instead.
+sub prepare_headers {
+    my ($self, $args, %prepared) = @_;
+    my $headers = $self->SUPER::prepare_headers($args, %prepared);
+    PAGI::Utils::add_header_unless_present($headers, location => _location(PAGI::Utils::stringified($args->{url}, 'url')));
+    return $headers;
 }
 
 # The status: yours, else 302, the redirect most frameworks default to.
@@ -159,9 +162,10 @@ login can carry the session.
 
 Checks C<url>, then does L<PAGI::Response>'s steps.
 
-=head2 own_headers
+=head2 prepare_headers
 
-The Location, made from C<url>; one you gave is sent instead.
+L<PAGI::Response>'s, then the Location, made from C<url>; one you gave is
+sent instead.
 
 =head2 prepare_status
 

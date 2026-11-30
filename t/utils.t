@@ -46,4 +46,21 @@ subtest 'media_type_for: the type a name\'s extension names' => sub {
     is PAGI::Utils::media_type_for(undef), undef, 'no name';
 };
 
+subtest q{add_header_unless_present: one more header, where there is none of its name} => sub {
+    my $headers = [[q{content-type}, q{text/plain}], [q{Set-Cookie}, q{a=1}], [q{set-cookie}, q{b=2}]];
+    is [PAGI::Utils::add_header_unless_present($headers, q{x-id} => 7)], [], q{returns nothing};
+    is $headers->[-1], [q{x-id}, 7], q{absent: appended, as given};
+    my @before = map { [@$_] } @$headers;
+    PAGI::Utils::add_header_unless_present($headers, q{content-type} => q{text/html});
+    PAGI::Utils::add_header_unless_present($headers, q{Content-Type} => q{text/html});
+    PAGI::Utils::add_header_unless_present($headers, q{SET-COOKIE} => q{c=3});
+    PAGI::Utils::add_header_unless_present($headers, q{X-ID} => 8);
+    is $headers, \@before, q{present, in any case of letters: the list is untouched, a repeated field included};
+    PAGI::Utils::add_header_unless_present($headers, q{Location} => q{/there});
+    is $headers->[-1], [q{Location}, q{/there}], q{the name is added as you wrote it};
+    my $empty = [];
+    PAGI::Utils::add_header_unless_present($empty, etag => q{"x"});
+    is $empty, [[q{etag}, q{"x"}]], q{onto an empty list};
+};
+
 done_testing;

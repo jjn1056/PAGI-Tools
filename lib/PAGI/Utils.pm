@@ -48,6 +48,17 @@ sub media_type_for {
     return defined $extension ? $MEDIA_TYPE{ lc $extension } : undef;
 }
 
+# One more header, [$name, $value], on a list of them, unless one of that
+# name is there already, in any case of letters. For a class adding a header
+# of its own to the ones its parent prepared: yours, and what the parent
+# worked out, stay the ones sent.
+sub add_header_unless_present {
+    my ($headers, $name, $value) = @_;
+    return if grep { lc $_->[0] eq lc $name } @$headers;
+    push @$headers, [$name, $value];
+    return;
+}
+
 # A Content-Disposition value (RFC 6266): a printable ASCII filename quoted,
 # with " and \ escaped; any other as RFC 8187 UTF-8, percent-encoded.
 sub content_disposition {
@@ -117,6 +128,22 @@ ASCII is quoted, with C<"> and C<\> escaped; any other, characters outside
 ASCII say, is sent as RFC 8187 UTF-8, percent-encoded, which browsers
 decode. Give the filename as characters. It doesn't check the filename: a
 control character in it is yours to refuse, as PAGI::Tools' responses do.
+
+=head2 add_header_unless_present
+
+    PAGI::Utils::add_header_unless_present($headers, location => $url);
+
+Adds C<[$name, $value]> to C<$headers>, a C<[[name, value], ...]> list,
+unless a header of that name is there already; names are compared without
+regard to case. It returns nothing. This is how a response class adds a
+header of its own in C<prepare_headers>, after its parent's: a header you
+gave the response, or one the parent worked out, is left as the one sent.
+
+    sub prepare_headers ($self, $args, %prepared) {
+        my $headers = $self->SUPER::prepare_headers($args, %prepared);
+        PAGI::Utils::add_header_unless_present($headers, 'x-signature' => $self->sign($args));
+        return $headers;
+    }
 
 =head2 media_type_for
 

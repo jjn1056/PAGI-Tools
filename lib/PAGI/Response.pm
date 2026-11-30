@@ -69,27 +69,17 @@ sub prepare_content_type {
 sub prepare_headers {
     my ($self, $args, %prepared) = @_;
     my @headers = map { my $name = $_->[0]; $name =~ tr/A-Z/a-z/; [$name, $_->[1]] } @{ $args->{headers} // [] };
-    my %has = map { $_->[0] => 1 } @headers;
-    # Each derived field is noted as it is added, so a class's own headers
-    # fill only what is still missing; a field you repeated (Set-Cookie)
-    # is as you gave it.
-    push @headers, ['content-length', length $prepared{body}]
-        if defined $prepared{body} && !_without_content($prepared{status}) && !$has{'content-length'}++;
-    push @headers, ['content-type', $prepared{content_type}]
-        if defined $prepared{content_type} && !$has{'content-type'}++;
-    for my $header ($self->own_headers($args, %prepared)) {
-        next if $has{ $header->[0] }++;
-        push @headers, $header;
-    }
-    push @headers, ['content-disposition', PAGI::Utils::content_disposition($args->{inline} ? 'inline' : 'attachment', $args->{filename})]
-        if !$has{'content-disposition'} && (defined $args->{filename} || $args->{inline});
+    # Each is added only where there is none of its name yet: yours is the
+    # one sent.
+    PAGI::Utils::add_header_unless_present(\@headers, 'content-length' => length $prepared{body})
+        if defined $prepared{body} && !_without_content($prepared{status});
+    PAGI::Utils::add_header_unless_present(\@headers, 'content-type' => $prepared{content_type})
+        if defined $prepared{content_type};
+    PAGI::Utils::add_header_unless_present(\@headers,
+        'content-disposition' => PAGI::Utils::content_disposition($args->{inline} ? 'inline' : 'attachment', $args->{filename}))
+        if defined $args->{filename} || $args->{inline};
     return \@headers;
 }
-
-# The headers the class works out for itself when the response is built, a
-# redirect's Location say, as [name, value] pairs: prepare_headers adds
-# each where you gave none of its name. None here.
-sub own_headers { return () }
 
 # The getters. Given a value, each croaks: nothing about a response changes.
 
@@ -562,7 +552,7 @@ value:
 
     sub prepare_headers ($self, $args, %prepared) {
         my $headers = $self->SUPER::prepare_headers($args, %prepared);
-        push @$headers, ['location', $args->{location}];
+        PAGI::Utils::add_header_unless_present($headers, location => $args->{location});
         return $headers;
     }
 
@@ -599,20 +589,13 @@ The headers the start sends, worked out once from what the other steps
 prepared: your C<headers>, copied, with each name lowercased (ASCII
 letters only), then the Content-Length unless you gave one (none without a
 body, or on 204 and 304, which have no body), then the Content-Type unless
-you gave one, then the class's C<own_headers> where you gave none of that
-name, then the Content-Disposition from C<filename> and C<inline>, unless
-you gave one.
+you gave one, then the Content-Disposition from C<filename> and C<inline>,
+unless you gave one.
 
-=head2 own_headers
-
-    sub own_headers ($self, $args, %prepared) { return (['location', $url]) }
-
-The headers the class works out for itself when the response is built, as
-C<[name, value]> pairs with lowercase names: C<prepare_headers> adds each
-where there is none of its name yet, neither yours nor the Content-Length
-and Content-Type it worked out, so yours is the one sent and no field is
-sent twice. None here.
-L<PAGI::Response::Redirect>'s Location and
+This is the one place a class adds headers of its own: extend it, and add
+each with L<PAGI::Utils/add_header_unless_present>, so a header you gave
+the response, or one the base worked out, is the one sent and none is sent
+twice. L<PAGI::Response::Redirect>'s Location and
 L<PAGI::Response::Filehandle>'s Content-Length are added this way.
 
 =head2 default_content_type

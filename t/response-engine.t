@@ -18,6 +18,7 @@ use PAGI::Response::Stream;
 use PAGI::Response::Text;
 use PAGI::Test::Client;
 use PAGI::Test::ConnectionState;
+use PAGI::Utils ();
 
 my $dir  = tempdir();
 my $path = "$dir/hundred.txt";
@@ -231,19 +232,37 @@ subtest 'filename and inline: any response is a download' => sub {
 };
 
 {
-    package Local::Traced;
-    use parent -norequire, 'PAGI::Response::Text';
-    sub own_headers { my ($self, $args, %prepared) = @_; return (['x-status', $prepared{status}], ['x-trace', $args->{trace}]) }
+    package Local::Traced;    # a class with headers of its own, added after its parent's
+    use parent -norequire, q{PAGI::Response::Text};
+    sub prepare_headers {
+        my ($self, $args, %prepared) = @_;
+        my $headers = $self->SUPER::prepare_headers($args, %prepared);
+        PAGI::Utils::add_header_unless_present($headers, q{x-status} => $prepared{status});
+        PAGI::Utils::add_header_unless_present($headers, q{x-trace} => $args->{trace});
+        return $headers;
+    }
+
+    package Local::SignedRedirect;    # a subclass of a class that adds a header of its own
+    use parent -norequire, q{PAGI::Response::Redirect};
+    sub prepare_headers {
+        my ($self, $args, %prepared) = @_;
+        my $headers = $self->SUPER::prepare_headers($args, %prepared);
+        PAGI::Utils::add_header_unless_present($headers, q{x-signature} => q{sig-of-} . $args->{url});
+        return $headers;
+    }
 }
 
-subtest "own_headers: a class's own, where you gave none" => sub {
-    is(Local::Traced->new(content => 'x', status => 201, trace => 't1', filename => 'a.txt')->headers,
-        [['content-length', 1], ['content-type', 'text/plain; charset=utf-8'], ['x-status', 201], ['x-trace', 't1'],
-         ['content-disposition', 'attachment; filename="a.txt"']], 'after the length and the type, before the Content-Disposition');
-    is(Local::Traced->new(content => 'x', trace => 't1', headers => [['X-Trace', 'mine']])->headers,
-        [['x-trace', 'mine'], ['content-length', 1], ['content-type', 'text/plain; charset=utf-8'], ['x-status', 200]], 'yours is the one sent');
-    is(PAGI::Response::Redirect->new(url => '/a b')->headers, [['content-length', 0], ['location', '/a%20b']], "Redirect's Location is one");
-    is [PAGI::Response->own_headers], [], 'the base has none';
+subtest q{prepare_headers: the one place a class adds its own, where there is none yet} => sub {
+    is(Local::Traced->new(content => q{x}, status => 201, trace => q{t1}, filename => q{a.txt})->headers,
+        [[q{content-length}, 1], [q{content-type}, q{text/plain; charset=utf-8}], [q{content-disposition}, q{attachment; filename="a.txt"}],
+         [q{x-status}, 201], [q{x-trace}, q{t1}]], q{after its parent's});
+    is(Local::Traced->new(content => q{x}, trace => q{t1}, headers => [[q{X-Trace}, q{mine}]])->headers,
+        [[q{x-trace}, q{mine}], [q{content-length}, 1], [q{content-type}, q{text/plain; charset=utf-8}], [q{x-status}, 200]], q{yours is the one sent});
+    is(Local::SignedRedirect->new(url => q{/a b})->headers, [[q{content-length}, 0], [q{location}, q{/a%20b}], [q{x-signature}, q{sig-of-/a b}]],
+        q{a subclass of Redirect that adds a header through SUPER keeps the Location});
+    is(Local::SignedRedirect->new(url => q{/a}, headers => [[q{Location}, q{/mine}], [q{X-Signature}, q{own}]])->headers,
+        [[q{location}, q{/mine}], [q{x-signature}, q{own}], [q{content-length}, 0]], q{and a Location, or a signature, you give still wins});
+    ok !PAGI::Response->can(q{own_headers}), q{one header hook: no own_headers};
 };
 
 {
@@ -329,7 +348,12 @@ subtest q{the head decides: what a subclass sets before SUPER::start is what its
 {
     package Local::Sized;     # a buffered class whose own headers repeat what the base derives
     use parent -norequire, q{PAGI::Response::Text};
-    sub own_headers { return ([q{content-length}, 999], [q{content-type}, q{text/x-own}], [q{set-cookie}, q{own=1}], [q{x-own}, 1]) }
+    sub prepare_headers {
+        my ($self, $args, %prepared) = @_;
+        my $headers = $self->SUPER::prepare_headers($args, %prepared);
+        PAGI::Utils::add_header_unless_present($headers, @$_) for [q{content-length}, 999], [q{content-type}, q{text/x-own}], [q{set-cookie}, q{own=1}], [q{x-own}, 1];
+        return $headers;
+    }
 
     package Local::Echo;      # reads the head as an author would, in scalar context
     use parent -norequire, q{PAGI::Response::Text};
@@ -353,7 +377,7 @@ subtest q{headers for a subclass author: one value read plainly, and no field se
 
     is(Local::Sized->new(content => q{hi})->headers,
         [[q{content-length}, 2], [q{content-type}, q{text/plain; charset=utf-8}], [q{set-cookie}, q{own=1}], [q{x-own}, 1]],
-        q{own_headers fills only what is still missing: the derived length and type are the ones sent, once});
+        q{a class default fills only what is still missing: the derived length and type are the ones sent, once});
     is(Local::Sized->new(content => q{hi}, headers => [[q{Set-Cookie}, q{a=1}], [q{Set-Cookie}, q{b=2}], [q{X-Own}, q{mine}]])->headers,
         [[q{set-cookie}, q{a=1}], [q{set-cookie}, q{b=2}], [q{x-own}, q{mine}], [q{content-length}, 2], [q{content-type}, q{text/plain; charset=utf-8}]],
         q{a field you repeated is as you gave it, and yours win});
