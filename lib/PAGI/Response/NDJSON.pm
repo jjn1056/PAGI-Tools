@@ -3,7 +3,41 @@ package PAGI::Response::NDJSON;
 use v5.24;
 use warnings;
 use parent 'PAGI::Response::Stream';
+use Carp ();
+use Scalar::Util ();
 use PAGI::Response::JSON;
+
+# Whether the body came as items is kept for when a source is piped.
+sub prepare {
+    my ($self, $args) = @_;
+    $self->{from_items} = exists $args->{items} ? 1 : 0;
+    return $self->SUPER::prepare($args);
+}
+
+# The body, from items or from body, one of them. Items in an array are all
+# known now: their lines are made here, so one JSON can't carry dies when
+# you build the response, and they are sent whole, with their length. A
+# source of items, an object with next_item, is asked for each as the
+# stream goes. body is Stream's: code that writes, or a source of chunks.
+sub prepare_body {
+    my ($self, $args) = @_;
+    Carp::croak('give items or body, not both: items for the values, body for code that writes them')
+        if exists $args->{items} && exists $args->{body};
+    Carp::croak('items or body is required: items => \@items, or a source (an object with a next_item method), '
+        . 'or body => async sub { my ($writer) = @_; ... }')
+        unless exists $args->{items} || exists $args->{body};
+    return $self->SUPER::prepare_body($args) unless exists $args->{items};
+    my $items = $args->{items};
+    return join '', map { $self->format_item($_) } @$items if ref $items eq 'ARRAY';
+    return $items if Scalar::Util::blessed($items) && $items->can('next_item');
+    Carp::croak('items must be an array reference, or a source: an object with a next_item method');
+}
+
+# A source given as items is asked for items, each written as a line.
+sub _source_methods {
+    my ($self) = @_;
+    return $self->{from_items} ? ('next_item', 'write_item') : $self->SUPER::_source_methods;
+}
 
 sub default_content_type { return 'application/x-ndjson' }
 
@@ -39,11 +73,20 @@ PAGI::Response::NDJSON - a stream of JSON values, one a line
 
     my $app = async sub ($scope, $receive, $send) {
         die "unsupported scope type: $scope->{type}\n" unless $scope->{type} eq 'http';
-        my $response = PAGI::Response::NDJSON->new(body => async sub ($writer) {
+
+        # items you have: sent at once, with a Content-Length
+        my $response = PAGI::Response::NDJSON->new(items => [{ id => 1 }, { id => 2 }]);
+
+        # items as they come: a source is asked for each next one
+        $response = PAGI::Response::NDJSON->new(items => People->new(cursor => $cursor));
+
+        # or code that writes them
+        $response = PAGI::Response::NDJSON->new(body => async sub ($writer) {
             while (defined(my $person = await $cursor->next)) {
                 await $writer->write_item($person);    # one line of JSON
             }
         });
+
         await $response->call($scope, $receive, $send);
     };
 
@@ -51,25 +94,91 @@ PAGI::Response::NDJSON - a stream of JSON values, one a line
 
 =head1 DESCRIPTION
 
-A L<PAGI::Response::Stream> for newline-delimited JSON. Each
-C<< $writer->write_item($value) >> sends the value as JSON, encoded as UTF-8,
-then a newline. JSON escapes a newline inside a string, so each value is one
-line, and C<undef> is C<null>. The type is C<application/x-ndjson> unless you
-give one. Everything else, the body, the writer, the end and C<on_close>, is
-Stream's.
+A L<PAGI::Response::Stream> for newline-delimited JSON: each item is sent
+as JSON, encoded as UTF-8, then a newline. JSON escapes a newline inside a
+string, so each item is one line. The type is C<application/x-ndjson>
+unless you give one.
 
-Items are plain data, as L<PAGI::Response::JSON>'s content is: an object,
-whatever methods it has, or a code reference, dies in the body with the
-encoder's own error, and the stream ends C<failed>, as any body that dies
-does. Turn an object into data before you write it, give the response an
-encoder that converts objects (L</json_encoder>), or say something of your
-own when one fails (L</encode_json>).
+The items come one of three ways: an array of them, a source that is asked
+for each, or code that writes each with
+C<< $writer->write_item($value) >> (L</CONSTRUCTOR ARGUMENTS>). Everything
+else, the writer, the end, cancellation when the client leaves and
+C<on_close>, is Stream's.
+
+Items are plain data, as L<PAGI::Response::JSON>'s content is, and any JSON
+value: a hash, an array, a string, a number. An object, whatever methods it
+has, or a code reference, dies with the encoder's own error. Turn an object
+into data before you give it, give the response an encoder that converts
+objects (L</json_encoder>), or say something of your own when one fails
+(L</encode_json>).
 
 NDJSON is also Stream's example of a format: a default type and a
 C<format_item>. See L<PAGI::Response::Stream/SUBCLASSING> to make one of your
 own.
 
+=head1 CONSTRUCTOR ARGUMENTS
+
+As L<PAGI::Response::Stream>'s, with these differences. Give C<items> or
+C<body>, exactly one: both, or neither, dies at C<new>.
+
+=over 4
+
+=item items
+
+The items, in one of two forms.
+
+An array reference, when they are all known now. The lines are made when
+you build the response, so an item JSON can't carry dies there, before
+anything is sent. They go as one body event, with a Content-Length, as a
+L<PAGI::Response::JSON>'s body does; nothing is streamed. An C<undef> in
+the array is a C<null> line.
+
+Or a source: an object with a C<next_item> method. The stream calls it for
+each next item and writes the item as a line, waiting for the write before
+it asks again, so there is no length. C<next_item> may return the item or a
+Future of it (an C<async sub> does). C<undef>, or a Future of it, is the
+end, as a cursor says it has no more; so a source can't send a C<null>
+line, and an array can.
+
+    package People {
+        use v5.40;
+        use Future::AsyncAwait;
+        sub new ($class, %args) { bless {%args}, $class }
+        async sub next_item ($self) { return await $self->{cursor}->next_row }   # a hash, or undef at the end
+        sub close ($self) { $self->{cursor}->finish }
+    }
+
+Nothing is sent until the first item is in hand, so a source that dies
+before it leaves the error to be answered with another response
+(L<PAGI::Middleware::ErrorHandler>). After that the status has gone: a
+failure, an item JSON can't carry included, ends the response incomplete,
+and C<call> fails with it.
+
+The source is run as any stream body is: a client that leaves cancels it,
+it isn't asked again, and a Future it returned is cancelled where it was
+being waited for, so return a Future of your own for each item, not one
+shared with another request. If it has a C<close> method, that is called
+exactly once when the stream ends, however it ends
+(L<PAGI::Response::Stream/PULL OR PUSH>).
+
+Anything else given as C<items> dies at C<new>.
+
+=item body
+
+Stream's C<body>, for control over the writing: code, an async sub given
+the writer, which writes each item with C<write_item>, and can mix in
+C<on_close>, trailers, or a decision between items. C<undef> written this
+way is a C<null> line.
+
+=back
+
 =head1 METHODS
+
+=head2 prepare_body
+
+The body: C<items> made into lines now (an array), the source of items, or
+Stream's C<body>; it dies unless exactly one of C<items> and C<body> is
+given.
 
 =head2 format_item
 

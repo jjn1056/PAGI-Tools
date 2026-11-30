@@ -36,10 +36,16 @@ sub prepare_body {
 }
 
 # The base's headers, without the derived length: a stream's isn't known.
+# A format on Stream whose bytes are all in hand (prepare_body returned
+# them, not a source or code) keeps its length.
 sub prepare_headers {
     my ($self, $args, %prepared) = @_;
-    return $self->SUPER::prepare_headers($args, %prepared, body => undef);
+    return $self->SUPER::prepare_headers($args, %prepared, body => ref $prepared{body} ? undef : $prepared{body});
 }
+
+# How a source is piped: the method it is asked with, and the writer's
+# method each piece is written with. Chunks, written as they are.
+sub _source_methods { return ('next_chunk', 'write') }
 
 # The class of the writer the body is given. A subclass names its own.
 sub writer_class { return 'PAGI::Response::Writer' }
@@ -60,10 +66,11 @@ sub format_item {
 # disconnect_reason, which knows at once.
 sub start {
     my ($self, $head, $scope) = @_;
+    my $body = $self->body;
+    return $self->SUPER::start($head, $scope) unless ref $body;    # bytes in hand: sent whole
     # Streaming is what this request gets, so its trailers are declared now,
     # on its head; a subclass that answers some other way never gets here.
     $head->declare_trailers if $self->has_trailers;
-    my $body   = $self->body;
     my $source = Scalar::Util::blessed($body) ? $body : undef;
     return async sub {
         my ($send) = @_;
@@ -81,7 +88,7 @@ sub start {
             # resolves with the client still there means the body finished.
             my $body_work;
             await $connection->run_until_end(sub {
-                $body_work = Future->call(sub { $source ? $writer->pipe_from($source) : $body->($writer) });
+                $body_work = Future->call(sub { $source ? $writer->_pipe($source, $self->_source_methods) : $body->($writer) });
             });
             await $writer->_end($body_work->get) if $connection->is_connected;
             1;
@@ -264,7 +271,8 @@ C<prepare_*> step (L<PAGI::Response/prepare>).
 
 =head2 prepare_headers
 
-L<PAGI::Response>'s, without the derived Content-Length.
+L<PAGI::Response>'s, without the derived Content-Length, unless
+C<prepare_body> returned bytes in hand.
 
 =head1 PULL OR PUSH
 
@@ -472,6 +480,11 @@ of CSV:
     my $response = CSV::Rows->new(body => async sub ($writer) {
         for my $id (1 .. 3) { await $writer->write_item([$id, "row $id"]) }
     });
+
+A format whose content can also be all in hand returns it, as bytes, from
+C<prepare_body>: such a response isn't streamed, but sent whole, with its
+Content-Length, as a L<PAGI::Response> sends its body.
+L<PAGI::Response::NDJSON> does this for an array of items.
 
 To change how the body writes, name a writer of your own with
 C<writer_class>. Say you want the body to learn the client has gone from
