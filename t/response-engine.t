@@ -410,6 +410,26 @@ subtest q{produce: a named stream writes its own rows, and Stream does the rest 
     is $written, q{plain}, q{the stock produce calls the body};
 };
 
+{
+    package Local::OnRequest;    # a stream that promises trailers only to a client that asks for them
+    use parent -norequire, q{PAGI::Response::Stream};
+    sub start {
+        my ($self, $head, $scope) = @_;
+        $head->declare_trailers if grep { $_->[0] eq q{te} && $_->[1] eq q{trailers} } @{ $scope->{headers} };
+        return $self->SUPER::start($head, $scope);
+    }
+}
+
+subtest q{trailers are this request's: the writer ends by what the head declared} => sub {
+    my $response = Local::OnRequest->new(body => async sub { await $_[0]->write(q{a}); return [[q{x-sum}, 1]] });
+    ok !$response->has_trailers, q{the response declares none itself};
+    my (undef, $sent) = recorded($response, headers => [[q{te}, q{trailers}]]);
+    is [$sent->[0]{trailers}, $sent->[-1]], [1, { type => q{http.response.trailers}, headers => [[q{x-sum}, 1]] }],
+        q{declared on the head for this request: promised in the start, and sent};
+    (undef, $sent) = recorded($response);
+    is [exists $sent->[0]{trailers}, $sent->[-1]{type}], [q{}, q{http.response.body}], q{not declared for the next: none promised, none sent};
+};
+
 sub get_content { return PAGI::Test::Client->new(app => $_[0])->get(q{/})->content }
 
 done_testing;
