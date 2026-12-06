@@ -102,16 +102,11 @@ a class as C<null> and dies on the next. With it off, as here, every object
 dies, on every backend. To send objects anyway, give your response an
 encoder that converts them; see L</json_encoder>.
 
-Give it by name. A hash reference on its own is taken as the arguments, not
-the content, so nothing is sent but C<null>:
-
-    PAGI::Response::JSON->new(content => { hello => 'world' });   # {"hello":"world"}
-    PAGI::Response::JSON->new({ hello => 'world' });              # null: hello isn't an argument
-
 =item content_type
 
 C<application/json> unless you give one. A type you give is sent as given,
-C<application/problem+json> say, with no charset added.
+C<application/problem+json> say, with no charset added. See
+L</Serve JSON with a vendor media type>.
 
 =back
 
@@ -186,6 +181,31 @@ time:
 =head2 default_content_type
 
     my $type = $response->default_content_type;   # 'application/json'
+
+=head1 COOKBOOK
+
+=head2 Serve JSON with a vendor media type
+
+An orders endpoint can name its representation in C<content_type>. The
+C<+json> suffix tells clients they can parse the body as JSON.
+
+    use PAGI::Response::JSON;
+
+    my $response = PAGI::Response::JSON->new(
+        content      => { id => 42, status => 'shipped' },
+        content_type => 'application/vnd.acme.order+json',
+    );
+
+If several endpoints return the same order representation, give it a
+response class of its own. Override C<default_content_type> and inherit
+the JSON encoder.
+
+    package Acme::Response::Order {
+        use parent 'PAGI::Response::JSON';
+        sub default_content_type { 'application/vnd.acme.order+json' }
+    }
+
+    my $response = Acme::Response::Order->new(content => { id => 42, status => 'shipped' });
 
 =head1 SEE ALSO
 
