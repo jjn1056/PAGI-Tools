@@ -30,6 +30,33 @@ sub path         { return $_[0]{path}        // Carp::croak('this scope has no p
 sub raw_path     { return $_[0]{raw_path}    // Carp::croak('this scope has no path') }
 sub request_uri  { return $_[0]{request_uri} // Carp::croak('this scope has no path') }
 
+sub path_params {
+    my ($self, %opts) = @_;
+    my $strict = delete $opts{strict};
+    Carp::croak('Unknown options to path_params: ' . join(', ', sort keys %opts)) if %opts;
+
+    my $params = $self->scope->{path_params};
+    Carp::croak('path_params not set in scope (no router configured?). Pass strict => 0 to allow this.')
+        if $strict && !defined $params;
+    return $params // {};
+}
+
+sub _default_path_param_strict_opt { return 1 }
+
+sub path_param {
+    my ($self, $name, %opts) = @_;
+    my $strict = exists $opts{strict} ? delete $opts{strict} : $self->_default_path_param_strict_opt;
+    Carp::croak('Unknown options to path_param: ' . join(', ', sort keys %opts)) if %opts;
+
+    my $params = $self->path_params;
+    if ($strict && !exists $params->{$name}) {
+        my @names = sort keys %$params;
+        Carp::croak("path_param '$name' not found. "
+            . (@names ? 'Available: ' . join(', ', @names) : 'No path params set (no router?)'));
+    }
+    return $params->{$name};
+}
+
 sub query_params {
     my ($self, %opts) = @_;
     my $raw = delete $opts{raw} ? 1 : 0;
@@ -216,6 +243,27 @@ in the path becomes C<%3F>, and multiple leading slashes become one.
 C<raw_path> and C<request_uri> both raise C<this scope has no path> when
 the scope supplies neither path source.
 
+=head2 path_params
+
+    my $captures = $conn->path_params;
+
+Returns the current route's capture hashref from C<< $scope->{path_params} >>.
+A router can install or replace it after the connection is constructed.
+Each lookup sees the latest match on that scope. Before a router supplies
+captures, the reader returns an empty hashref. Pass C<< strict => 1 >> to
+require the router to have supplied a hashref, even an empty one.
+
+=head2 path_param
+
+    my $id = $conn->path_param('id');
+    my $tab = $conn->path_param('tab', strict => 0);
+
+Looks up one name through C<path_params>. By default a missing name raises
+an error listing the available names. With C<< strict => 0 >> a missing
+name returns C<undef>. Values are returned exactly as the router supplied
+them. A framework that stores captures on its own match object can
+override C<path_params> and inherit this lookup.
+
 =head2 headers
 
 Returns the read-only L<PAGI::Headers> built from the scope's header
@@ -303,6 +351,12 @@ The default replaces invalid UTF-8 with U+FFFD. C<< raw => 1 >> takes
 precedence when both options are set.
 
 =head1 SUBCLASSING
+
+=head2 _default_path_param_strict_opt
+
+Returns the default strictness for C<path_param>. A subclass can return
+C<0> here to make missing named captures optional by default. An explicit
+C<strict> argument takes precedence.
 
 =head2 prepare($args)
 
