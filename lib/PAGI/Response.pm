@@ -710,65 +710,31 @@ Use L<PAGI::Response::Redirect>. A redirect is only a 3xx status and a
 Location, but the Location has to be percent-encoded as UTF-8, and that is
 surprisingly easy to get wrong; the class explains how, and does it.
 
-=head1 Moving from rebuild to hybrid
+=head1 FOR FRAMEWORK AUTHORS
 
-These changes matter when porting an application or framework from the
-C<rebuild/minimal> development branch.
+If your framework stages a handler's status and headers, pass them to the
+response constructor when you finalize the response. The response's
+C<status> accessor reads that prepared value. To choose a status for one
+request, set it on the head in L</start>, for example
+C<< $head->status(404) >>.
 
-=head2 A subclass overrides send_body
+To run code around a subclass's body sender, override L</start> and wrap
+the coderef returned by C<SUPER::start>. Pass through C<undef> when the
+parent selects an empty response. The example under L</start> shows how
+to await work before invoking the parent sender. Wrap L</call> to time
+the whole request. Middleware that decorates any response class can wrap
+C<$send> and edit the C<http.response.start> event.
 
-The hybrid response engine calls L</start>. An old C<send_body> override
-can still compile even though the engine never calls it. To find overrides
-and parent calls in a framework or its roles, run:
+For a stream that supplies trailers, declare them with C<< has_trailers => 1 >>
+or C<< $head->declare_trailers >> before the first body event. Set their
+values with L<PAGI::Response::Writer/set_trailers>:
 
-    rg -n 'sub\s+send_body\b|SUPER::send_body' lib t
+    $writer->set_trailers([['x-total', $count]]);
 
-For work around body sending, wrap the sender returned by the parent.
-For example, a subclass with a C<record_body_sent> method can call it
-after its parent's sender succeeds:
-
-    sub start ($self, $head, $scope) {
-        my $sender = $self->SUPER::start($head, $scope);
-        return undef unless defined $sender;
-        return async sub ($send) {
-            await $sender->($send);
-            $self->record_body_sent($scope);
-        };
-    }
-
-For timing the whole request, wrap L</call>.
-
-=head2 A call passes a value to status
-
-Rebuild rejected C<< $response->status(404) >>. Hybrid returns the
-prepared status, so this expression can return a true value such as 200.
-Set the default with C<< PAGI::Response->new(status => 404) >>. If the
-status depends on the request, set it in C<start> with C<< $head->status(404) >>.
-
-=head2 A stream body returns trailers
-
-Move the fields from the body's return value onto the writer:
-
-    # rebuild
-    return [['x-total', $n]];
-
-    # hybrid
-    $writer->set_trailers([['x-total', $n]]);
-    return;
-
-Declare trailers with C<< has_trailers => 1 >>, or call
-C<< $head->declare_trailers >> before the start goes out. The writer sends
-the fields after the final body event on successful completion. See
-L<PAGI::Response::Writer/set_trailers> for the failure cases.
-
-=head2 Middleware counts completed streams
-
-If the client has already left when a stream begins, the writer skips
-the producer. Middleware wrapping C<$send> can still see a start with the
-selected status and an empty final body. The closed client receives neither
-event. To count completed production, count the writer's C<finished>
-outcome. To also observe early disconnects, register the observer before
-delegating to C<SUPER::run_body> in a writer subclass. See
+To count completed streams, observe the writer's C<finished> outcome.
+A client can disconnect before the producer starts and middleware can
+still see a start event. A framework can observe that disconnect by
+registering its callback before delegating to C<SUPER::run_body>. See
 L<PAGI::Response::Stream/Log disconnects for a stream subclass>.
 
 =head1 SEE ALSO
