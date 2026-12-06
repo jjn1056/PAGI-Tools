@@ -1,20 +1,15 @@
 #!/usr/bin/env perl
-# Stream a byte source with pipe_from (/count), an item cursor with NDJSON
-# (/events), and a prepared producer that owns a subscription (/feed).
-# Compare the same routes in stream.pl.
+# Each follower owns one feed subscription. The producer releases it when
+# the stream ends, including a disconnect before the first write.
 #
-#   /count      a line a second, then the end
-#   /events     NDJSON, one JSON object a line, with PAGI::Response::NDJSON
 #   /feed       messages as they're published, until the client leaves
 #   /feed-10s   the same, given up after ten seconds
 #   /publish    sends the query string, as text, to everyone following the feed
 #
-# See stream.pl's /download for a body callback that pipes a file source,
-# then sets the digest and length on the writer.
+# For a byte source see /download in stream.pl. For an NDJSON item cursor
+# see /people in ndjson-source.pl.
 #
-#   pagi-server --app examples/response/stream-source.pl --port 5000
-#   curl -N http://localhost:5000/count
-#   curl -N http://localhost:5000/events
+#   pagi-server -I lib --app examples/response/stream-source.pl --port 5000
 #   curl -N http://localhost:5000/feed             # waits; leave with Ctrl-C
 #   curl 'http://localhost:5000/publish?Gr%C3%BC%C3%9Fe%20%F0%9F%8C%8D'   # from another terminal: Grüße 🌍
 #   curl -N http://localhost:5000/feed-10s
@@ -29,39 +24,6 @@ use Future::IO;
 use Encode ();
 use PAGI::Response::Text;
 use PAGI::Response::Stream;
-use PAGI::Response::NDJSON;
-
-# Three lines, a second apart: a source of chunks. next_chunk gives the
-# next, or undef when there are no more.
-package Lines {
-    use Future::AsyncAwait;
-
-    sub new ($class, $count) { return bless { count => $count, n => 0 }, $class }
-
-    async sub next_chunk ($self) {
-        return undef if $self->{n} == $self->{count};    # the end of the stream
-        await Future::IO->sleep(1) if $self->{n};
-        my $n = ++$self->{n};
-        return Encode::encode('UTF-8', "Line $n of $self->{count} ✔\n");
-    }
-
-    sub close ($self, $outcome) { warn "lines ended: $outcome\n" }
-}
-
-# Cities, half a second apart: a source of items, for NDJSON to encode.
-package Cities {
-    use Future::AsyncAwait;
-
-    sub new ($class, @cities) { return bless { cities => [@cities], id => 0 }, $class }
-
-    async sub next_item ($self) {
-        my $city = shift @{ $self->{cities} } // return undef;
-        await Future::IO->sleep(0.5) if $self->{id};
-        return { id => ++$self->{id}, city => $city };    # characters; NDJSON encodes
-    }
-
-    sub close ($self, $outcome) { warn "cities ended: $outcome\n" }
-}
 
 # One feed for the whole application. Each client that follows it gets a
 # subscription of its own, so a client leaving cancels only its own wait.
@@ -158,16 +120,7 @@ my $app = async sub ($scope, $receive, $send) {
     }
 
     my $response;
-    if ($path eq '/count') {
-        $response = PAGI::Response::Stream->new(
-            content_type => 'text/plain; charset=utf-8',
-            body => async sub ($writer) { await $writer->pipe_from(Lines->new(3)) },
-        );
-    }
-    elsif ($path eq '/events') {
-        $response = PAGI::Response::NDJSON->new(items => Cities->new('Zürich', 'Kraków', 'São Paulo'));
-    }
-    elsif ($path eq '/feed') {
+    if ($path eq '/feed') {
         $response = follow_feed();
     }
     elsif ($path eq '/publish') {

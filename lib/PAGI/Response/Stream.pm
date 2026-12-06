@@ -476,8 +476,8 @@ the request is handled, the report cursor is never opened.
 The writer calls C<next_chunk> on the source until it returns C<undef>.
 It waits for each write before reading again and calls the source's
 optional C<close> when the stream ends. See L<PAGI::Response::Writer/pipe_from>
-for the source interface and F<examples/response/stream-source.pl> for a
-runnable example.
+for the source interface. The C</download> route in F<examples/response/stream.pl>
+pipes a file source.
 
 =head2 Stream text in Windows-1252
 
