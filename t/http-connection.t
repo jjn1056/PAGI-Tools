@@ -1,0 +1,64 @@
+use v5.24;
+use warnings;
+use Test2::V0;
+use PAGI::HTTPConnection;
+
+my $bytes = "\x85\xA0\xC3\xA0\xC9";
+for my $type (qw(http websocket sse)) {
+    my $scope = { type => $type, headers => [['X-Request-ID', $bytes]] };
+    my $conn = PAGI::HTTPConnection->new(scope => $scope);
+    is $conn->scope, exact_ref($scope), "$type keeps its own scope";
+    push @{ $scope->{headers} }, ['x-request-id', 'later'];
+    my $headers = $conn->headers;
+    is $headers->get_single('x-request-id'), $bytes, 'snapshot taken during construction';
+    is $conn->headers, exact_ref($headers), 'reader reused for this connection';
+    is $conn->headers->get_single('x-request-id'), $bytes, 'later scope change leaves reader alone';
+    my $next = PAGI::HTTPConnection->new(scope => $scope);
+    is $next->headers->get_single('x-request-id'), undef, 'another connection sees both fields';
+}
+
+my $scope = { type => 'http' };
+my $conn = PAGI::HTTPConnection->new(scope => $scope);
+is $conn->headers->get_all('absent'), [], 'empty headers';
+is $scope, { type => 'http' }, 'reading leaves the scope untouched';
+
+subtest 'server handles' => sub {
+    my $connection = bless {}, 'Local::Connection';
+    my $transport = bless {}, 'Local::Transport';
+    my $scope = { type => 'http', 'pagi.connection' => $connection };
+    my $conn = PAGI::HTTPConnection->new(scope => $scope);
+    is $conn->connection, exact_ref($connection), 'original connection object';
+    is $conn->transport, undef, 'transport is optional';
+    $scope->{'pagi.transport'} = $transport;
+    is $conn->transport, exact_ref($transport), 'reads the current transport from scope';
+};
+
+subtest 'connection handles example' => sub {
+    skip_all 'examples use Perl 5.40' if $] < 5.040;
+    require PAGI::Test::Client;
+    my $app = do './examples/app/connection-handles.pl' or die $@ || $!;
+    my $client = PAGI::Test::Client->new(app => $app);
+    is $client->get('/')->json, { queued_bytes => undef }, 'queue size unavailable';
+
+    { package Local::EmptyTransport; sub buffered_amount { 0 } }
+    my $with_transport = PAGI::Test::Client->new(app => sub {
+        my ($scope, $receive, $send) = @_;
+        return $app->({ %$scope, 'pagi.transport' => bless({}, 'Local::EmptyTransport') },
+            $receive, $send);
+    });
+    is $with_transport->get('/')->json, { queued_bytes => 0 }, 'empty queue reported as zero';
+};
+
+subtest 'request ID example' => sub {
+    skip_all 'examples use Perl 5.40' if $] < 5.040;
+    require PAGI::Test::Client;
+    my $app = do './examples/app/request-id.pl' or die $@ || $!;
+    my $client = PAGI::Test::Client->new(app => $app);
+    my $res = $client->get('/', headers => [['X-Request-ID', 'abc']]);
+    is $res->status, 200, 'one ID accepted';
+    is $res->content, "abc\n", 'received ID';
+    is $client->get('/')->status, 400, 'missing ID';
+    is $client->get('/', headers => [['x-request-id', 'a'], ['x-request-id', 'a']])->status,
+        400, 'duplicate ID';
+};
+done_testing;

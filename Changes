@@ -833,12 +833,13 @@
   - Middleware scope keys move under pagi.*, which PAGI::Spec::Www reserves
     for extensions: pagi.csrf_token, pagi.original_client,
     pagi.original_method, pagi.original_path, pagi.request_id.
-  - PAGI::WebSocket's query and raw_query are now query_param and
-    raw_query_param, the names PAGI::Request and PAGI::SSE use; all three
-    have query_param, query_params, raw_query_param and raw_query_params.
-    PAGI::Request's deprecated query, raw_query, form and raw_form are
-    removed: use query_param, raw_query_param, form_params and
-    raw_form_params.
+  - For incoming query parameters, replace raw_query_param($name) with
+    query_param($name, raw => 1), and raw_query_params with
+    query_params(raw => 1). Both return percent-decoded bytes.
+    For the older query($name) and raw_query($name) spellings, use
+    query_param($name) and query_param($name, raw => 1), respectively.
+    PAGI::Request's deprecated form and raw_form are removed: use
+    form_params and raw_form_params.
   - PAGI::WebSocket's send_text_if_connected, send_bytes_if_connected and
     send_json_if_connected are removed. try_send_text, try_send_bytes and
     try_send_json send only while the socket is connected: before accept,

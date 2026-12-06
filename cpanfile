@@ -7,6 +7,9 @@ requires 'perl', '5.024';  # see "Perl version support" in PAGI
 # PAGI::App: the constructor, accessors with defaults, BUILD
 requires 'Class::Tiny', '1.008';
 
+# PAGI::HTTPConnection: query parameters in received order
+requires 'Hash::MultiValue', '0.16';
+
 # Applications are written against Futures, with async/await
 requires 'Future', '0.54';
 requires 'Future::AsyncAwait', '0.66';
