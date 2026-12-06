@@ -709,6 +709,67 @@ Use L<PAGI::Response::Redirect>. A redirect is only a 3xx status and a
 Location, but the Location has to be percent-encoded as UTF-8, and that is
 surprisingly easy to get wrong; the class explains how, and does it.
 
+=head1 Moving from rebuild to hybrid
+
+These changes matter when porting an application or framework from the
+C<rebuild/minimal> development branch.
+
+=head2 A subclass overrides send_body
+
+The hybrid response engine calls L</start>. An old C<send_body> override
+can still compile even though the engine never calls it. To find overrides
+and parent calls in a framework or its roles, run:
+
+    rg -n 'sub\s+send_body\b|SUPER::send_body' lib t
+
+For work around body sending, wrap the sender returned by the parent.
+For example, a subclass with a C<record_body_sent> method can call it
+after its parent's sender succeeds:
+
+    sub start ($self, $head, $scope) {
+        my $sender = $self->SUPER::start($head, $scope);
+        return undef unless defined $sender;
+        return async sub ($send) {
+            await $sender->($send);
+            $self->record_body_sent($scope);
+        };
+    }
+
+For timing the whole request, wrap L</call>.
+
+=head2 A call passes a value to status
+
+Rebuild rejected C<< $response->status(404) >>. Hybrid returns the
+prepared status, so this expression can return a true value such as 200.
+Set the default with C<< PAGI::Response->new(status => 404) >>. If the
+status depends on the request, set it in C<start> with C<< $head->status(404) >>.
+
+=head2 A stream body returns trailers
+
+Move the fields from the body's return value onto the writer:
+
+    # rebuild
+    return [['x-total', $n]];
+
+    # hybrid
+    $writer->set_trailers([['x-total', $n]]);
+    return;
+
+Declare trailers with C<< has_trailers => 1 >>, or call
+C<< $head->declare_trailers >> before the start goes out. The writer sends
+the fields after the final body event on successful completion. See
+L<PAGI::Response::Writer/set_trailers> for the failure cases.
+
+=head2 Middleware counts completed streams
+
+If the client has already left when a stream begins, the writer skips
+the producer. Middleware wrapping C<$send> can still see a start with the
+selected status and an empty final body. The closed client receives neither
+event. To count completed production, count the writer's C<finished>
+outcome. To also observe early disconnects, register the observer before
+delegating to C<SUPER::run_body> in a writer subclass. See
+L<PAGI::Response::Stream/Log disconnects for a stream subclass>.
+
 =head1 SEE ALSO
 
 L<PAGI::App>, L<PAGI::Spec::Www>
