@@ -200,12 +200,22 @@ subtest 'a format that answers conditional requests needs no raw events' => sub 
     package Local::Latin1;
     use parent -norequire, 'PAGI::Response::Text';
     sub charset { return 'iso-8859-1' }
-    sub encode_text { my ($self, $text) = @_; return Encode::encode('iso-8859-1', $text, Encode::FB_CROAK) }
+
+    package Local::Latin1HTML;
+    use parent -norequire, 'PAGI::Response::HTML';
+    sub default_charset { return 'iso-8859-1' }
 }
 
 subtest 'charset: the one a Text subclass encodes to is the one named' => sub {
     my $res = PAGI::Test::Client->new(app => Local::Latin1->new(content => "Grüße"))->get('/');
     is [$res->header('content-type'), $res->content], ['text/plain; charset=iso-8859-1', "Gr\xFC\xDFe"], 'its default type, and its bytes';
+    my $html = PAGI::Test::Client->new(app => Local::Latin1HTML->new(content => '<p>Grüße</p>'))->get('/');
+    is [$html->header('content-type'), $html->content], ['text/html; charset=iso-8859-1', "<p>Gr\xFC\xDFe</p>"],
+        'HTML inherits the encoder and keeps its media type';
+    my $override = Local::Latin1HTML->new(content => '€', charset => 'windows-1252');
+    is [$override->content_type, $override->body], ['text/html; charset=windows-1252', "\x80"],
+        'a constructor charset overrides the subclass default';
+    like dies { Local::Latin1->new(content => '€') }, qr/does not map to/, 'unrepresentable text fails at construction';
     is(Local::Latin1->new(content => 'x', content_type => 'text/csv')->content_type, 'text/csv; charset=iso-8859-1',
         'a text type you give is labelled with its charset, not utf-8');
     is(Local::Latin1->new(content => 'x', content_type => 'text/csv; charset=utf-16')->content_type, 'text/csv; charset=utf-16',

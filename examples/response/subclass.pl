@@ -3,7 +3,7 @@
 #
 #   /csv     rows as CSV: Text's as_text makes the text, Text encodes it
 #   /sorted  JSON with its keys sorted: JSON's json_encoder
-#   /latin1  text in another charset: the base's prepare_body
+#   /latin1  text in another charset: Text's default_charset
 #   /timed   the whole response timed, to STDERR: call, wrapped
 #
 #   pagi-server --app examples/response/subclass.pl --port 5000
@@ -22,11 +22,18 @@ use PAGI::Response::Text;
 package CSV {
     use v5.40;
     use parent 'PAGI::Response::Text';
+    use Text::CSV ();
 
     sub default_content_type { 'text/csv' }   # sent as text/csv; charset=utf-8
 
     sub as_text ($self, $rows) {
-        return join '', map { join(',', @$_) . "\r\n" } @$rows;
+        my $csv = Text::CSV->new({ binary => 1, auto_diag => 2, eol => "\r\n" });
+        my $text = '';
+        for my $row (@$rows) {
+            $csv->combine(@$row);
+            $text .= $csv->string;
+        }
+        return $text;
     }
 }
 
@@ -41,18 +48,10 @@ package SortedJSON {
     }
 }
 
-# Text in Latin-1: the base adds no charset, so we encode and name it.
+# Text encodes the body in the charset named in its Content-Type.
 package Latin1 {
-    use v5.40;
-    use parent 'PAGI::Response';
-    use Encode ();
-
-    sub default_content_type { 'text/plain; charset=iso-8859-1' }
-
-    # A character Latin-1 can't hold croaks, rather than going out as '?'.
-    sub prepare_body ($self, $args) {
-        return Encode::encode('iso-8859-1', $args->{content} // '', Encode::FB_CROAK | Encode::LEAVE_SRC);
-    }
+    use parent 'PAGI::Response::Text';
+    sub default_charset { 'iso-8859-1' }
 }
 
 # Any text response, timed: the start and the body, from call to done.
@@ -72,7 +71,7 @@ my $app = async sub ($scope, $receive, $send) {
     die "unsupported scope type: $scope->{type}\n" unless $scope->{type} eq 'http';
 
     my $path = $scope->{path};
-    my $response = $path eq '/csv'    ? CSV->new(content => [['name', 'city'], ['Zoë', 'Zürich']])
+    my $response = $path eq '/csv'    ? CSV->new(content => [['name', 'city'], ['Zoë', 'Zürich, Switzerland']])
                  : $path eq '/sorted' ? SortedJSON->new(content => { b => 2, a => 1, c => 3 })
                  : $path eq '/latin1' ? Latin1->new(content => "Grüße\n")
                  : $path eq '/timed'  ? TimedText->new(content => "Timed, see the server's STDERR\n")

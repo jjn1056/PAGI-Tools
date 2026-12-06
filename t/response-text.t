@@ -80,9 +80,9 @@ subtest 'content that is not text dies at new' => sub {
 };
 
 {
-    package Local::CSV;
+    package Local::Lines;
     use parent -norequire, 'PAGI::Response::Text';
-    sub as_text { my ($self, $rows) = @_; join '', map { join(',', @$_) . "\r\n" } @$rows }
+    sub as_text { my ($self, $lines) = @_; return join "\n", @$lines }
 }
 
 {
@@ -99,7 +99,7 @@ subtest 'as_text and encode_text: the body in two steps, a subclass overrides ei
     is(PAGI::Response::Text->encode_text("Jos\x{e9}"), "Jos\xc3\xa9", 'encode_text: characters as UTF-8 bytes');
     like(dies { PAGI::Response::Text->encode_text("\x{D800}") }, qr/does not map to UTF-8/,
         "encode_text: a character UTF-8 can't carry dies");
-    is(Local::CSV->new(content => [['id', 'name'], [1, "Jos\x{e9}"]])->body, "id,name\r\n1,Jos\xc3\xa9\r\n",
+    is(Local::Lines->new(content => ['Ada', "Jos\x{e9}"])->body, "Ada\nJos\xc3\xa9",
         "a subclass's as_text makes the text, which Text encodes");
     is(Local::Replacing->new(content => "a\x{D800}b")->body, "a\xef\xbf\xbdb",
         "a subclass's encode_text is the one used: a replacement character instead of dying");

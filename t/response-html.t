@@ -22,6 +22,17 @@ subtest 'markup, sent as UTF-8 HTML' => sub {
         'the length in bytes, and the HTML type naming the charset';
 };
 
+subtest 'charset selects the bytes and the HTML header for this response' => sub {
+    my $response = PAGI::Response::HTML->new(content => "<p>\x{20ac}</p>", charset => 'windows-1252');
+    is $response->charset, 'windows-1252', 'effective charset';
+    my $res = get($response);
+    is $res->content, "<p>\x80</p>", 'the euro sign occupies one byte';
+    is sent_headers($res), [['content-length', 8], ['content-type', 'text/html; charset=windows-1252']],
+        'length and charset match the encoded body';
+    like dies { PAGI::Response::HTML->new(content => "\x{1f30d}", charset => 'windows-1252') },
+        qr/does not map to/, 'unrepresentable markup fails at construction';
+};
+
 subtest 'the markup is sent as given, not escaped' => sub {
     my $res = get(PAGI::Response::HTML->new(content => '<b>&</b>'));
     is $res->content, '<b>&</b>', 'nothing escaped';

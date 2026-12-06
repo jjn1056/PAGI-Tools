@@ -6,7 +6,13 @@ use parent 'PAGI::Response';
 use Encode ();
 use PAGI::Utils ();
 
-# The body: the content made into text, then encoded as UTF-8.
+sub prepare {
+    my ($self, $args) = @_;
+    $self->{charset} = $args->{charset} // $self->default_charset;
+    return $self->SUPER::prepare($args);
+}
+
+# The body: the content made into text, then encoded in the class's charset.
 sub prepare_body {
     my ($self, $args) = @_;
     return $self->encode_text($self->as_text($args->{content}));
@@ -19,14 +25,13 @@ sub as_text {
     return PAGI::Utils::stringified($content, 'content') // '';
 }
 
-# Characters as UTF-8 bytes. A character UTF-8 can't carry (a lone
-# surrogate) dies with Encode's error rather than being sent as a substitute.
+# Encode in the charset named in the generated Content-Type.
 sub encode_text {
     my ($self, $text) = @_;
-    return Encode::encode('UTF-8', $text, Encode::FB_CROAK);
+    return Encode::encode($self->charset, $text, Encode::FB_CROAK);
 }
 
-# The type, saying the body is UTF-8: a text/* type that names no charset
+# The type: a text/* type that names no charset
 # gets one, as Starlette's does. Any other type, or none, is as given. A
 # Content-Type you put in headers is yours, and sent untouched.
 sub prepare_content_type {
@@ -36,12 +41,15 @@ sub prepare_content_type {
     return "$type; charset=" . $self->charset;
 }
 
-# The body is UTF-8, and plain text unless you say otherwise.
+# The default type is plain text in the charset used for the body.
 sub default_content_type { return 'text/plain; charset=' . $_[0]->charset }
 
-# The charset encode_text encodes to, named in the type. A subclass that
-# encodes to another overrides both.
-sub charset { return 'utf-8' }
+sub charset {
+    my ($self) = @_;
+    return ref($self) ? $self->{charset} : $self->default_charset;
+}
+
+sub default_charset { return 'utf-8' }
 
 1;
 
@@ -49,7 +57,7 @@ sub charset { return 'utf-8' }
 
 =head1 NAME
 
-PAGI::Response::Text - a response whose content is text, sent as UTF-8
+PAGI::Response::Text - a text response with a selectable character encoding
 
 =head1 SYNOPSIS
 
@@ -81,8 +89,8 @@ Serve either with C<pagi-server --app hello.pl>.
 
 =head1 DESCRIPTION
 
-A L<PAGI::Response> whose content is characters. They're encoded as UTF-8
-when you build the response, and its type is
+A L<PAGI::Response> whose content is characters. The default encoding is UTF-8.
+The body is encoded when you build the response, and its type is
 C<text/plain; charset=utf-8> unless you give one. Everything else, from the
 status and headers to C<call>, is L<PAGI::Response>'s.
 
@@ -94,27 +102,29 @@ As L<PAGI::Response>'s, with these differences.
 
 =item content
 
-Characters, encoded as UTF-8 when you build the response; C<undef>, or none,
+Characters, encoded in the selected charset when you build the response; C<undef>, or none,
 is an empty body. An object that overloads stringification is its string.
-Any other reference dies at C<new>, as does a character UTF-8 can't carry (a
-lone surrogate such as C<"\x{D800}">): the response is never sent with a
-substitute in its place.
+Any other reference dies at C<new>, as does a character the selected
+encoding cannot represent.
 
 Give characters, not bytes you've encoded already: those would be encoded a
 second time. For bytes, use L<PAGI::Response>.
 
+=item charset
+
+The encoding for this response. C<Encode> uses it to turn characters into
+body bytes. It defaults to the class's C<default_charset>, normally C<utf-8>.
+
 =item content_type
 
-The body is UTF-8, and the type says so: a C<text/*> type that names no
-charset gets C<; charset=utf-8>, as Starlette's does, so C<text/csv> is sent
-as C<text/csv; charset=utf-8>. With none given, it's
-C<text/plain; charset=utf-8>. Any other type (C<application/xml>, say) is
+A C<text/*> type with no charset gets the selected charset appended.
+For example, with the defaults, C<text/csv> becomes
+C<text/csv; charset=utf-8>. Any other type (C<application/xml>, say) is
 sent as given, and so is C<undef>, which sends none. A Content-Type you put
 in C<headers> is yours, and sent untouched.
 
-Text always sends UTF-8. A type that names another charset is sent as
-given, but the body is still UTF-8, so the two disagree. For text in another
-encoding, see L</"Another charset">.
+C<charset> selects the body's encoding. An explicit charset in Content-Type
+sets the label only. For text in another encoding, see L</"Another charset">.
 
 =back
 
@@ -124,8 +134,10 @@ encoding, see L</"Another charset">.
 
     my $body = $response->prepare_body($args);
 
-The content as UTF-8 bytes, as described under L</content>: C<encode_text>
-of C<as_text>. Override either of those rather than this.
+Calls C<as_text> to obtain characters, then C<encode_text> to produce the
+body bytes. Override C<as_text> to format application data and inherit the
+charset handling. Override C<encode_text> when you need a different policy
+for turning those characters into bytes.
 
 =head2 as_text
 
@@ -140,10 +152,10 @@ L</A text format of your own>.
 
     my $bytes = $response->encode_text($text);
 
-The characters as UTF-8 bytes. A character UTF-8 can't carry, a lone
-surrogate such as C<"\x{D800}">, dies with L<Encode>'s error. A subclass
-that wants something else, a replacement character say, overrides this;
-the body must still be UTF-8 (see L</Another charset>).
+Encodes the characters with L<Encode> using C<charset>. A character the
+encoding cannot represent raises an error when the response is built.
+Override this method for a different error policy, such as substituting
+a replacement character.
 
 =head2 prepare_content_type
 
@@ -163,6 +175,11 @@ C<text/plain>, with the class's C<charset>.
 The charset C<encode_text> encodes to: named in the default type, and
 added to a C<text/*> type you give without one.
 
+=head2 default_charset
+
+Returns C<utf-8>. A subclass can override this to supply the default used
+when the caller omits C<charset>.
+
 =head1 SUBCLASSING
 
 =head2 A text format of your own
@@ -170,33 +187,65 @@ added to a C<text/*> type you give without one.
 Text is the base for any format whose content is text: subclass it and set
 C<default_content_type>, and the encoding and the charset are done for you.
 To take something other than a string, override C<as_text> to make the
-text, and Text encodes it:
+text. Here L<Text::CSV> quotes the fields and terminates each record.
+Text encodes the result as UTF-8:
 
     package CSV {
         use v5.40;
         use parent 'PAGI::Response::Text';
+        use Text::CSV ();
 
         sub default_content_type { 'text/csv' }   # sent as text/csv; charset=utf-8
 
         sub as_text ($self, $rows) {
-            return join '', map { join(',', @$_) . "\r\n" } @$rows;
+            my $csv = Text::CSV->new({ binary => 1, auto_diag => 2, eol => "\r\n" });
+            my $text = '';
+            for my $row (@$rows) {
+                $csv->combine(@$row);
+                $text .= $csv->string;
+            }
+            return $text;
         }
     }
 
-    my $report = CSV->new(content => [['id', 'name'], [1, 'Ada']]);
+    my $report = CSV->new(content => [['id', 'name'], [1, 'Lovelace, Ada']]);
+    # The second CSV record is 1,"Lovelace, Ada"
+
+=head1 COOKBOOK
 
 =head2 Another charset
 
-Override C<encode_text> and C<charset> together, so the bytes and the type
-agree: the charset is named in the default type, and added to a C<text/*>
-type given without one.
+=head3 Send one plain-text response in Latin-1
+
+Pass the text as Perl characters and set C<charset> on the response.
+
+    use utf8;
+    use PAGI::Response::Text;
+
+    my $response = PAGI::Response::Text->new(
+        content => "Café closed for the day.\n",
+        charset => 'iso-8859-1',
+    );
+
+The response sends C<Content-Type: text/plain; charset=iso-8859-1> and
+encodes the C<é> as the single byte C<0xE9>.
+
+=head3 Use Latin-1 by default in a subclass
+
+If you regularly send text to a client that expects Latin-1, override
+C<default_charset> so callers can omit C<charset>.
+
+    use utf8;
 
     package Latin1 {
         use parent 'PAGI::Response::Text';
-        use Encode ();
-        sub charset { 'iso-8859-1' }
-        sub encode_text ($self, $text) { Encode::encode('iso-8859-1', $text, Encode::FB_CROAK) }
+        sub default_charset { 'iso-8859-1' }
     }
+
+    my $response = Latin1->new(content => "Café closed for the day.\n");
+
+This produces the same body and Content-Type as the first example.
+Callers can still pass C<charset> to select another encoding for one response.
 
 =head1 SEE ALSO
 

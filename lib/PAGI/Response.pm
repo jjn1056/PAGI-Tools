@@ -663,34 +663,14 @@ Override C<prepare_body> to say how your content becomes bytes, and give
 the class a type. The body is made when you build the response, so a bad
 value fails there, not halfway through a request.
 
-If your content is text in UTF-8, subclass L<PAGI::Response::Text>
-instead: it does the encoding and the charset for you (see
-L<PAGI::Response::Text/SUBCLASSING>). Subclass C<PAGI::Response> when the
-bytes are yours to make, as they are for text in another charset.
+For text formats, subclass L<PAGI::Response::Text>. Its C<as_text> method
+produces the characters and C<encode_text> encodes them for the body.
 
 =head2 Text in another charset
 
-L<PAGI::Response::Text> is UTF-8 all the way through. For another encoding,
-subclass C<PAGI::Response>, which adds no charset: encode in
-C<prepare_body>, and name the charset in the type, so the two agree:
-
-    use v5.40;
-    use utf8;
-
-    package Latin1 {
-        use v5.40;
-        use parent 'PAGI::Response';
-        use Encode ();
-
-        sub default_content_type { 'text/plain; charset=iso-8859-1' }
-
-        # A character Latin-1 can't hold croaks, rather than going out as '?'.
-        sub prepare_body ($self, $args) {
-            return Encode::encode('iso-8859-1', $args->{content} // '', Encode::FB_CROAK | Encode::LEAVE_SRC);
-        }
-    }
-
-    my $hello = Latin1->new(content => "Grüße\n");   # 6 bytes, one for each character
+Pass C<charset> to L<PAGI::Response::Text> for one response. To give a
+subclass its own default, override C<default_charset>. See
+L<PAGI::Response::Text/Another charset> for the Latin-1 example.
 
 =head2 A redirect
 
