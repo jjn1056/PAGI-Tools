@@ -100,6 +100,37 @@ subtest 'the start goes out with the first write; an empty write sends nothing' 
     ok $call->is_done, 'call is done once the end has gone';
 };
 
+subtest 'a producer sets headers on the head for this request' => sub {
+    my @counts = (1, 0);
+    my $response = PAGI::Response::Stream->new(headers => [['x-export', 'rows']], body => async sub {
+        my ($writer) = @_;
+        my $count = shift @counts;
+        await $writer->write('');
+        $writer->head->set('x-total-count', $count);
+        await $writer->write("row\n") if $count;
+    });
+
+    my ($rows, $first) = call_recorded($response);
+    my ($empty, $second) = call_recorded($response);
+    for my $call ($rows, $empty) {
+        die $call->failure if $call->is_failed;
+    }
+    is sent_kinds($first), ['start'], 'first request is waiting on its start';
+    is sent_kinds($second), ['start'], 'an empty result also sends its start';
+    is $first->[0]{event}{headers}, [['x-export', 'rows'], ['x-total-count', 1]], 'one row';
+    is $second->[0]{event}{headers}, [['x-export', 'rows'], ['x-total-count', 0]], 'zero rows';
+    is $response->headers, [['x-export', 'rows']], 'the shared response keeps its prepared headers';
+
+    $second->[0]{future}->done;
+    is sent_kinds($second), ['start', 'end'], 'empty result sends only the end';
+    $second->[1]{future}->done;
+    $first->[0]{future}->done;
+    $first->[1]{future}->done;
+    is sent_kinds($first), ['start', "body row\n", 'end'], 'the other request sends its row';
+    $first->[2]{future}->done;
+    ok $rows->is_done && $empty->is_done, 'both requests finish';
+};
+
 subtest 'writes not awaited go out in the order made, after one start' => sub {
     my ($call, $sent) = call_recorded(PAGI::Response::Stream->new(body => async sub {
         my ($writer) = @_;

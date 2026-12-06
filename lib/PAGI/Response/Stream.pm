@@ -481,6 +481,36 @@ optional C<close> when the stream ends. See L<PAGI::Response::Writer/pipe_from>
 for the source interface. The C</download> route in F<examples/response/stream.pl>
 pipes a file source.
 
+=head2 Set a header from an export cursor
+
+Suppose a report cursor supplies encoded rows through C<next_chunk> and
+its C<total_count> method returns a Future for the row count. This
+producer owns the cursor and can set the count before it writes any rows,
+including when the count is zero.
+
+    package ReportExport {
+        use v5.40;
+        use Future::AsyncAwait;
+
+        sub new ($class, $cursor) { bless { cursor => $cursor }, $class }
+
+        async sub produce ($self, $writer) {
+            my $cursor = $self->{cursor};
+            my $count = await $cursor->total_count;
+            $writer->head->set('x-total-count', $count);
+            await $writer->write_chunks($cursor);
+        }
+
+        sub close ($self, $outcome) {
+            return $self->{cursor}->close($outcome);
+        }
+    }
+
+    my $response = PAGI::Response::Stream->new(body => ReportExport->new($cursor));
+
+See L<PAGI::Response::Writer/head> for when to edit headers and
+L</When cleanup starts> for ownership of an already-open cursor.
+
 =head2 Stream text in Windows-1252
 
 C<write_text> always encodes characters as UTF-8. To stream text in

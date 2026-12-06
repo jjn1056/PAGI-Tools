@@ -105,6 +105,8 @@ sub on_close {
     return $self;
 }
 
+sub head { return $_[0]{head} }
+
 # The request's pagi.connection.
 sub connection { return $_[0]{connection} }
 
@@ -301,6 +303,15 @@ the order given, and each may return a Future, which is waited for before
 the next runs. One that dies is warned about, and the rest still run.
 C<call> returns, or dies, after them. Register them before the body's first
 C<await>, so they're in place whatever happens next.
+
+=head2 head
+
+    $writer->head->set('x-total-count', $count);
+
+Returns this request's L<PAGI::Response::Head>. Finish editing it before
+starting the first nonempty write. That write can send the headers while
+its Future is still pending. An empty write sends nothing. For an empty
+result, set the headers before returning from the producer.
 
 =head2 connection
 
