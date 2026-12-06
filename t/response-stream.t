@@ -106,7 +106,7 @@ subtest 'a producer sets headers on the head for this request' => sub {
         my ($writer) = @_;
         my $count = shift @counts;
         await $writer->write('');
-        $writer->head->set('x-total-count', $count);
+        $writer->head->add('x-total-count', $count);
         await $writer->write("row\n") if $count;
     });
 
