@@ -214,6 +214,75 @@ subtest 'write_chunks leaves cleanup to the source owner' => sub {
     is [@$source], [], 'the writer left the source open';
 };
 
+{
+    package Local::SelfPipe;
+    sub produce {
+        my ($self, $writer) = @_;
+        $writer->on_close(sub { push @{ $self->{observed} }, $_[0]->outcome; return });
+        return $writer->pipe_from($self);
+    }
+    sub next_chunk { return $_[0]{read} }
+    sub close {
+        my ($self, $outcome) = @_;
+        push @{ $self->{closed} }, $outcome;
+        return $self->{closing};
+    }
+}
+
+subtest 'self-piping registers one close for every stream outcome' => sub {
+    for my $outcome (qw(finished failed disconnected)) {
+        my $producer = bless { read => Future->new, closing => Future->new,
+            closed => [], observed => [] }, 'Local::SelfPipe';
+        my $connection = PAGI::Test::ConnectionState->new;
+        my $call = PAGI::Response::Stream->new(body => $producer)->call(
+            { type => 'http', method => 'GET', 'pagi.connection' => $connection },
+            sub { Future->new }, sub { Future->done });
+
+        if ($outcome eq 'finished') {
+            $producer->{read}->done(undef);
+        } elsif ($outcome eq 'failed') {
+            $producer->{read}->fail("cursor lost\n");
+        } else {
+            $connection->_mark_disconnected('client_closed');
+            ok $producer->{read}->is_cancelled, 'disconnect cancels the pending read';
+        }
+
+        is $producer->{closed}, [$outcome], "$outcome reaches the producer";
+        ok !$call->is_ready, 'the request waits for close';
+        is $producer->{observed}, [], 'the observer waits too';
+        $producer->{closing}->done;
+        is $producer->{closed}, [$outcome], 'pipe_from does not close the producer again';
+        is $producer->{observed}, [$outcome], 'the observer ran once';
+        if ($outcome eq 'failed') {
+            is scalar $call->failure, "cursor lost\n", 'the read error survives cleanup';
+        } else {
+            ok $call->is_done, 'the request completed';
+        }
+    }
+};
+
+{
+    package Local::CursorOwner;
+    sub produce { my ($self, $writer) = @_; return $writer->write_chunks($self->{cursor}) }
+    sub close { my ($self, $outcome) = @_; $self->{cursor}->close($outcome); return }
+}
+
+subtest 'a separate cursor is closed once by its owner' => sub {
+    my $piped = Local::ClosableSource->new('a');
+    my $res = get(PAGI::Response::Stream->new(body => async sub {
+        my ($writer) = @_;
+        await $writer->pipe_from($piped);
+        await $writer->pipe_from($piped);
+    }));
+    is $res->content, 'a', 'the cursor is drained';
+    is [@$piped], ['closed'], 'piping it twice registers one close';
+
+    my $owned = Local::ClosableSource->new('b');
+    $res = get(PAGI::Response::Stream->new(body => bless({ cursor => $owned }, 'Local::CursorOwner')));
+    is $res->content, 'b', 'the producer drains its cursor with write_chunks';
+    is [@$owned], ['closed'], 'only the producer closes it';
+};
+
 subtest 'trailers: the last set on the writer follows the body' => sub {
     my $res;
     my $warnings = warnings {

@@ -18,6 +18,7 @@ async sub run_body {
     my ($self, $body) = @_;
     # Body cleanup runs first, even when the client left before the first read.
     if ($body->can('close')) {
+        $self->{closing}{Scalar::Util::refaddr($body)} = 1;
         unshift @{ $self->{on_close} }, sub { $body->close($_[0]->outcome) };
     }
     my $connection = $self->connection;
@@ -264,6 +265,13 @@ C<finished>, C<disconnected> or C<failed>. A source may ignore it; one
 that needs to can commit on C<finished> and roll back otherwise. It is
 called as an C<on_close> callback is, after the outcome is set, and may
 return a Future, which is waited for. A source without one is left alone.
+
+Piping the same object several times registers one close per request.
+This also applies when a producer calls C<< $writer->pipe_from($self) >>.
+If the producer's C<close> releases a separate cursor it owns, drain that
+cursor with L</write_chunks>. With C<pipe_from>, the writer takes
+responsibility for closing the source.
+
 WSGI (PEP 3333), Rack and PSGI give a response body the same optional
 C<close>, and pass it nothing; we pass the outcome.
 
