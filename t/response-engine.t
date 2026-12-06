@@ -197,6 +197,47 @@ subtest 'a format that answers conditional requests needs no raw events' => sub 
 };
 
 {
+    package Local::VersionedReport;
+    use parent -norequire, 'Local::Tagged';
+    use Future::AsyncAwait;
+
+    sub start {
+        my ($self, $head, $scope) = @_;
+        my $sender = $self->SUPER::start($head, $scope);
+        return undef unless defined $sender;
+        return async sub {
+            my ($send) = @_;
+            my $version = await $scope->{'example.version'};
+            $head->set('x-report-version', $version);
+            await $sender->($send);
+        };
+    }
+}
+
+subtest 'a synchronous start can defer its parent sender until metadata arrives' => sub {
+    my $response = Local::VersionedReport->new(content => { a => 1 });
+    my $version = Future->new;
+    my ($call, $sent) = recorded($response, 'example.version' => $version);
+    ok !$call->is_ready, 'the sender waits for the lookup';
+    is $sent, [], 'even the start waits';
+    $version->done('v2');
+    ok $call->is_done, 'the response completes';
+    is [map { $_->{type} } @$sent], [qw(http.response.start http.response.body)], 'one start, then the parent body';
+    my %headers = map { @$_ } @{ $sent->[0]{headers} };
+    is $headers{'x-report-version'}, 'v2', 'the start includes the lookup result';
+    is $sent->[1]{body}, '{"a":1}', 'the parent sent its content';
+
+    $version = Future->new;
+    ($call, $sent) = recorded($response, 'example.version' => $version);
+    $version->fail("lookup failed\n");
+    is [$call->failure, scalar @$sent], ["lookup failed\n", 0], 'a failed lookup propagates before any send';
+
+    ($call, $sent) = recorded($response, headers => [['if-none-match', $headers{etag}]]);
+    ok $call->is_done, 'a cache hit completes without a lookup';
+    is [$sent->[0]{status}, $sent->[1]{body}], [304, ''], 'preserves the empty response selected by the parent';
+};
+
+{
     package Local::Latin1;
     use parent -norequire, 'PAGI::Response::Text';
     sub charset { return 'iso-8859-1' }

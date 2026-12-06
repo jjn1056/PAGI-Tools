@@ -488,13 +488,10 @@ has it. Whether the client is still there is the connection's to say
 
     my $sender = $response->start($head, $scope);
 
-What this request gets. C<$head> is its L<PAGI::Response::Head>: the
-status, a copy of C<headers> (so changing it changes only this request),
-and whether trailers follow. C<start> may adjust it, adding what only a
-request can tell or changing the status, and returns code that sends the
-body events, given a C<$send> and returning a Future; or C<undef> when
-there is no body to send. It never sends the start: C<call> does, before
-the first body event.
+C<start> is synchronous. It returns a sender coderef, or C<undef> when
+there is no body to send. The sender takes C<$send> and returns a Future.
+C<$head> is this request's L<PAGI::Response::Head>. You can adjust its
+status and headers before the first body event, when C<call> sends the start.
 
 Here it leaves the head as it was built and returns code that sends the
 body in hand, as one event, the last. L<PAGI::Response::File> overrides it (a file's length and
@@ -509,6 +506,26 @@ same:
         $head->remove('content-length');
         return undef;
     }
+
+When a header depends on an asynchronous lookup, return an async sender.
+Here C<report_version($scope)> returns a Future for the report version.
+A cache hit handled by the parent can still take the empty-body path.
+
+    sub start ($self, $head, $scope) {
+        my $sender = $self->SUPER::start($head, $scope);
+        return undef unless defined $sender;
+
+        return async sub ($send) {
+            my $version = await $self->report_version($scope);
+            $head->set('x-report-version', $version);
+            await $sender->($send);
+        };
+    }
+
+If the lookup fails, its error reaches C<call> before any event is sent.
+For middleware decorating a response of any class, wrap C<$send> and edit
+the C<http.response.start> event when it arrives. That event carries the
+status and headers selected for this request.
 
 =head2 send_start
 
