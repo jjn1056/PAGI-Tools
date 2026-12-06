@@ -617,19 +617,16 @@ We don't encode cookie values. A value is sent exactly as you give it, so it
 must be cookie-octets (see L</set_cookie>): ASCII, with no space, C<">,
 C<,>, C<;> or C<\>. Anything else croaks and tells you to encode it first.
 
-Why not encode it for you? Because a cookie has more than one reader, and
-they all have to agree on how it was encoded. Your application reads it
-back; JavaScript in your page may read it from C<document.cookie>; another
-service on your domain may read it too. There are several common encodings
-(percent-escaping, Base64, quoting) and they aren't interchangeable. If we
-picked one quietly, every one of those readers would have to know our
-choice, and a value written by any other code would read back wrong. So the
-choice is yours, made in your code where you can see it. A framework that
-wants to encode for you can add that on top.
+A session ID like C<abc123> can go straight into C<set_cookie>. For text
+such as a person's name, choose an encoding that each reader understands.
+Your Perl application, JavaScript in the page, and another service on the
+same domain may all read the same cookie. Choose the encoding in the code
+that sets the cookie so its readers know how to decode it. A framework
+can make that choice for all its callers.
 
-For text, encode it to UTF-8 bytes, then escape the bytes into
-cookie-octets; to read it, undo both, in the other order. Percent-escaping
-is readable, and JavaScript's C<decodeURIComponent> reads it:
+UTF-8 percent-encoding is convenient when Perl writes the cookie and
+JavaScript reads it. C<uri_escape_utf8> encodes the characters as UTF-8
+and percent-escapes the bytes:
 
     use utf8;
     use Encode ();
@@ -638,9 +635,26 @@ is readable, and JavaScript's C<decodeURIComponent> reads it:
     $response->set_cookie(username => uri_escape_utf8('Zoë 🌍'));
     # Set-Cookie: username=Zo%C3%AB%20%F0%9F%8C%8D; Path=/
 
+The browser sends that escaped value back in the Cookie header. In Perl,
+given the raw value of the C<username> cookie, undo both steps:
+
     my $username = Encode::decode('UTF-8', uri_unescape($value));   # 'Zoë 🌍'
 
-where C<$value> is the cookie's value as the request sent it.
+For a cookie visible to JavaScript, C<document.cookie> gives you the same
+escaped spelling. Pick out C<username> first, then call C<decodeURIComponent>
+once on its value. If the username contains a semicolon, it stays encoded
+as C<%3B> while you split the cookies:
+
+    const prefix = 'username=';
+    const cookie = document.cookie.split(/;\s*/)
+        .find(pair => pair.startsWith(prefix));
+    const username = cookie === undefined
+        ? undefined
+        : decodeURIComponent(cookie.slice(prefix.length));
+    // username is 'Zoë 🌍' when the example cookie is present.
+
+With C<< httponly => 1 >>, the browser sends the cookie to the server
+and omits it from C<document.cookie>.
 
 For data rather than text, URL-safe Base64 is shorter, and every character
 of it is a cookie-octet. L<MIME::Base64> comes with Perl, and C<encode_json>
