@@ -242,6 +242,37 @@ subtest 'call: on a 204 the content is sent as given' => sub {
     is $sent->[1]{event}{body}, 'abc', 'the server discards it, not the response';
 };
 
+subtest 'call: a start already settled when send returns' => sub {
+    my $response = PAGI::Response->new(content => 'abc');
+    my $serve = sub {
+        my ($start, $body) = @_;
+        my @events;
+        my $call = $response->call({ type => 'http', method => 'GET' }, sub { Future->new }, sub {
+            my ($event) = @_;
+            push @events, $event->{type};
+            return $event->{type} eq 'http.response.start' ? $start : $body;
+        });
+        return ($call, \@events);
+    };
+
+    my $pending_body = Future->new;
+    my ($call, $events) = $serve->(Future->done, $pending_body);
+    is $events, [qw(http.response.start http.response.body)], 'a successful start releases the body';
+    ok !$call->is_ready, 'call still waits for the body send';
+    $pending_body->fail("body refused\n", 'pagi', 1);
+    is [$call->failure], ["body refused\n", 'pagi', 1], 'body send failure reaches the caller';
+
+    ($call, $events) = $serve->(Future->fail("start refused\n", 'pagi', 2), Future->done);
+    is [$call->failure], ["start refused\n", 'pagi', 2], 'start failure reaches the caller';
+    is $events, ['http.response.start'], 'a failed start suppresses the body';
+
+    my $cancelled = Future->new;
+    $cancelled->cancel;
+    ($call, $events) = $serve->($cancelled, Future->done);
+    ok $call->is_failed, 'a cancelled start fails the call';
+    is $events, ['http.response.start'], 'a cancelled start suppresses the body';
+};
+
 subtest 'call: a send that fails fails call, with its error' => sub {
     my ($call, $sent) = call_recorded(PAGI::Response->new(content => 'abc'));
     $sent->[0]{future}->fail("start refused\n", 'pagi', 1);

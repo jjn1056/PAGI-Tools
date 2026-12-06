@@ -225,6 +225,7 @@ async sub call {
             my ($event) = @_;
             return $send->($event) if $started && $started->is_done;
             $started //= $self->send_start($send, $head);
+            return $send->($event) if $started->is_done;  # The first start send can succeed immediately.
             return $after_start->($event);
         });
         return if $started;
