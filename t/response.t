@@ -84,7 +84,7 @@ subtest 'content_type: yours, else the class default, on every status' => sub {
     is(PAGI::Response->new(content => 'abc', status => 205)->headers, [['content-length', 3]], '205: its length');
 };
 
-subtest 'immutable: read, never written' => sub {
+subtest 'accessors return the prepared values' => sub {
     my $res = PAGI::Response->new(content => 'abc', status => 201, headers => [['X-Id', 7]], content_type => 'text/csv');
     is $res->status, 201, 'status';
     is $res->headers, [['x-id', 7], ['content-length', 3], ['content-type', 'text/csv']],
@@ -94,11 +94,9 @@ subtest 'immutable: read, never written' => sub {
     is $res->body, 'abc', 'body';
     ok !$res->has_trailers, 'has_trailers';
     for my $name (qw(status headers content_type body has_trailers)) {
-        like(dies { $res->$name(1) }, qr/\Aresponse is immutable: \$response->$name can't be set; build a new response/, "$name can't be set");
+        my $value = $res->$name;
+        is $res->$name(1), $value, "$name remains a reader when passed an argument";
     }
-    is $res->status, 201, 'and nothing changed';
-    like(dies { Local::CSV->new(content => [[1]])->status(204) }, qr/\Aresponse is immutable: \$response->status can't be set/,
-        'in a subclass too');
     is(PAGI::Response->new(content => 'abc')->content_type, undef, 'content_type: none when none was given');
 };
 

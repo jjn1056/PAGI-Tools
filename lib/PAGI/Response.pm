@@ -81,48 +81,21 @@ sub prepare_headers {
     return \@headers;
 }
 
-# The getters. Given a value, each croaks: nothing about a response changes.
-
-sub status {
-    my $self = shift;
-    _immutable('status') if @_;
-    return $self->{status};
-}
+sub status { return $_[0]{status} }
 
 # Not only the headers you gave: those, normalized (names lowercased), plus
 # the ones worked out for you (Content-Length, Content-Type), then any
 # cookies set. This is what the start sends. The response's own list, as a
 # Moose 'ro' attribute returns it: don't change it; set_cookie adds to it.
-sub headers {
-    my $self = shift;
-    _immutable('headers') if @_;
-    return $self->{headers};
-}
+sub headers { return $_[0]{headers} }
 
 # Always false here: a buffered body is known before the start goes out, so
 # what a trailer would carry goes in a header. A streaming subclass sets it.
-sub has_trailers {
-    my $self = shift;
-    _immutable('has_trailers') if @_;
-    return $self->{has_trailers};
-}
+sub has_trailers { return $_[0]{has_trailers} }
 
-sub body {
-    my $self = shift;
-    _immutable('body') if @_;
-    return $self->{body};
-}
+sub body { return $_[0]{body} }
 
-sub content_type {
-    my $self = shift;
-    _immutable('content_type') if @_;
-    return $self->{content_type};
-}
-
-sub _immutable {
-    my ($name) = @_;
-    Carp::croak("response is immutable: \$response->$name can't be set; build a new response");
-}
+sub content_type { return $_[0]{content_type} }
 
 # Cookies are the one thing added after a response is built. A Set-Cookie
 # header is worked out from nothing else, and nothing is worked out from
@@ -374,8 +347,7 @@ instead. They work on every response class.
 What the response was built with: C<content_type> is the one you gave,
 else the class's default; C<has_trailers> is always false, since a
 buffered body is known before the start goes out and what a trailer would
-carry goes in a header. They only read: given a value, each croaks, since a
-response can't be changed (see L</DESCRIPTION>).
+carry goes in a header. These accessors are read-only.
 
 C<body> is the content made into bytes, here and in the classes that make
 it from content. On a L<PAGI::Response::Stream> it is a prepared object
