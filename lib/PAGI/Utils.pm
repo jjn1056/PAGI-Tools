@@ -3,7 +3,6 @@ package PAGI::Utils;
 use v5.24;
 use warnings;
 use Carp ();
-use Encode ();
 use overload ();
 
 # The classes that call these on your behalf, so a croak names your line,
@@ -16,8 +15,7 @@ our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI
 # A value stringified: a string as it is, an object that overloads
 # stringification as its string, undef as undef. Any other reference
 # croaks, naming the argument. For a value an object is a reasonable thing
-# to give for (a path, a URL, text); where only a string makes sense, check
-# for a string instead.
+# to give for (a path, a URL, text).
 sub stringified {
     my ($value, $name) = @_;
     return undef unless defined $value;
@@ -59,20 +57,6 @@ sub add_header_unless_present {
     return;
 }
 
-# A Content-Disposition value (RFC 6266): a printable ASCII filename quoted,
-# with " and \ escaped; any other as RFC 8187 UTF-8, percent-encoded.
-sub content_disposition {
-    my ($disposition, $filename) = @_;
-    return $disposition unless defined $filename;
-    if ($filename =~ /\A[\x20-\x7E]*\z/) {
-        (my $quoted = $filename) =~ s/(["\\])/\\$1/g;
-        return qq{$disposition; filename="$quoted"};
-    }
-    my $encoded = Encode::encode('UTF-8', $filename);
-    $encoded =~ s/([^A-Za-z0-9!#\$&+\-.^_`|~])/sprintf '%%%02X', ord $1/ge;
-    return "$disposition; filename*=UTF-8''$encoded";
-}
-
 1;
 
 __END__
@@ -112,22 +96,7 @@ C<HASH(0x7fc1ad00aca8)>, and send that.
 
 It's for values where an object is a reasonable thing to give: PAGI::Tools'
 responses use it for the text, paths and URLs you give them, and the error
-names your line. Where only a string makes sense, a filename say, check for
-a string instead: C<stringified> would let any object that stringifies
-through.
-
-=head2 content_disposition
-
-    my $value = PAGI::Utils::content_disposition('attachment', $filename);
-    # attachment; filename="report.pdf"
-    # attachment; filename*=UTF-8''r%C3%A9sum%C3%A9.pdf
-
-A Content-Disposition header value (RFC 6266): C<$disposition>, C<attachment>
-or C<inline>, then the filename, if there is one. A filename of printable
-ASCII is quoted, with C<"> and C<\> escaped; any other, characters outside
-ASCII say, is sent as RFC 8187 UTF-8, percent-encoded, which browsers
-decode. Give the filename as characters. It doesn't check the filename: a
-control character in it is yours to refuse, as PAGI::Tools' responses do.
+names your line.
 
 =head2 add_header_unless_present
 

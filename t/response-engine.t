@@ -216,7 +216,6 @@ subtest 'charset: the one a Text subclass encodes to is the one named' => sub {
 };
 
 subtest 'filename and inline: any response is a download' => sub {
-    my $at = qr/ at \Q${\ __FILE__}\E line/;
     is(PAGI::Response::JSON->new(content => { a => 1 }, filename => 'export.json')->headers,
         [['content-length', 7], ['content-type', 'application/json'], ['content-disposition', 'attachment; filename="export.json"']], 'JSON');
     is(PAGI::Response::Text->new(content => 'x', content_type => 'text/csv', filename => "r\x{e9}sum\x{e9}.csv")->headers,
@@ -233,9 +232,9 @@ subtest 'filename and inline: any response is a download' => sub {
     is(PAGI::Response::Stream->new(body => sub { }, content_type => 'text/plain', filename => 'log.txt')->headers,
         [['content-type', 'text/plain'], ['content-disposition', 'attachment; filename="log.txt"']], 'a stream');
     is(PAGI::Response->new(content => 'x')->headers, [['content-length', 1]], 'none unless asked for');
-    like dies { PAGI::Response::Text->new(content => 'x', filename => "a\nb") }, qr/\Afilename contains a control character$at/,
-        'a control character is refused, at your line';
-    like dies { PAGI::Response::JSON->new(content => 1, filename => ['a']) }, qr/\Afilename must be a string, not a reference$at/, 'and a reference';
+    is(PAGI::Response->new(filename => "a\nb")->headers,
+        [['content-length', 0], ['content-disposition', "attachment; filename*=UTF-8''a%0Ab"]],
+        'a newline in a download name is percent-encoded');
 };
 
 {

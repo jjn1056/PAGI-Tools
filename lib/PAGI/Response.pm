@@ -4,6 +4,7 @@ use v5.24;
 use warnings;
 use parent 'PAGI::App';
 use Carp ();
+use Encode ();
 use Future::AsyncAwait;
 use PAGI::Response::Head;
 use PAGI::Utils ();
@@ -25,9 +26,6 @@ sub BUILD {
 # extends this, or the step for the argument it adds to.
 sub prepare {
     my ($self, $args) = @_;
-    Carp::croak('filename must be a string, not a reference') if ref $args->{filename};
-    Carp::croak('filename contains a control character')
-        if defined $args->{filename} && $args->{filename} =~ /[\x00-\x1F\x7F]/;
     my $status   = $self->{status}   = $self->prepare_status($args);
     my $body     = $self->{body}     = $self->prepare_body($args);
     my $type     = $self->{content_type}
@@ -76,9 +74,23 @@ sub prepare_headers {
     PAGI::Utils::add_header_unless_present(\@headers, 'content-type' => $prepared{content_type})
         if defined $prepared{content_type};
     PAGI::Utils::add_header_unless_present(\@headers,
-        'content-disposition' => PAGI::Utils::content_disposition($args->{inline} ? 'inline' : 'attachment', $args->{filename}))
+        'content-disposition' => _content_disposition($args->{inline} ? 'inline' : 'attachment', $args->{filename}))
         if defined $args->{filename} || $args->{inline};
     return \@headers;
+}
+
+# A Content-Disposition value (RFC 6266): a printable ASCII filename quoted,
+# with " and \ escaped; any other as RFC 8187 UTF-8, percent-encoded.
+sub _content_disposition {
+    my ($disposition, $filename) = @_;
+    return $disposition unless defined $filename;
+    if ($filename =~ /\A[\x20-\x7E]*\z/) {
+        (my $quoted = $filename) =~ s/(["\\])/\\$1/g;
+        return qq{$disposition; filename="$quoted"};
+    }
+    my $encoded = Encode::encode('UTF-8', $filename);
+    $encoded =~ s/([^A-Za-z0-9!#\$&+\-.^_`|~])/sprintf '%%%02X', ord $1/ge;
+    return "$disposition; filename*=UTF-8''$encoded";
 }
 
 sub status { return $_[0]{status} }
