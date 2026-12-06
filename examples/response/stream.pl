@@ -164,7 +164,7 @@ my $app = async sub ($scope, $receive, $send) {
             body         => async sub ($writer) {
                 my $file = FileSource->new(__FILE__);    # the request's own source
                 await $writer->pipe_from($file);
-                return $file->trailers;                  # sent after the body
+                $writer->set_trailers($file->trailers);
             },
         );
     }

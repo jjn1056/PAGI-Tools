@@ -6,6 +6,7 @@ use Future;
 use Scalar::Util ();
 use Future::AsyncAwait;
 use PAGI::Test::Client;
+use PAGI::Test::ConnectionState;
 use Test::Lib;
 use PAGITest::LowercaseHeaders;
 
@@ -115,26 +116,74 @@ subtest 'json_encoder: a subclass picks its settings' => sub {
 # Calls a response with a connection still open and a $send that records.
 sub recorded {
     my ($response, $connection) = @_;
-    require PAGI::Test::ConnectionState;
     my @sent;
     my $call = $response->call({ type => 'http', method => 'GET', 'pagi.connection' => $connection // PAGI::Test::ConnectionState->new },
         sub { Future->new }, sub { push @sent, $_[0]; Future->done });
     return ($call, \@sent);
 }
 
-subtest 'items, an array: all known now, sent whole with their length' => sub {
+subtest 'items, an array: one line per write' => sub {
     my $response = PAGI::Response::NDJSON->new(items => [{ a => 1 }, 'Zürich', undef, 7, [1, 2]]);
-    is $response->headers, [['content-length', 31], ['content-type', 'application/x-ndjson']], 'the length is known, and the type';
+    is $response->headers, [['content-type', 'application/x-ndjson']], 'streams without a calculated length';
     my ($call, $sent) = recorded($response);
-    is [map { $_->{type} } @$sent], ['http.response.start', 'http.response.body'], 'one body event, not a stream of them';
-    is $sent->[1], { type => 'http.response.body', body => qq({"a":1}\n"Z\xc3\xbcrich"\nnull\n7\n[1,2]\n), more => 0 },
-        'a line an item, any JSON value, as UTF-8: undef is a null line';
+    ok $call->is_done, 'the stream completes';
+    is [map { $_->{body} // 'start' } @$sent], ['start', qq({"a":1}\n), qq("Z\xc3\xbcrich"\n), "null\n", "7\n", "[1,2]\n", ''],
+        'each write carries one UTF-8 line, including null for undef';
     is get(PAGI::Response::NDJSON->new(items => []))->content, '', 'no items: an empty body';
-    like dies { PAGI::Response::NDJSON->new(items => [{ ok => 1 }, Local::Point->new(x => 1, y => 2)]) },
-        qr/\Aencountered object '/, 'an item JSON cannot carry dies when you build it, before anything is sent';
+    ($call, $sent) = recorded(PAGI::Response::NDJSON->new(items => [{ ok => 1 }, Local::Point->new]));
+    like $call->failure, qr/\Aencountered object '/, 'encoding fails when the stream reaches the bad item';
+    is [map { $_->{body} // 'start' } @$sent], ['start', qq({"ok":1}\n)], 'only the preceding line was sent';
     is get(Local::Sorted->new(items => [{ b => 2, a => 1 }]))->content, qq({"a":1,"b":2}\n), "a subclass's encoder is used";
     is get(PAGI::Response::NDJSON->new(items => [{ a => 1 }], filename => 'rows.ndjson'))->header('content-disposition'),
         'attachment; filename="rows.ndjson"', 'and it is a download like any other';
+};
+
+{
+    package Local::TiedRows;
+    sub TIEARRAY  { bless { fetched => [] }, $_[0] }
+    sub FETCHSIZE { 2 }
+    sub FETCH {
+        my ($self, $index) = @_;
+        push @{ $self->{fetched} }, $index;
+        return { id => $index };
+    }
+}
+
+subtest 'an export can supply its exact NDJSON byte length' => sub {
+    my $expected = qq("Z\xc3\xbcrich"\n7\n);
+    for my $items (['Zürich', 7], Local::Items->new(items => ['Zürich', 7])) {
+        my $res = get(PAGI::Response::NDJSON->new(items => $items,
+            headers => [['Content-Length', length($expected)]]));
+        is $res->header('content-length'), length($expected), 'preserves the supplied byte count';
+        is $res->content, $expected, 'each UTF-8 record includes its newline';
+    }
+};
+
+subtest 'a tied array is fetched at the pace of the writes' => sub {
+    my $rows = tie my @rows, 'Local::TiedRows';
+    my $response = PAGI::Response::NDJSON->new(items => \@rows);
+    is $rows->{fetched}, [], 'construction fetches no rows';
+
+    my $first_write = Future->new;
+    my @chunks;
+    my $call = $response->call(
+        { type => 'http', method => 'GET', 'pagi.connection' => PAGI::Test::ConnectionState->new },
+        sub { Future->new }, sub {
+            my ($event) = @_;
+            if ($event->{type} eq 'http.response.body') {
+                push @chunks, $event->{body};
+                return $first_write if @chunks == 1;
+            }
+            return Future->done;
+        },
+    );
+    is \@chunks, [qq({"id":0}\n)], 'the first write is pending';
+    is $rows->{fetched}, [0], 'the second row is still untouched';
+    $first_write->done;
+    ok $call->is_done, 'the stream completes';
+    is $rows->{fetched}, [0, 1], 'each row fetched once';
+    is \@chunks, [qq({"id":0}\n), qq({"id":1}\n), ''], 'two lines and the end';
+    is get($response)->content, qq({"id":0}\n{"id":1}\n), 'serving again starts at the first row';
 };
 
 subtest 'items, a source: asked for each item until undef, each written as it comes' => sub {
@@ -154,7 +203,6 @@ subtest 'items, a source: asked for each item until undef, each written as it co
     is [map { $_->{body} // 'start' } @$sent], ['start', "1\n", "2\n", ''], 'next_item may return Futures: each is waited for, and one of undef ends it';
     is get(Local::Sorted->new(items => Local::Items->new(items => [{ b => 2, a => 1 }])))->content, qq({"a":1,"b":2}\n), "a subclass's encoder is used";
 
-    require PAGI::Test::ConnectionState;
     my $connection = PAGI::Test::ConnectionState->new;
     my $waiting = Local::Items->new(items => [1, 2, 3], futures => 1, gate => 2);
     ($call, $sent) = recorded(PAGI::Response::NDJSON->new(items => $waiting), $connection);
@@ -196,19 +244,33 @@ subtest 'items, a source with a close: closed once, however the stream ends' => 
     ok $call->is_done && !$plain->{closed}, q{and the stream ends as any other};
 };
 
+subtest 'a failed send closes the cursor before another item is fetched' => sub {
+    my $rows = Local::ClosingItems->new(items => [1, 2]);
+    my $response = PAGI::Response::NDJSON->new(items => $rows);
+    my $call = $response->call(
+        { type => 'http', method => 'GET', 'pagi.connection' => PAGI::Test::ConnectionState->new },
+        sub { Future->new },
+        sub { $_[0]{type} eq 'http.response.body' ? Future->fail("write failed\n") : Future->done },
+    );
+    is $call->failure, "write failed\n", 'the send error reaches the caller';
+    is [$rows->{calls}, $rows->{closed}, $rows->{given}], [1, 1, ['failed']], 'one read and one close';
+};
+
 subtest 'items or body, one of them' => sub {
     my $at = qr/ at \Q${\ __FILE__}\E line/;
-    like dies { PAGI::Response::NDJSON->new(items => [], body => async sub { }) }, qr/\Agive items or body, not both: .+$at/, 'both';
-    like dies { PAGI::Response::NDJSON->new }, qr/\Aitems or body is required: items => \\\@items, or a source \(an object with a next_item method\), or body => .+$at/,
-        'neither: says each form, at your line';
+    like dies { PAGI::Response::NDJSON->new(items => [], body => async sub { }) }, qr/\Aitems and body are mutually exclusive$at/, 'both';
+    like dies { PAGI::Response::NDJSON->new }, qr/\Abody must be a producer callback or an object with a produce method$at/,
+        q{neither: Stream reports the missing body};
+    like dies { PAGI::Response::NDJSON->new(items => undef) }, qr/\Aitems must be an array reference, or a source: .+$at/,
+        'an explicit undef is checked as items';
     for my $bad ('abc', { a => 1 }, sub { }, bless({}, 'Local::NoItems')) {
         like dies { PAGI::Response::NDJSON->new(items => $bad) },
             qr/\Aitems must be an array reference, or a source: an object with a next_item method$at/, 'items: ' . (ref $bad || 'a string');
     }
-    like dies { PAGI::Response::NDJSON->new(body => q{abc}) }, qr/\Abody must be a source or code: an object with a next_chunk method, .+$at/,
+    like dies { PAGI::Response::NDJSON->new(body => q{abc}) }, qr/\Abody must be a producer callback or an object with a produce method$at/,
         q{body is Stream's body, checked as Stream checks it};
-    like dies { PAGI::Response::NDJSON->new(body => Local::Items->new(items => [1])) }, qr/\Abody must be a source or code: an object with a next_chunk method, /,
-        q{a source of items given as body has no next_chunk: it goes in items};
+    like dies { PAGI::Response::NDJSON->new(body => Local::Items->new(items => [1])) }, qr/\Abody must be a producer callback or an object with a produce method/,
+        q{a source of items goes in items};
     is get(PAGI::Response::NDJSON->new(body => writes({ a => 1 }, undef)))->content, qq({"a":1}\nnull\n), 'the code form writes items still, null included';
 };
 
@@ -219,9 +281,26 @@ subtest 'items or body, one of them' => sub {
     sub close { $_[0]{closed}++; return }
 }
 
-subtest "body is Stream's body: code, or a source of chunks sent as they are" => sub {
+{
+    package Local::DualSource;
+    use parent -norequire, 'Local::Items';
+    sub next_chunk { return shift @{ $_[0]{chunks} } }
+}
+
+subtest 'items reads values and pipe_from reads bytes' => sub {
+    my $source = Local::DualSource->new(items => ['item'], chunks => [qq("chunk"\n)]);
+    my $items = PAGI::Response::NDJSON->new(items => $source);
+    my $bytes = PAGI::Response::NDJSON->new(body => async sub { await $_[0]->pipe_from($source) });
+    can_ok $_->body, 'produce' for ($items, $bytes);
+    is get($items)->content, qq("item"\n), 'items pulls and encodes the JSON value';
+    is get($bytes)->content, qq("chunk"\n), 'pipe_from relays the chunk unchanged';
+};
+
+subtest "body can pipe preformatted NDJSON or write items" => sub {
     my $upstream = Local::Lines->new(qq({"a":1}\n{"b"), qq(:2}\n));
-    my $response = PAGI::Response::NDJSON->new(body => $upstream);
+    like dies { PAGI::Response::NDJSON->new(body => $upstream) }, qr/producer callback or an object with a produce method/,
+        'a next_chunk-only object is refused as a body';
+    my $response = PAGI::Response::NDJSON->new(body => async sub { await $_[0]->pipe_from($upstream) });
     isa_ok $response, 'PAGI::Response::Stream';
     my ($call, $sent) = recorded($response);
     is [map { $_->{body} // 'start' } @$sent], ['start', qq({"a":1}\n{"b"), qq(:2}\n), ''],
@@ -232,12 +311,10 @@ subtest "body is Stream's body: code, or a source of chunks sent as they are" =>
         'and a source given as items gives items, each encoded';
     my $source = Local::Items->new(items => [1]);
     my $from_items = PAGI::Response::NDJSON->new(items => $source);
-    is $from_items->body, exact_ref($source), 'an items source is the body, as given';
-    isa_ok $from_items->stream_body, 'PAGI::Response::Stream::Items';
-    isnt $from_items->stream_body, exact_ref($from_items->stream_body), 'made into a source of chunks for each request, a new one each time';
-    is(PAGI::Response::NDJSON->new(body => $upstream)->stream_body, exact_ref($upstream), 'a body source is streamed as it is');
-    is(PAGI::Response::NDJSON->new(items => [1, 2])->body, "1\n2\n", 'and an items array is its lines, in hand');
-    is(PAGI::Response::NDJSON->new(body => $upstream)->body, exact_ref($upstream), 'a body source is the body, as given');
+    can_ok $from_items->body, 'produce';
+    is $source->{calls}, 0, 'preparing it reads no items';
+    can_ok $response->body, 'produce';
+    can_ok(PAGI::Response::NDJSON->new(items => [1, 2])->body, 'produce');
 };
 
 {

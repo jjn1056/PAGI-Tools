@@ -4,46 +4,15 @@ use v5.24;
 use warnings;
 use parent 'PAGI::Response::Stream';
 use Carp ();
-use Scalar::Util ();
+use PAGI::Response::Stream::Producer;
 use PAGI::Response::JSON;
-use PAGI::Response::Stream::Items;
 
-# Whether the body came as items is kept for when a request streams it.
-sub prepare {
-    my ($self, $args) = @_;
-    $self->{from_items} = exists $args->{items} ? 1 : 0;
-    return $self->SUPER::prepare($args);
-}
-
-# The body, from items or from body, one of them; items are made into what
-# Stream takes. In an array they are all known now: their lines are made
-# here, so one JSON can't carry dies when you build the response, and they
-# are sent whole, with their length. A source of items, an object with
-# next_item, is kept as it is, and made into a source of chunks for each
-# request (stream_body). body is Stream's, as it is.
 sub prepare_body {
     my ($self, $args) = @_;
-    Carp::croak('give items or body, not both: items for the values, body for code that writes them')
-        if exists $args->{items} && exists $args->{body};
-    Carp::croak('items or body is required: items => \@items, or a source (an object with a next_item method), '
-        . 'or body => async sub { my ($writer) = @_; ... }')
-        unless exists $args->{items} || exists $args->{body};
-    my $items = $args->{items};
-    return join '', map { $self->format_item($_) } @$items if ref $items eq 'ARRAY';
+    Carp::croak('items and body are mutually exclusive') if exists $args->{items} && exists $args->{body};
     return $self->SUPER::prepare_body($args) unless exists $args->{items};
-    Carp::croak('items must be an array reference, or a source: an object with a next_item method')
-        unless Scalar::Util::blessed($items) && $items->can('next_item');
-    return $items;
-}
 
-# What a request streams. A source of items is made into a source of
-# chunks here, each item its line by this response's format_item: the
-# adapter holds the response, and lasts only as long as the request.
-sub stream_body {
-    my ($self) = @_;
-    my $body = $self->SUPER::stream_body;
-    return $body unless $self->{from_items} && Scalar::Util::blessed($body);
-    return PAGI::Response::Stream::Items->new(source => $body, format => sub { $self->format_item($_[0]) });
+    return PAGI::Response::Stream::Producer->from_items($args->{items});
 }
 
 sub default_content_type { return 'application/x-ndjson' }
@@ -74,30 +43,16 @@ PAGI::Response::NDJSON - a stream of JSON values, one a line
 
 =head1 SYNOPSIS
 
-    use v5.40;
-    use Future::AsyncAwait;
+Pass an array reference to stream its records one JSON line at a time.
+
     use PAGI::Response::NDJSON;
 
-    my $app = async sub ($scope, $receive, $send) {
-        die "unsupported scope type: $scope->{type}\n" unless $scope->{type} eq 'http';
+    my $response = PAGI::Response::NDJSON->new(items => [{ id => 1 }, { id => 2 }]);
 
-        # items you have: sent at once, with a Content-Length
-        my $response = PAGI::Response::NDJSON->new(items => [{ id => 1 }, { id => 2 }]);
+When you fetch records as you go, pass an object with a C<next_item> method.
+The C<People> example under L</items> wraps a database cursor.
 
-        # items as they come: a source is asked for each next one
-        $response = PAGI::Response::NDJSON->new(items => People->new(cursor => $cursor));
-
-        # or code that writes them
-        $response = PAGI::Response::NDJSON->new(body => async sub ($writer) {
-            while (defined(my $person = await $cursor->next)) {
-                await $writer->write_item($person);    # one line of JSON
-            }
-        });
-
-        await $response->call($scope, $receive, $send);
-    };
-
-    $app;
+    my $response = PAGI::Response::NDJSON->new(items => People->new(cursor => $cursor));
 
 =head1 DESCRIPTION
 
@@ -105,13 +60,6 @@ A L<PAGI::Response::Stream> for newline-delimited JSON: each item is sent
 as JSON, encoded as UTF-8, then a newline. JSON escapes a newline inside a
 string, so each item is one line. The type is C<application/x-ndjson>
 unless you give one.
-
-The items come as C<items>, an array of them or a source that is asked for
-each; or as Stream's C<body>, code that writes each with
-C<< $writer->write_item($value) >>, or a source of bytes that are NDJSON
-already (L</CONSTRUCTOR ARGUMENTS>). Everything
-else, the writer, the end, cancellation when the client leaves and
-C<on_close>, is Stream's.
 
 Items are plain data, as L<PAGI::Response::JSON>'s content is, and any JSON
 value: a hash, an array, a string, a number. An object, whatever methods it
@@ -135,15 +83,15 @@ C<body>, exactly one: both, or neither, dies at C<new>.
 
 The items, in one of two forms.
 
-An array reference, when they are all known now. The lines are made when
-you build the response, so an item JSON can't carry dies there, before
-anything is sent. They go as one body event, with a Content-Length, as a
-L<PAGI::Response::JSON>'s body does; nothing is streamed. An C<undef> in
-the array is a C<null> line.
+An array reference. Each request reads the array from the beginning,
+encoding one item at a time and waiting for the write before fetching the
+next element. A tied array can fetch a database row on each access, so
+construction never walks the array to measure it. An C<undef> element
+produces a C<null> line. An encoding error can occur after earlier
+lines have been sent.
 
-Or a source: an object with a C<next_item> method. It is asked for each
-next item, and the item is written as a line, the write waited for before
-it is asked again, so there is no length. C<next_item> may return the item or a
+Or a source: an object with a C<next_item> method. The writer awaits each
+write before asking for the next item. C<next_item> may return the item or a
 Future of it (an C<async sub> does). C<undef>, or a Future of it, is the
 end, as a cursor says it has no more; so a source can't send a C<null>
 line, and an array can.
@@ -165,29 +113,30 @@ and C<call> fails with it.
 The source is run as any stream body is: a client that leaves cancels it,
 it isn't asked again, and a Future it returned is cancelled where it was
 being waited for, so return a Future of your own for each item, not one
-shared with another request. If it has a C<close> method, that is called
-exactly once when the stream ends, however it ends, and given the outcome
-(L<PAGI::Response::Stream/PULL OR PUSH>).
+shared with another request. Once the writer takes the producer, it calls
+the source's optional C<close> with the stream outcome. For the case where
+a conditional response skips the writer, see
+L<PAGI::Response::Stream/When cleanup starts>.
 
 Anything else given as C<items> dies at C<new>.
 
-C<< $response->body >> is the array's lines, as bytes, or the source of
-items as you gave it.
+In both forms, C<< $response->body >> is the prepared body object.
+Reading and encoding begin when the response is served. Neither form
+gets an automatic Content-Length. If you know the exact encoded byte
+length, including the newlines, supply it in C<headers>. See
+L<PAGI::Response::Stream/Supply a known Content-Length>.
 
 =item body
 
-L<PAGI::Response::Stream>'s C<body>, exactly: what Stream takes, NDJSON
-takes.
+For a producer that pushes values, use the C<body> callback inherited from
+L<PAGI::Response::Stream/PULL OR PUSH>. Call C<< await $writer->write_item($value) >>
+to send one NDJSON line. Passing C<undef> writes a C<null> line.
+It also accepts a prepared producer with C<produce($writer)>. To relay
+preformatted NDJSON bytes, use L<PAGI::Response::Writer/pipe_from>:
 
-Code, an async sub given the writer, for control over the writing: it
-writes each item with C<write_item>, and can mix in C<on_close>, trailers,
-or a decision between items. C<undef> written this way is a C<null> line.
-
-Or a source of chunks, an object with C<next_chunk>: bytes that are NDJSON
-already, sent as they are and not encoded again. That is how an upstream
-NDJSON stream is relayed. A source of items goes in C<items>.
-
-C<< $response->body >> is the code or the source, as you gave it.
+    body => async sub ($writer) {
+        await $writer->pipe_from($upstream->open_byte_source);
+    },
 
 =back
 
@@ -195,16 +144,9 @@ C<< $response->body >> is the code or the source, as you gave it.
 
 =head2 prepare_body
 
-The body: the lines of an C<items> array, in hand; or the source of items,
-as given; or Stream's C<body>; it dies unless exactly one of C<items> and C<body> is
-given.
-
-=head2 stream_body
-
-L<PAGI::Response::Stream/stream_body>: a source of items is made into a
-source of chunks for the request, with L<PAGI::Response::Stream::Items>,
-each item formatted by this response's C<format_item>. Anything else is
-streamed as it is.
+L<PAGI::Response::Stream::Producer/from_items> prepares the producer for an array
+or an item cursor.
+An explicit C<body> is prepared by L<PAGI::Response::Stream/prepare_body>.
 
 =head2 format_item
 

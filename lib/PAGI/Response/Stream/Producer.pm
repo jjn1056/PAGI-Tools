@@ -61,11 +61,95 @@ __END__
 
 PAGI::Response::Stream::Producer - build a stream producer from a callback or items
 
+=head1 SYNOPSIS
+
+    use v5.40;
+    use PAGI::Response::Stream;
+    use PAGI::Response::Stream::Producer;
+
+    # The cursor's next_item supplies one line of UTF-8 bytes at a time.
+    sub log_response ($cursor) {
+        return PAGI::Response::Stream->new(
+            content_type => 'text/plain; charset=utf-8',
+            body => PAGI::Response::Stream::Producer->from_items($cursor),
+        );
+    }
+
 =head1 DESCRIPTION
 
-C<from_code($callback)> wraps a callback that takes a writer and returns a
-Future. C<from_items($items)> wraps an array or a cursor with C<next_item>.
-Its C<produce($writer)> awaits each C<write_item> before reading again.
-C<close($outcome)> delegates to the cursor when it supports cleanup.
+Stream uses this class internally to turn a C<body> callback into a
+producer. L<PAGI::Response::NDJSON> uses it to turn its C<items> argument
+into one. The same constructors are available to application and framework
+authors. You can pass the resulting object as C<body>, as above, or return
+it from a response subclass's L<PAGI::Response::Stream/prepare_body>.
+
+The producer interface is duck typed. When writing a producer of your
+own, implement C<produce($writer)> in an ordinary Perl class and add
+C<close($outcome)> if it owns a resource. No inheritance is required.
+See L<PAGI::Response::Stream/PRODUCER INTERFACE> for the full contract,
+including when the writer calls each method and how cancellation works.
+
+=head1 CONSTRUCTORS
+
+=head2 from_code
+
+Wrap a callback that takes a writer and returns a Future. Calling
+C<produce($writer)> returns the callback's own Future.
+L<PAGI::Response::Stream> uses this constructor when you pass a subref as C<body>.
+
+=head2 from_items
+
+    my $body = PAGI::Response::Stream::Producer->from_items($items);
+
+Pass an array reference or a cursor with a C<next_item> method. The producer
+reads one item at a time and awaits L<PAGI::Response::Writer/write_item>
+before reading another. The response supplies the format through C<format_item>.
+
+Each request starts an array at the beginning, including a tied array.
+An C<undef> element is passed to the writer like any other value.
+A cursor can return an item directly or through a Future. For a cursor,
+C<undef> marks the end. If it has a C<close> method, the producer forwards
+the outcome even when the client disconnects before the first read.
+
+If a conditional response bypasses the writer, the caller retains cleanup
+of an already-open cursor. See L<PAGI::Response::Stream/When cleanup starts>.
+
+A producer holding an open cursor belongs to one request. To reuse a
+response, open a fresh cursor inside the producer callback on each call.
+
+=head1 WRITING YOUR OWN PRODUCER
+
+Suppose an orders cursor already has an asynchronous C<next_order> method
+that yields a hashref for each order and C<undef> at the end. A producer
+can read the cursor directly and let the NDJSON response encode each order.
+
+    use v5.40;
+    use PAGI::Response::NDJSON;
+
+    package OrderExport {
+        use Future::AsyncAwait;
+
+        sub new ($class, $cursor) {
+            return bless { cursor => $cursor }, $class;
+        }
+
+        async sub produce ($self, $writer) {
+            while (defined(my $order = await $self->{cursor}->next_order)) {
+                await $writer->write_item($order);
+            }
+        }
+
+        sub close ($self, $outcome) {
+            return $self->{cursor}->finish;
+        }
+    }
+
+    sub orders_response ($cursor) {
+        return PAGI::Response::NDJSON->new(body => OrderExport->new($cursor));
+    }
+
+C<produce> returns a Future that completes after the last write.
+C<close> releases this request's cursor even if the client disconnects
+before the first read. If C<finish> returns a Future, the writer awaits it.
 
 =cut

@@ -47,10 +47,12 @@ sub sent_kinds {
 }
 
 subtest 'body: code, required' => sub {
-    like dies { PAGI::Response::Stream->new }, qr/\Abody must be a source or code: /, 'none: says what to give';
-    like dies { PAGI::Response::Stream->new(body => 'abc') }, qr/\Abody must be a source or code: /, 'not code: the same';
+    like dies { PAGI::Response::Stream->new }, qr/\Abody must be a producer callback or an object with a produce method/, 'none: says what to give';
+    like dies { PAGI::Response::Stream->new(body => 'abc') }, qr/\Abody must be a producer callback or an object with a produce method/, 'not code: the same';
     my $body = async sub { };
-    is(PAGI::Response::Stream->new(body => $body)->body, exact_ref($body), 'body returns the code given');
+    my $prepared = PAGI::Response::Stream->new(body => $body)->body;
+    can_ok $prepared, 'produce';
+    ok $prepared->produce(undef)->is_done, 'the prepared body runs the original callback';
 };
 
 subtest 'what the body writes, then the end when it returns' => sub {
@@ -150,6 +152,16 @@ subtest 'writer_class: a subclass gives the body a writer of its own' => sub {
     {
         package Local::LoudWriter;
         use parent -norequire, 'PAGI::Response::Writer';
+        sub new {
+            my $self = shift->SUPER::new(@_);
+            $self->{encoding} = 'uppercase';
+            return $self;
+        }
+        sub run_body {
+            my ($self, $body) = @_;
+            $self->set_trailers([['x-encoding', $self->{encoding}]]);
+            return $self->SUPER::run_body($body);
+        }
         sub write { my ($self, $bytes) = @_; return $self->SUPER::write(uc $bytes) }
     }
     {
@@ -158,13 +170,14 @@ subtest 'writer_class: a subclass gives the body a writer of its own' => sub {
         sub writer_class { 'Local::LoudWriter' }
     }
     my $given;
-    my $res = get(Local::LoudStream->new(body => async sub {
+    my $res = get(Local::LoudStream->new(has_trailers => 1, body => async sub {
         my ($writer) = @_;
         $given = ref $writer;
         await $writer->write('abc');
     }));
     is $given, 'Local::LoudWriter', 'the body gets the class it names';
     is $res->content, 'ABC', 'and its write is the one used';
+    is $res->trailer_pairs, [['x-encoding', 'uppercase']], 'new and run_body drive the custom writer';
     is(PAGI::Response::Stream->writer_class, 'PAGI::Response::Writer', 'by default, PAGI::Response::Writer');
 };
 
@@ -187,13 +200,28 @@ subtest 'pipe_from: every chunk of a source until undef, waiting on each' => sub
     is $source, ['never'], 'nothing pulled after the undef';
 };
 
-subtest 'trailers: the ones the body returns, after the end' => sub {
+subtest 'write_chunks leaves cleanup to the source owner' => sub {
+    {
+        package Local::ClosableSource;
+        use parent -norequire, 'Local::Source';
+        sub close { push @{$_[0]}, 'closed' }
+    }
+    my $source = Local::ClosableSource->new('a', Future->done('b'));
+    my $res = get(PAGI::Response::Stream->new(body => async sub {
+        await $_[0]->write_chunks($source);
+    }));
+    is $res->content, 'ab', 'all chunks were written';
+    is [@$source], [], 'the writer left the source open';
+};
+
+subtest 'trailers: the last set on the writer follows the body' => sub {
     my $res;
     my $warnings = warnings {
         $res = get(PAGI::Response::Stream->new(has_trailers => 1, body => async sub {
             my ($writer) = @_;
+            $writer->set_trailers([['x-status', 'pending']]);
             await $writer->write('a');
-            return [['x-status', 'ok']];
+            $writer->set_trailers([['x-status', 'ok']]);
         }));
     };
     is $warnings, [], 'a complete response: no warnings';
@@ -206,19 +234,25 @@ subtest 'trailers: the ones the body returns, after the end' => sub {
         $res = get(PAGI::Response::Stream->new(has_trailers => 1, body => async sub {
             my ($writer) = @_;
             for my $row (1 .. 5) {
-                return [['x-status', 'truncated']] if $row > 2;   # an early end
+                if ($row > 2) {
+                    $writer->set_trailers([['x-status', 'truncated']]);
+                    return;
+                }
                 await $writer->write($row);
             }
-            return [['x-status', 'complete']];
+            $writer->set_trailers([['x-status', 'complete']]);
         }));
     };
     is [$res->content, $res->trailer_pairs], ['12', [['x-status', 'truncated']]], 'an early return ends it, with its trailers';
 
     $warnings = warnings {
-        $res = get(PAGI::Response::Stream->new(has_trailers => 1, body => async sub { await $_[0]->write('a'); return }));
+        $res = get(PAGI::Response::Stream->new(has_trailers => 1, body => async sub {
+            await $_[0]->write('a');
+            return [['x-status', 'ignored']];
+        }));
     };
-    is $warnings, [], 'none returned: still complete';
-    is $res->trailer_pairs, [], 'empty trailers';
+    is $warnings, [], 'none set: still complete';
+    is $res->trailer_pairs, [], 'the callback return value is ignored';
 };
 
 subtest 'a 204 with trailers: the body runs, and the end and the trailers go' => sub {
@@ -227,7 +261,7 @@ subtest 'a 204 with trailers: the body runs, and the end and the trailers go' =>
         $res = get(PAGI::Response::Stream->new(status => 204, has_trailers => 1, body => async sub {
             $ran = 1;
             await $_[0]->write('dropped');
-            return [['x-status', 'ok']];
+            $_[0]->set_trailers([['x-status', 'ok']]);
         }));
     };
     ok $ran, 'the body ran';

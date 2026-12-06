@@ -1,8 +1,7 @@
 #!/usr/bin/env perl
-# stream.pl again, with sources in place of code, for the routes that are a
-# producer of chunks: each hands PAGI::Response::Stream an object it asks
-# for the next chunk, and the responses are the same. Compare the two files
-# side by side.
+# Stream a byte source with pipe_from (/count), an item cursor with NDJSON
+# (/events), and a prepared producer that owns a subscription (/feed).
+# Compare the same routes in stream.pl.
 #
 #   /count      a line a second, then the end
 #   /events     NDJSON, one JSON object a line, with PAGI::Response::NDJSON
@@ -10,8 +9,8 @@
 #   /feed-10s   the same, given up after ten seconds
 #   /publish    sends the query string, as text, to everyone following the feed
 #
-# stream.pl's /download is not here: it sends trailers, which only code can
-# return, and it stays push.
+# See stream.pl's /download for a body callback that pipes a file source,
+# then sets the digest and length on the writer.
 #
 #   pagi-server --app examples/response/stream-source.pl --port 5000
 #   curl -N http://localhost:5000/count
@@ -20,9 +19,7 @@
 #   curl 'http://localhost:5000/publish?Gr%C3%BC%C3%9Fe%20%F0%9F%8C%8D'   # from another terminal: Grüße 🌍
 #   curl -N http://localhost:5000/feed-10s
 #
-# How each stream ended is logged to the server's STDERR, from the
-# source's close. A source
-# gives bytes: text is encoded as UTF-8 before it is returned.
+# Each close logs the stream outcome to the server's STDERR.
 
 use v5.40;
 use utf8;
@@ -105,21 +102,21 @@ package Feed::Subscription {
     }
 }
 
-# Following a feed: a source that never ends by itself. When the client
-# leaves, the Future next_chunk returned is cancelled, and close
-# unsubscribes.
+# This producer already owns a subscription before the request runs.
+# close unsubscribes even if the client leaves before the first write.
 package Feed::Follower {
     use Future::AsyncAwait;
 
     sub new ($class, $feed) {
-        return bless { feed => $feed, subscription => $feed->subscribe, greeted => 0 }, $class;
+        return bless { feed => $feed, subscription => $feed->subscribe }, $class;
     }
 
-    async sub next_chunk ($self) {
-        # A first line, so the client has the headers before any message.
-        return "Following the feed; publish with /publish?your-message\n" unless $self->{greeted}++;
-        my $message = await $self->{subscription}->next;
-        return Encode::encode('UTF-8', "$message\n");    # characters, sent as UTF-8
+    async sub produce ($self, $writer) {
+        await $writer->write("Following the feed; publish with /publish?your-message\n");
+        while (1) {
+            my $message = await $self->{subscription}->next;
+            await $writer->write_text("$message\n");
+        }
     }
 
     sub close ($self, $outcome) {
@@ -162,7 +159,10 @@ my $app = async sub ($scope, $receive, $send) {
 
     my $response;
     if ($path eq '/count') {
-        $response = PAGI::Response::Stream->new(content_type => 'text/plain; charset=utf-8', body => Lines->new(3));
+        $response = PAGI::Response::Stream->new(
+            content_type => 'text/plain; charset=utf-8',
+            body => async sub ($writer) { await $writer->pipe_from(Lines->new(3)) },
+        );
     }
     elsif ($path eq '/events') {
         $response = PAGI::Response::NDJSON->new(items => Cities->new('Zürich', 'Kraków', 'São Paulo'));

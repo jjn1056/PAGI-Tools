@@ -40,9 +40,7 @@ package People {
     sub close ($self, $outcome) { warn "people ended: $outcome\n" }
 }
 
-# Items already in hand, given one at a time. (In an array they would be
-# sent at once, with a Content-Length; a source streams them, as ndjson.pl
-# does.)
+# A source that reports when the stream ends.
 package Each {
     sub new ($class, @items) { return bless { items => [@items] }, $class }
     sub next_item ($self) { return shift @{ $self->{items} } }

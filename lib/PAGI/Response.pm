@@ -378,8 +378,8 @@ carry goes in a header. They only read: given a value, each croaks, since a
 response can't be changed (see L</DESCRIPTION>).
 
 C<body> is the content made into bytes, here and in the classes that make
-it from content. On a L<PAGI::Response::Stream> it's the code you gave,
-which writes the body when the response is served. Code that looks at
+it from content. On a L<PAGI::Response::Stream> it is a prepared object
+with C<produce($writer)> and an optional C<close($outcome)>. Code that looks at
 responses it didn't build checks C<< $response->isa('PAGI::Response::Stream') >>
 before treating C<body> as bytes.
 

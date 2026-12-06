@@ -5,11 +5,41 @@ use warnings;
 use Encode ();
 use Future;
 use Future::AsyncAwait;
+use Scalar::Util ();
 
 # Built by PAGI::Response::Stream for one request, and given to its body.
-sub _new {
+sub new {
     my ($class, %args) = @_;
     return bless { %args, on_close => [] }, $class;
+}
+
+# Run one request's producer and wait for its sends and cleanup.
+async sub run_body {
+    my ($self, $body) = @_;
+    # Body cleanup runs first, even when the client left before the first read.
+    if ($body->can('close')) {
+        unshift @{ $self->{on_close} }, sub { $body->close($_[0]->outcome) };
+    }
+    my $connection = $self->connection;
+    if (defined $connection->disconnect_reason) {
+        await $self->_ended('disconnected');
+        return;
+    }
+
+    my $ok = eval {
+        # Pass the producer's own Future so run_until_end observes its cancellation.
+        await $connection->run_until_end(sub {
+            return Future->call(sub { $body->produce($self) });
+        });
+        await $self->_finish_response if $connection->is_connected;
+        1;
+    };
+    my $error = $@;
+    # A disconnect can arrive during the final send, after the body returned.
+    my $outcome = !$ok ? 'failed' : defined $connection->disconnect_reason ? 'disconnected' : 'finished';
+    await $self->_ended($outcome);
+    die $error unless $ok;
+    return;
 }
 
 # One body chunk. An empty one sends nothing, so not the start either: the
@@ -39,6 +69,13 @@ sub write_item {
 async sub pipe_from {
     my ($self, $source) = @_;
     $self->_closes($source);
+    await $self->write_chunks($source);
+    return;
+}
+
+# A prepared stream has already registered its source cleanup.
+async sub write_chunks {
+    my ($self, $source) = @_;
     while (defined(my $chunk = await Future->wrap($source->next_chunk))) {
         await $self->write($chunk);
     }
@@ -51,7 +88,12 @@ async sub pipe_from {
 # roll back what a failure left half done.
 sub _closes {
     my ($self, $source) = @_;
-    $self->on_close(sub { $source->close($_[0]->outcome) }) if $source->can('close');
+    return unless $source->can('close');
+    # Piping from the same source twice still closes it once for this request.
+    my $id = Scalar::Util::refaddr($source);
+    return if $self->{closing}{$id};
+    $self->{closing}{$id} = 1;
+    $self->on_close(sub { $source->close($_[0]->outcome) });
     return;
 }
 
@@ -68,13 +110,18 @@ sub connection { return $_[0]{connection} }
 # How the stream ended: finished, disconnected or failed; undef while it runs.
 sub outcome { return $_[0]{outcome} }
 
-# The end: the last body event, then the
-# trailers if this request's head declared them (none given is an empty list).
-async sub _end {
+sub set_trailers {
     my ($self, $trailers) = @_;
+    $self->{trailers} = $trailers;
+    return;
+}
+
+# The last body event, then any trailers declared for this request.
+async sub _finish_response {
+    my ($self) = @_;
     await $self->{send}->({ type => 'http.response.body', body => '', more => 0 });
     return unless $self->{head}->trailers;
-    await $self->{send}->({ type => 'http.response.trailers', headers => $trailers // [] });
+    await $self->{send}->({ type => 'http.response.trailers', headers => $self->{trailers} // [] });
     return;
 }
 
@@ -112,8 +159,8 @@ PAGI::Response::Writer - what a stream's body writes with
 =head1 DESCRIPTION
 
 L<PAGI::Response::Stream> makes one for each request and gives it to the
-body. You don't build one yourself; to give the body a writer of your own,
-subclass this and name it with L<PAGI::Response::Stream/writer_class>.
+body. To give the body a writer of your own, subclass this and name it
+with L<PAGI::Response::Stream/writer_class>.
 
 Each write returns a Future, done once the server has taken the chunk:
 await it, and you write no faster than the server takes. Writes made
@@ -124,6 +171,40 @@ their Futures and await them together:
 
 A write whose Future nobody keeps is lost: Perl drops it unsent, with a
 "lost its returning future" warning.
+
+=head1 RUNNING A BODY
+
+=head2 new
+
+    my $writer = $class->new(
+        response   => $response,
+        head       => $head,
+        send       => $send,
+        connection => $scope->{'pagi.connection'},
+    );
+
+Construct a writer for one request. C<response> supplies the item formatter.
+C<head> is the request's L<PAGI::Response::Head>. C<send> accepts a body or
+trailers event and returns a Future. Stream supplies the sender that emits
+the response start before the first such event.
+
+=head2 run_body
+
+    $writer->on_close($cleanup);
+    await $writer->run_body($body);
+
+Call once on a fresh writer with a prepared body object. The writer runs
+C<< $body->produce($writer) >> under the connection's C<run_until_end>. When it
+returns successfully and the connection is still open, the writer sends
+the final body event and any declared trailers. If the client has already
+left, the producer is skipped. If it leaves while the producer is running,
+the connection cancels the producer.
+
+The writer records its L</outcome>, calls the body's optional C<close($outcome)>, and
+runs the request's L</on_close> callbacks. The returned Future waits for
+each cleanup Future, including when the producer was skipped. A producer or send failure propagates
+after cleanup. For cancellation of the request Future itself, see
+L<PAGI::Response::Stream/TIMING OUT A STREAM>.
 
 =head1 METHODS
 
@@ -157,6 +238,15 @@ The item, written as the response's
 L<PAGI::Response::Stream/format_item> makes it. On a plain Stream that's the
 item as it is.
 
+=head2 write_chunks
+
+    await $writer->write_chunks($source);
+
+Read from C<next_chunk> until it gives C<undef>, awaiting each chunk and
+its L</write> before reading again. Use this inside a producer that
+already owns the source and handles its cleanup. Use L</pipe_from> when
+the writer should register the source's cleanup.
+
 =head2 pipe_from
 
     await $writer->pipe_from($source);
@@ -176,6 +266,19 @@ called as an C<on_close> callback is, after the outcome is set, and may
 return a Future, which is waited for. A source without one is left alone.
 WSGI (PEP 3333), Rack and PSGI give a response body the same optional
 C<close>, and pass it nothing; we pass the outcome.
+
+=head2 set_trailers
+
+    $writer->set_trailers([['x-body-length', $bytes_written]]);
+
+Sets this request's trailer fields from an arrayref of name/value pairs.
+You can call it any time while producing the body and keep writing. Each
+call replaces the previous pairs and returns immediately.
+
+When the body returns, the stream sends the final body event, then the
+trailers if the request declared them. If the body dies or the final body
+send fails, the stream skips the trailers. See
+L<PAGI::Response::Stream/has_trailers>.
 
 =head2 on_close
 

@@ -4,9 +4,9 @@ use v5.24;
 use warnings;
 use parent 'PAGI::Response';
 use Carp ();
-use Future;
 use Future::AsyncAwait;
 use Scalar::Util ();
+use PAGI::Response::Stream::Producer;
 use PAGI::Response::Writer;
 
 # Whether trailers follow is worked out before the headers, as the start
@@ -23,25 +23,18 @@ sub prepare_has_trailers {
     return $args->{has_trailers} ? 1 : 0;
 }
 
-# The body: a source, an object asked for each chunk with next_chunk (pull),
-# or code, an async sub given the writer (push). An object is looked at
-# first, so a blessed code reference with a next_chunk is a source. A
-# format with another way to give its content makes it into one of these.
 sub prepare_body {
     my ($self, $args) = @_;
     my $body = $args->{body};
-    return $body if Scalar::Util::blessed($body) && $body->can('next_chunk');
-    return $body if ref $body eq 'CODE';
-    Carp::croak('body must be a source or code: an object with a next_chunk method, '
-        . 'or an async sub given the writer, body => async sub { my ($writer) = @_; ... }');
+    return PAGI::Response::Stream::Producer->from_code($body) if ref $body eq 'CODE';
+    return $body if Scalar::Util::blessed($body) && $body->can('produce');
+    Carp::croak('body must be a producer callback or an object with a produce method');
 }
 
-# The base's headers, without the derived length: a stream's isn't known.
-# A format on Stream whose bytes are all in hand (prepare_body returned
-# them, not a source or code) keeps its length.
+# A streaming body has no calculated Content-Length.
 sub prepare_headers {
     my ($self, $args, %prepared) = @_;
-    return $self->SUPER::prepare_headers($args, %prepared, body => ref $prepared{body} ? undef : $prepared{body});
+    return $self->SUPER::prepare_headers($args, %prepared, body => undef);
 }
 
 # The class of the writer the body is given. A subclass names its own.
@@ -54,53 +47,21 @@ sub format_item {
     return $item;
 }
 
-# What a request streams: the body, as it was built. A format whose body
-# has to be made into what a stream takes with something that uses the
-# response does that here, for each request, so nothing the response keeps
-# holds the response.
-sub stream_body { return $_[0]->body }
-
-# Serving the stream: the body runs with a writer until it returns, then
-# the end goes, and the trailers it returned if declared. Code is called
-# with the writer; a source is piped to it, a chunk at a time. The body runs in
-# run_until_end, so a client leaving cancels it and nothing more is sent.
-# The news of a leave comes later, from the loop, and a body may return
-# normally before it arrives; whether the client has gone is read from
-# disconnect_reason, which knows at once.
 sub start {
     my ($self, $head, $scope) = @_;
-    my $body = $self->stream_body;
-    return $self->SUPER::start($head, $scope) unless ref $body;    # bytes in hand: sent whole
+    my $body = $self->body;
     # Streaming is what this request gets, so its trailers are declared now,
     # on its head; a subclass that answers some other way never gets here.
     $head->declare_trailers if $self->has_trailers;
-    my $source = Scalar::Util::blessed($body) ? $body : undef;
     return async sub {
         my ($send) = @_;
-        my $connection = $scope->{'pagi.connection'};
-        my $writer = $self->writer_class->_new(response => $self, head => $head, send => $send, connection => $connection);
-        if (defined $connection->disconnect_reason) {    # gone before we began: nothing runs
-            return unless $source;
-            $writer->_closes($source);              # but a source is still closed
-            await $writer->_ended('disconnected');
-            return;
-        }
-        my $ok = eval {
-            # The body's own Future goes to run_until_end, so a cancel of it is
-            # reported; its trailers are what the body returned. A call that
-            # resolves with the client still there means the body finished.
-            my $body_work;
-            await $connection->run_until_end(sub {
-                $body_work = Future->call(sub { $source ? $writer->pipe_from($source) : $body->($writer) });
-            });
-            await $writer->_end($body_work->get) if $connection->is_connected;
-            1;
-        };
-        my $error = $@;
-        # The outcome reports the response, not the body: the client can leave
-        # while the ending is still being sent.
-        await $writer->_ended(!$ok ? 'failed' : defined $connection->disconnect_reason ? 'disconnected' : 'finished');
-        die $error unless $ok;
+        my $writer = $self->writer_class->new(
+            response   => $self,
+            head       => $head,
+            send       => $send,
+            connection => $scope->{'pagi.connection'},
+        );
+        await $writer->run_body($body);
         return;
     };
 }
@@ -117,27 +78,62 @@ PAGI::Response::Stream - a response whose body is written as it's made
 
 =head1 SYNOPSIS
 
+Like every L<PAGI::Response>, a stream can be served directly as a PAGI
+application. The server gets the callable through C<to_app>.
+
     use v5.40;
     use utf8;   # the characters in this file are characters, not bytes
     use Future::AsyncAwait;
     use Future::IO;
     use PAGI::Response::Stream;
 
-    my $app = async sub ($scope, $receive, $send) {
-        die "unsupported scope type: $scope->{type}\n" unless $scope->{type} eq 'http';
-        my $response = PAGI::Response::Stream->new(
-            content_type => 'text/plain; charset=utf-8',
-            body         => async sub ($writer) {
-                for my $n (1 .. 3) {
-                    await $writer->write_text("Line $n of 3 ✔\n");   # characters, as UTF-8
-                    await Future::IO->sleep(1);
-                }
-            },    # returning ends the stream
-        );
-        await $response->call($scope, $receive, $send);
-    };
+    my $app = PAGI::Response::Stream->new(
+        content_type => 'text/plain; charset=utf-8',
+        body         => async sub ($writer) {
+            for my $n (1 .. 3) {
+                await $writer->write_text("Line $n of 3 ✔\n");
+                await Future::IO->sleep(1);
+            }
+        },
+    );
 
     $app;
+
+A stream body is a producer object with a C<produce($writer)> method.
+For a simple stream like the one above, you can pass a subref as C<body>.
+Stream wraps it in a producer whose C<produce> method calls the subref
+with the writer.
+
+Here the producer owns a feed subscription. Passing the object as C<body>
+lets it supply its own C<close($outcome)> method to unsubscribe, even if
+the client disconnects before C<produce> starts.
+
+    package Feed::Follower {
+        use v5.40;
+        use Future::AsyncAwait;
+
+        sub new ($class, $feed) {
+            return bless { feed => $feed, subscription => $feed->subscribe }, $class;
+        }
+
+        async sub produce ($self, $writer) {
+            while (defined(my $message = await $self->{subscription}->next)) {
+                await $writer->write_text("$message\n");
+            }
+        }
+
+        sub close ($self, $outcome) {
+            $self->{feed}->unsubscribe($self->{subscription});
+            return;
+        }
+    }
+
+    sub follow_feed ($feed) {
+        return PAGI::Response::Stream->new(
+            content_type => 'text/plain; charset=utf-8',
+            body         => Feed::Follower->new($feed),
+        );
+    }
 
 =head1 DESCRIPTION
 
@@ -145,9 +141,8 @@ A L<PAGI::Response> whose body is sent a chunk at a time, as it's made:
 for a response whose length isn't known before it starts, or that never
 ends by itself (a feed). Like Starlette's C<StreamingResponse>.
 
-The body comes one of two ways (L</PULL OR PUSH>): a B<source>, an object
-the stream asks for each next chunk, or B<code>, an async sub given a
-L<PAGI::Response::Writer> that writes the chunks itself.
+The body is a producer. A callback or an object's C<produce> method gets
+a L<PAGI::Response::Writer> and writes the chunks.
 
 C<call> runs the body until it returns, and returning ends the stream: the
 last body event goes, then the trailers if you declared them. The start goes
@@ -167,6 +162,71 @@ F<examples/response/stream.pl> serves each of these: lines as they're made,
 a file relayed with its digest and length as trailers, NDJSON, and a feed
 that runs until the client leaves, or is given up on.
 
+=head1 PRODUCER INTERFACE
+
+When you pass a subref as C<body>, Stream wraps it in a producer object
+that calls the subref with the writer.
+
+Any Perl object can serve as a producer if it implements the required
+C<produce($writer)> method to write the body. It can also implement
+the optional C<close($outcome)> method to clean up when the stream ends.
+
+=head2 produce($writer) (required)
+
+The stream gives the producer a fresh L<PAGI::Response::Writer> for
+each request. Write through it and return a L<Future> that completes
+when all the writes are done. The usual way to do that is with
+C<async sub produce>, which returns the Future for you. Here a log
+reader supplies lines as they arrive and gives C<undef> at end of input.
+
+    async sub produce ($self, $writer) {
+        while (defined(my $line = await $self->{log}->next_line)) {
+            await $writer->write_text($line);
+        }
+        return;
+    }
+
+Awaiting each write lets the server set the pace. To finish early, return
+from the async method. The writer sends the final body event and any
+declared trailers when the Future succeeds and the connection is still
+open. A failed Future or an exception fails the request. If the client
+disconnects while C<produce> is running, the connection cancels its Future.
+
+=head2 close($outcome) (optional)
+
+Use C<close> to release a resource the producer owns. The writer calls
+it once per stream, before other C<on_close> callbacks, even if the
+client disconnected before C<produce> could start. C<$outcome> is
+C<finished>, C<disconnected>, or C<failed> (see L</HOW A STREAM ENDS>).
+Cleanup can return immediately or return a Future that the writer awaits.
+A cleanup error produces a warning and the remaining callbacks still run.
+For cancellation of the request Future itself, see L</TIMING OUT A STREAM>.
+
+=head2 When cleanup starts
+
+The writer takes responsibility for cleanup when C<run_body> receives
+the producer. If the client has already disconnected at that point, the
+writer skips C<produce> and still calls C<close('disconnected')>.
+
+A conditional response can take a different path. If C<start> sets a
+304 status and returns C<undef>, the response sends the 304 without
+creating a writer. Neither C<produce> nor C<close> runs. When possible,
+open the cursor inside C<produce> so a cache hit opens nothing. If a
+framework opens a cursor before choosing the response, it owns cleanup
+on any path that bypasses the writer.
+
+=for maintainers
+Deferred ownership question (2026-12-05). A conditional NDJSON response
+with an already-open cursor reproduced this boundary: zero reads and zero
+closes on a 304, including when sending the 304 failed. Revisit request-wide
+cleanup if a framework has a concrete use case for resources acquired before
+response selection. The frequency of this pattern in applications is unknown.
+
+A producer that already holds an open cursor or subscription belongs to
+one request. For a reusable response, open the resource inside C<produce>
+and register its cleanup with L<PAGI::Response::Writer/on_close> before
+the first await.
+
 =head1 CONSTRUCTOR ARGUMENTS
 
 As L<PAGI::Response>'s, with these differences.
@@ -175,25 +235,24 @@ As L<PAGI::Response>'s, with these differences.
 
 =item body
 
-Required, in one of two forms (L</PULL OR PUSH>):
+Required. Pass a producer object or a callback that receives the writer.
+See L</PRODUCER INTERFACE>.
 
-A source: an object with a C<next_chunk> method. The stream calls it for
-each next chunk of bytes, writes the chunk, and waits for the write before
-it asks again; C<undef> ends the stream. C<next_chunk> may return the
-chunk or a Future of it. An object is looked at first, so a blessed code
-reference with a C<next_chunk> is a source.
-
-Or code: an async sub, given the writer. What it returns is ignored, unless
-C<has_trailers> is declared: then it's the trailers.
-
-Anything else dies at C<new>.
+C<< $response->body >> returns the prepared producer object. Construction
+reads no data. See L</PULL OR PUSH> for examples of piping a byte source
+and handing over a producer that owns a cursor.
 
 =item has_trailers
 
-True if trailers follow the body. The start has to say so, so you declare
-it here; the body returns them, as a list of name and value pairs.
-Trailers need the code form: a source has no way to return them, so a
-stream with a source and C<has_trailers> sends an empty list.
+Set this to true to declare trailers when the response starts. In the
+body callback, pass an arrayref of name/value pairs to
+L<PAGI::Response::Writer/set_trailers>. Declaring trailers without setting
+any sends an empty list.
+
+The stream sends trailers after the body returns successfully and the final
+body event has been sent. If the body dies or that final body send fails,
+the stream skips the trailers. Even after a successful return, the client
+can disconnect before it receives them.
 
 Trailers carry what's only known once the body has been sent, such as a
 checksum of it, or its length. A digest goes in C<Content-Digest>
@@ -212,16 +271,15 @@ field of your own, because Content-Length can't be a trailer (RFC 9110,
                 $length += length $chunk;
                 await $writer->write($chunk);
             }
-            return [
+            $writer->set_trailers([
                 ['content-digest', 'sha-256=:' . $sha->b64digest . '=:'],
                 ['x-body-length',  $length],
-            ];
+            ]);
         },
     );
 
-To end early, return early, with the trailers you want sent then. A body
-that returns none sends an empty list. On a 204 or 304 the server drops
-them, as it drops the body.
+To end early, set any trailers you want to send and return. On a 204 or
+304 the server drops them, as it drops the body.
 
 =item headers
 
@@ -251,7 +309,9 @@ L</TIMING OUT A STREAM>.
 
 The class of the writer the body is given: L<PAGI::Response::Writer> here.
 A subclass of Stream names a subclass of the writer to change how writing
-works; see L</SUBCLASSING>.
+works. Stream calls L<PAGI::Response::Writer/new> once per request,
+then calls L<PAGI::Response::Writer/run_body> with the prepared body.
+See L</SUBCLASSING>.
 
 =head2 format_item
 
@@ -260,18 +320,14 @@ works; see L</SUBCLASSING>.
 The bytes L<PAGI::Response::Writer/write_item> writes for an item: here,
 the item as it is. A format overrides it; see L</SUBCLASSING>.
 
-=head2 stream_body
-
-    my $body = $response->stream_body;
-
-What a request streams: here, C<body>, as it was built. C<start> asks for
-it once for each request. A format with an argument of its own for its
-content overrides it to make what it kept as the body into what a stream
-takes; see L</SUBCLASSING>.
-
 =head2 prepare_body
 
-C<body>, checked to be a source or code.
+Returns the object that will produce the stream. A subclass can return any
+object implementing the L</PRODUCER INTERFACE>.
+
+For a callback, L<PAGI::Response::Stream::Producer> supplies the object.
+A subclass can prepare an array or an item cursor with
+L<PAGI::Response::Stream::Producer/from_items>.
 
 =head2 prepare_has_trailers
 
@@ -283,25 +339,35 @@ C<prepare_*> step (L<PAGI::Response/prepare>).
 
 =head2 prepare_headers
 
-L<PAGI::Response>'s, without the derived Content-Length, unless
-C<prepare_body> returned bytes in hand.
+Uses L<PAGI::Response>'s headers and preserves an explicit Content-Length.
+The stream supplies no calculated length.
 
 =head1 PULL OR PUSH
 
-A source is the first choice for anything that isn't trivial. It is an
-object that produces chunks: it has its own arguments and its own state, it
-can be tested without a response, and a framework can hand one over as the
-body with no Stream subclass. The stream does the writing, at the pace the
-client reads:
+For a byte source opened per request, see L</Pipe a byte source>.
+
+If a framework hands you an already-open cursor, put it in a producer
+object. Here each row is formatted by L<Text::CSV> and written as UTF-8.
+The writer can close the cursor even when C<produce> is skipped:
 
     package ReportRows {
         use v5.40;
+        use Encode ();
         use Future::AsyncAwait;
-        sub new ($class, %args) { bless {%args}, $class }
-        async sub next_chunk ($self) {
-            my $row = await $self->{cursor}->next_row // return undef;    # undef: no more
-            return Encode::encode('UTF-8', join(',', @$row) . "\r\n");   # bytes
+        use Text::CSV ();
+
+        sub new ($class, %args) { return bless { cursor => $args{cursor} }, $class }
+
+        async sub produce ($self, $writer) {
+            my $csv = Text::CSV->new({ binary => 1, auto_diag => 2, eol => "\r\n" });
+            while (defined(my $row = await $self->{cursor}->next_row)) {
+                $csv->combine(@$row);
+                await $writer->write(Encode::encode('UTF-8', $csv->string));
+            }
+            return;
         }
+
+        sub close ($self, $outcome) { return $self->{cursor}->finish }
     }
 
     PAGI::Response::Stream->new(
@@ -310,40 +376,9 @@ client reads:
         body         => ReportRows->new(cursor => $cursor),
     );
 
-C<next_chunk> returns bytes, or a Future of them (an C<async sub> does);
-C<undef>, or a Future of it, is the end. Empty chunks are skipped. It is
-the same contract as L<PAGI::Response::Writer/pipe_from>, which is what the
-stream uses. A source that dies before its first chunk has sent nothing,
-so the error can still be answered with another response.
-
-A source may have a C<close> method. It is called exactly once when the
-stream ends, for any reason, and told how it ended:
-C<< $source->close($outcome) >>, with C<finished> (the source gave its last
-chunk and the end was sent), C<disconnected> (the client left, or had gone
-before the stream began and the source was never asked) or C<failed>
-(something died). That is where a cursor is finished or a handle closed,
-and a source may ignore the outcome:
-
-        sub close ($self, $outcome) {
-            $outcome eq 'finished' ? $self->{cursor}->commit : $self->{cursor}->rollback;
-        }
-
-It may return a Future, which is waited for; a C<close> that dies is warned
-about, as an C<on_close> callback is. WSGI (PEP 3333), Rack and PSGI call
-an optional C<close> on a response body in the same way, and pass it
-nothing; we pass the outcome, so a source can roll back on a failure.
-
-Code is for control over the writing: text and bytes mixed, items of a
-format (C<write_item>), several sources one after another, a decision
-between writes, trailers, or cleanup of your own with C<on_close>:
-
-    PAGI::Response::Stream->new(body => async sub ($writer) {
-        await $writer->write_text("# report\n");
-        await $writer->pipe_from($rows);
-    });
-
-Either way the body runs the same: it is cancelled when the client leaves,
-and the end is sent when it finishes.
+C<close> receives C<finished>, C<disconnected>, or C<failed>. If it
+returns a Future, the writer waits for cleanup. A response holding an
+open cursor belongs to one request.
 
 =head1 HOW A STREAM ENDS
 
@@ -396,12 +431,138 @@ C<pipe_from> relays the source's chunks as bytes, as given.
 
 Stream adds no charset to the type, as L<PAGI::Response::Text> does: give
 one, C<< content_type => 'text/plain; charset=utf-8' >>.
+For another encoding, see L</Stream text in Windows-1252>.
 
 =back
 
 Text from the request, a query string say, arrives as bytes: decode it
 before you treat it as characters. F<examples/response/stream.pl> takes a
 message from the query string through to C<write_text>.
+
+=head1 COOKBOOK
+
+=head2 Supply a known Content-Length
+
+If you already know how many bytes a stream will send, pass that count in
+C<headers>. For example, an export might store the encoded byte length
+alongside its records. This helper accepts either an array reference or
+a C<next_item> cursor for that export:
+
+    use v5.40;
+    use PAGI::Response::NDJSON;
+
+    sub export_response ($items, $encoded_bytes) {
+        return PAGI::Response::NDJSON->new(
+            items   => $items,
+            headers => [['Content-Length', $encoded_bytes]],
+        );
+    }
+
+For NDJSON, count the UTF-8 bytes for each encoded JSON value plus its
+trailing newline, including the last one. The count must describe the
+same records and encoding this request will send. When the length is
+unknown, omit the header and let the records stream as they arrive.
+
+=head2 Pipe a byte source
+
+Open the source inside the producer. If the client has already left when
+the request is handled, the report cursor is never opened.
+
+    PAGI::Response::Stream->new(body => async sub ($writer) {
+        my $source = $reports->open_csv_source;
+        await $writer->pipe_from($source);
+    });
+
+The writer calls C<next_chunk> on the source until it returns C<undef>.
+It waits for each write before reading again and calls the source's
+optional C<close> when the stream ends. See L<PAGI::Response::Writer/pipe_from>
+for the source interface and F<examples/response/stream-source.pl> for a
+runnable example.
+
+=head2 Stream text in Windows-1252
+
+C<write_text> always encodes characters as UTF-8. To stream text in
+Windows-1252, use the same charset for the Content-Type header and for
+L<Encode>, then pass the encoded bytes to C<write>.
+
+    use v5.40;
+    use utf8;
+    use Encode ();
+    use Future::AsyncAwait;
+    use PAGI::Response::Stream;
+
+    my $charset = 'windows-1252';
+    my $response = PAGI::Response::Stream->new(
+        content_type => "text/plain; charset=$charset",
+        body => async sub ($writer) {
+            my $line = "Tickets cost €20.\n";
+            await $writer->write(Encode::encode($charset, $line, Encode::FB_CROAK));
+        },
+    );
+
+The client receives C<Content-Type: text/plain; charset=windows-1252>
+and the euro sign as the single byte C<0x80>.
+
+=head2 Clean up after one request
+
+Register an L<PAGI::Response::Writer/on_close> callback when the body
+acquires a resource, before its first C<await>. Here each report occupies
+one active slot. The hook releases the slot on all three outcomes and
+counts a completed report only after the final send succeeds.
+
+    use v5.40;
+    use Future::AsyncAwait;
+    use PAGI::Response::Stream;
+
+    my ($active, $completed) = (0, 0);
+    my $response = PAGI::Response::Stream->new(
+        body => async sub ($writer) {
+            ++$active;
+            $writer->on_close(sub ($writer) {
+                --$active;
+                ++$completed if $writer->outcome eq 'finished';
+                return;
+            });
+
+            for my $row (1 .. 3) {
+                await $writer->write_text("Row $row\n");
+            }
+        },
+    );
+
+A client can leave during the final send, after the producer returns.
+See L</HOW A STREAM ENDS> for the outcomes and L</TIMING OUT A STREAM>
+for how to trigger cleanup on an application timeout.
+
+=head2 Log disconnects for a stream subclass
+
+To apply the same close behavior to every request served by your stream
+class, select a writer with L</writer_class>. Register the callback in
+L<PAGI::Response::Writer/run_body> before delegating to the parent. That
+also catches a client that left before the producer could start.
+
+    package Reports::Writer {
+        use v5.40;
+        use parent 'PAGI::Response::Writer';
+
+        sub run_body ($self, $body) {
+            $self->on_close(sub ($writer) {
+                return unless $writer->outcome eq 'disconnected';
+                my $reason = $writer->connection->disconnect_reason;
+                warn "Report stream disconnected: $reason\n";
+                return;
+            });
+            return $self->SUPER::run_body($body);
+        }
+    }
+
+    package Reports::Stream {
+        use parent 'PAGI::Response::Stream';
+        sub writer_class { 'Reports::Writer' }
+    }
+
+The writer runs the producer's optional C<close> first, then the callback
+above and any C<on_close> callbacks registered inside C<produce>.
 
 =head1 TIMING OUT A STREAM
 
@@ -455,108 +616,99 @@ That suits a body that makes its data. A source that pushes data on its own
 schedule, readings from a sensor say, can't wait: the readings keep coming,
 and one the client is too slow for is better skipped than queued.
 
-For that the body asks the server how much it's holding, through the
-scope's C<pagi.transport>, which the body closes over: the writer doesn't
-carry it.
+The request handler passes its scope and a sensor subscription to
+C<sensor_response>. The subscription's C<next> method returns a Future
+that yields the next reading, or C<undef> when the feed ends. The body
+checks the transport from the scope before writing each reading.
 
-    my $transport = $scope->{'pagi.transport'};    # absent on some servers
-    my $response = PAGI::Response::Stream->new(
-        content_type => 'text/plain; charset=utf-8',
-        body         => async sub ($writer) {
-            while (defined(my $reading = await $sensor->next)) {
-                # Skip a reading while the client is behind.
-                next if $transport && $transport->buffered_amount > 32_768;
-                await $writer->write_text("$reading\n");
-            }
-        },
-    );
+    use v5.40;
+    use Future::AsyncAwait;
+    use PAGI::Response::Stream;
 
-Use C<buffered_amount>, which every server that offers C<pagi.transport>
-must have, rather than its C<on_drain> and C<on_high_water> callbacks,
-which a server may fire differently or not at all (L<PAGI::Spec::Www>,
-C<pagi.transport>).
+    sub sensor_response ($scope, $sensor) {
+        my $transport = $scope->{'pagi.transport'};    # absent on some servers
+        return PAGI::Response::Stream->new(
+            content_type => 'text/plain; charset=utf-8',
+            body         => async sub ($writer) {
+                while (defined(my $reading = await $sensor->next)) {
+                    # Skip a reading while the client is behind.
+                    next if $transport && $transport->buffered_amount > 32_768;
+                    await $writer->write_text("$reading\n");
+                }
+            },
+        );
+    }
+
+For a CPAN module intended to work across servers, allow for
+C<pagi.transport> to be absent. When the handle is present, every server
+must provide C<buffered_amount>. That makes it a portable way to decide
+whether to skip the current reading.
+
+When your server supports watermark callbacks and the sensor subscription
+can pause and resume delivery, use this C<body> in C<sensor_response>:
+
+    body => async sub ($writer) {
+        $transport->on_high_water(sub { $sensor->pause });
+        $transport->on_drain(sub { $sensor->resume });
+
+        while (defined(my $reading = await $sensor->next)) {
+            await $writer->write_text("$reading\n");
+        }
+    },
+
+The server pauses the subscription when backpressure engages and resumes
+it when the buffer drains below the low watermark. See
+L<PAGI::Spec::Www/Transport Flow Control>.
 
 =head1 SUBCLASSING
 
 A format whose body is a run of items overrides C<format_item>, and the body
 writes items. L<PAGI::Response::NDJSON> is one, shipped; here is another, rows
-of CSV:
+of CSV. L<Text::CSV> quotes the fields and terminates each record. Each
+call to C<format_item> encodes one record for the writer.
+
+    use v5.40;
+    use Future::AsyncAwait;
 
     package CSV::Rows {
-        use v5.40;
         use parent 'PAGI::Response::Stream';
         use Encode ();
+        use Text::CSV ();
 
         sub default_content_type { 'text/csv; charset=utf-8' }
 
         sub format_item ($self, $row) {
-            return Encode::encode('UTF-8', join(',', @$row) . "\r\n");
+            my $csv = $self->{csv} //= Text::CSV->new({ binary => 1, auto_diag => 2, eol => "\r\n" });
+            $csv->combine(@$row);
+            return Encode::encode('UTF-8', $csv->string);
         }
     }
 
     my $response = CSV::Rows->new(body => async sub ($writer) {
-        for my $id (1 .. 3) { await $writer->write_item([$id, "row $id"]) }
+        await $writer->write_item(['id', 'name']);
+        await $writer->write_item([1, 'Lovelace, Ada']);  # 1,"Lovelace, Ada"
     });
 
-Stream knows one kind of source, an object with C<next_chunk>, and a
-format doesn't teach it another. A format with an argument of its own for
-its content makes that argument into what a stream takes, and everything
-after is Stream's. For a source of items there is
-L<PAGI::Response::Stream::Items>, which makes one into a source of chunks,
-given the code that formats an item.
+To accept rows through a C<rows> argument, add this to C<CSV::Rows>.
+L<PAGI::Response::Stream::Producer/from_items> prepares a producer that sends
+each row through C<write_item>, using the same C<format_item> as above.
 
-The way to do it: keep the item source as the body (C<prepare_body>), note
-that it came by your argument (C<prepare>), and wrap it for each request in
-C<stream_body>, formatting through the response's own C<format_item>. With
-this added to the class above, C<rows> may be an object with C<next_item>:
-
-        use Carp ();
-        use Scalar::Util ();
-        use PAGI::Response::Stream::Items;
-
-        sub prepare ($self, $args) {
-            $self->{from_rows} = exists $args->{rows} ? 1 : 0;
-            return $self->SUPER::prepare($args);
-        }
+        use PAGI::Response::Stream::Producer ();
 
         sub prepare_body ($self, $args) {
             return $self->SUPER::prepare_body($args) unless exists $args->{rows};
-            Carp::croak('rows must be a source: an object with a next_item method')
-                unless Scalar::Util::blessed($args->{rows}) && $args->{rows}->can('next_item');
-            return $args->{rows};
+            return PAGI::Response::Stream::Producer->from_items($args->{rows});
         }
 
-        sub stream_body ($self) {
-            my $body = $self->SUPER::stream_body;
-            return $body unless $self->{from_rows};
-            return PAGI::Response::Stream::Items->new(source => $body, format => sub ($row) { $self->format_item($row) });
-        }
+    my $response = CSV::Rows->new(
+        rows     => [['id', 'name'], [1, 'Lovelace, Ada']],
+        filename => 'orders.csv',
+    );
 
-    my $response = CSV::Rows->new(rows => Orders->new(cursor => $cursor), filename => 'orders.csv');
-
-Each row the source gives is formatted and sent; its optional C<close> is
-called once when the stream ends, with the outcome, as any source's is
-(L</PULL OR PUSH>). Since the rows go through C<format_item>, a subclass
-that overrides it changes what C<< rows => $source >> sends and what
-C<write_item> in a C<body> sends, alike. L<PAGI::Response::NDJSON> is built
-this way for C<items>.
-
-C<stream_body> goes by which argument the source came as, not by what
-methods it has: an object with both C<next_item> and C<next_chunk>, given
-as C<body>, is a source of chunks. C<body> is still Stream's, code or a
-source of chunks: a subclass adds to what its parent takes, and refuses
-none of it. This class doesn't check that only one of C<rows> and C<body>
-was given: C<rows> is used. L<PAGI::Response::NDJSON> does check, for
-C<items>.
-
-Don't convert in C<prepare> with a closure over the response: the response
-holds its body, so that is a cycle. Convert in C<stream_body>, where the
-adapter lasts only as long as the request.
-
-A format whose content can also be all in hand returns it, as bytes, from
-C<prepare_body>: such a response isn't streamed, but sent whole, with its
-Content-Length, as a L<PAGI::Response> sends its body.
-L<PAGI::Response::NDJSON> does this for an array of items.
+You can also pass a cursor that implements C<next_item> as C<rows>. For a
+cursor with its own protocol, such as C<next_row>, see the producer in
+L</PULL OR PUSH>. L<PAGI::Response::NDJSON> uses C<from_items> for its
+C<items> argument.
 
 To change how the body writes, name a writer of your own with
 C<writer_class>. Say you want the body to learn the client has gone from
@@ -589,6 +741,6 @@ kept and awaited together; see L<PAGI::Response::Writer/DESCRIPTION>.
 
 =head1 SEE ALSO
 
-L<PAGI::Response::Writer>, L<PAGI::Response::Stream::Items>, L<PAGI::Response>
+L<PAGI::Response::Writer>, L<PAGI::Response::Stream::Producer>, L<PAGI::Response>
 
 =cut
