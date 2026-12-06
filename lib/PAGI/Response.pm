@@ -225,7 +225,11 @@ async sub call {
             my ($event) = @_;
             return $send->($event) if $started && $started->is_done;
             $started //= $self->send_start($send, $head);
-            return $send->($event) if $started->is_done;  # The first start send can succeed immediately.
+            # Speed, not behaviour: when the start's send is already done,
+            # as it usually is, send this event directly rather than
+            # through $after_start, saving an async call and a Future per
+            # response. $after_start would send it at once anyway.
+            return $send->($event) if $started->is_done;
             return $after_start->($event);
         });
         return if $started;
