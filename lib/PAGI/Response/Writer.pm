@@ -254,6 +254,9 @@ the writer should register the source's cleanup.
 
     await $writer->pipe_from($source);
 
+Use C<pipe_from> when the writer should close the source at stream end.
+If your producer already closes the source, drain it with L</write_chunks>.
+
 Writes each chunk a source gives, until it gives C<undef>. The source is any
 object with C<next_chunk>, returning bytes or a Future of them; each chunk
 is written, and waited for, before the next is asked for. Empty chunks are
@@ -270,9 +273,6 @@ return a Future, which is waited for. A source without one is left alone.
 
 Piping the same object several times registers one close per request.
 This also applies when a producer calls C<< $writer->pipe_from($self) >>.
-If the producer's C<close> releases a separate cursor it owns, drain that
-cursor with L</write_chunks>. With C<pipe_from>, the writer takes
-responsibility for closing the source.
 
 WSGI (PEP 3333), Rack and PSGI give a response body the same optional
 C<close>, and pass it nothing; we pass the outcome.
