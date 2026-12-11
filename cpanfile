@@ -7,8 +7,16 @@ requires 'perl', '5.024';  # see "Perl version support" in PAGI
 # PAGI::App: the constructor, accessors with defaults, BUILD
 requires 'Class::Tiny', '1.008';
 
+# PAGI::Middleware::RequestId: random bytes for generated IDs
+requires 'Crypt::URandom', '0.36';
+
 # PAGI::HTTPConnection: query parameters in received order
 requires 'Hash::MultiValue', '0.16';
+# PAGI::HTTPConnection: HTTP and WebSocket URI objects
+requires 'URI', '5.34';
+
+# PAGI::Request::MultipartStream parses form-data incrementally
+requires 'HTTP::MultiPartParser', '0.02';
 
 # Applications are written against Futures, with async/await
 requires 'Future', '0.54';

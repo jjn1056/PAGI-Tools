@@ -3,14 +3,71 @@ package PAGI::Utils;
 use v5.24;
 use warnings;
 use Carp ();
+use Encode ();
+use Exporter 'import';
+use File::Basename ();
+use File::Spec ();
 use overload ();
+use Scalar::Util ();
+
+our @EXPORT_OK = qw(app_home);
 
 # The classes that call these on your behalf, so a croak names your line,
 # not theirs: Carp skips the frames of a package this trusts. Carp's trust
 # runs up @ISA from a subclass, not down, so each calling class is named;
 # add a class here when it calls these (its tests' "at your line" checks
 # fail until it is).
-our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI::Response::Redirect);
+our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI::Response::Redirect
+    PAGI::Middleware PAGI::App::URLMap);
+
+sub _decode_url_component {
+    my ($bytes, $mode) = @_;
+    $bytes //= '';
+    $bytes =~ tr/+/ /;
+    $bytes =~ s/%([0-9a-fA-F]{2})/chr hex $1/eg;
+    return $bytes if $mode eq 'raw';
+    my $flags = $mode eq 'strict' ? Encode::FB_CROAK : Encode::FB_DEFAULT;
+    return Encode::decode('UTF-8', $bytes, $flags);
+}
+
+sub _handle_read_size {
+    my ($size) = @_;
+    return 128 * 1024 unless defined $size;
+    Carp::croak('read_size must be a positive integer')
+        unless $size =~ /\A[0-9]+\z/ && $size > 0;
+    return $size;
+}
+
+sub _read_handle_bytes {
+    my ($fh, $size) = @_;
+    my $pos = tell($fh);
+    die "tell request body: $!" if $pos < 0;
+    seek($fh, 0, 0) or die "rewind request body: $!";
+    my $bytes = '';
+    my $n;
+    while ($n = read($fh, my $chunk, $size)) { $bytes .= $chunk }
+    my $error = $! unless defined $n;
+    seek($fh, $pos, 0) or die "restore request body position: $!";
+    die "read request body: $error" if defined $error;
+    return $bytes;
+}
+
+sub app_home {
+    my ($entry_file) = @_;
+    my $home = $ENV{PAGI_HOME};
+    return File::Spec->rel2abs($home) if defined $home && length $home;
+    return File::Spec->rel2abs(defined $entry_file ? File::Basename::dirname($entry_file) : '.');
+}
+
+sub to_app {
+    my ($value) = @_;
+    return $value if ref $value eq 'CODE';
+    Carp::croak('app must be an application: a code reference or an object with to_app')
+        unless Scalar::Util::blessed($value) && $value->can('to_app');
+    my $app = $value->to_app;
+    Carp::croak(ref($value) . '->to_app must return a code reference') unless ref $app eq 'CODE';
+    return $app;
+}
 
 # A value stringified: a string as it is, an object that overloads
 # stringification as its string, undef as undef. Any other reference
@@ -75,10 +132,30 @@ PAGI::Utils - Small functions the rest of PAGI::Tools shares
 
 =head1 DESCRIPTION
 
-Plain functions, not methods, and nothing is exported: call each by its full
-name.
+Call these functions by their full names. You can also import C<app_home>
+by name.
 
 =head1 FUNCTIONS
+
+=head2 app_home
+
+    use PAGI::Utils qw(app_home);
+    use File::Spec;
+
+    my $home = app_home(__FILE__);
+    my $assets = File::Spec->catdir($home, 'assets');
+
+Returns an absolute directory path. A nonempty C<PAGI_HOME> takes
+precedence. Otherwise C<app_home(__FILE__)> uses the directory containing
+the file you pass, and C<app_home()> uses the current working directory.
+Call it when your app loads so relative paths resolve against the working
+directory at startup. The directory need not exist yet.
+
+=head2 to_app
+
+Returns an application code reference. Accepts a code reference directly,
+or an application object whose C<to_app> returns one. Middleware and
+L<PAGI::App::URLMap> use this when an app is installed.
 
 =head2 stringified
 

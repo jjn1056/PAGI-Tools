@@ -32,10 +32,14 @@ for my $reader (qw(path raw_path request_uri)) {
 }
 
 my $query = q{a=1&b=x:y/z?w;v=(1)!*'+,$@~%2F};
-my $wide = PAGI::HTTPConnection->new(scope => { raw_path => "/caf\xC3\xA9", query_string => "q=\x{263A}" });
-is $wide->request_uri, '/caf%C3%A9?q=%E2%98%BA', 'hand-built Unicode query and raw UTF-8 path encode once';
-is $wide->query_param('q'), "\x{263A}", 'decoded reader agrees';
-is $wide->query_param('q', raw => 1), "\xE2\x98\xBA", 'raw reader gets UTF-8 bytes';
+for my $field (qw(raw_path query_string)) {
+    like dies { PAGI::HTTPConnection->new(scope => { $field => "\xE9\x{263A}" }) },
+        qr/$field.*bytes/, "wide character in $field is rejected";
+}
+my $wire = PAGI::HTTPConnection->new(scope => { raw_path => "/caf\xC3\xA9", query_string => 'q=%E2%98%BA' });
+is $wire->request_uri, '/caf%C3%A9?q=%E2%98%BA', 'raw path bytes and percent-encoded query escape once';
+is $wire->query_param('q'), "\x{263A}", 'decoded reader agrees';
+is $wire->query_param('q', raw => 1), "\xE2\x98\xBA", 'raw reader gets UTF-8 bytes';
 for my $type (qw(http websocket sse)) {
     my $mounted = PAGI::HTTPConnection->new(scope => {
         type => $type, root_path => "/caf\x{e9}", path => '/users', query_string => $query,
@@ -49,6 +53,7 @@ subtest 'mounted example' => sub {
     my $app = do './examples/app/connection-paths.pl' or die $@ || $!;
     my $client = PAGI::Test::Client->new(app => $app, root_path => '/shop');
     is $client->get('/shop/orders/a%2Fb?view=short')->json, {
+        scheme => 'http', server => ['testserver', 80], root_path => '/shop',
         path => '/orders/a/b', raw_path => '/shop/orders/a%2Fb',
         request_uri => '/shop/orders/a%2Fb?view=short',
     }, 'handler can read both the routed path and original target';

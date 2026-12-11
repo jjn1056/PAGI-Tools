@@ -4,9 +4,12 @@ use v5.24;
 use warnings;
 use Carp ();
 use Class::Tiny;
-use Encode ();
+use PAGI::Utils ();
 use Hash::MultiValue ();
 use PAGI::Headers ();
+use PAGI::State ();
+use URI 5.34 ();
+use URI::Escape ();
 
 sub BUILD {
     my ($self, $args) = @_;
@@ -14,8 +17,14 @@ sub BUILD {
 }
 
 sub scope   { return $_[0]{scope} }
+sub state   { return $_[0]{_state} //= PAGI::State->new(source => $_[0]) }
 sub connection { return $_[0]->scope->{'pagi.connection'} }
 sub transport  { return $_[0]->scope->{'pagi.transport'} }
+sub client       { return $_[0]->scope->{client} }
+sub server       { return $_[0]{server} }
+sub scheme       { return $_[0]{scheme} }
+sub root_path    { return $_[0]{root_path} }
+sub http_version { return $_[0]->scope->{http_version} // '1.1' }
 
 sub headers { return $_[0]{headers} }
 sub cookies { return $_[0]{cookies} }
@@ -30,31 +39,48 @@ sub path         { return $_[0]{path}        // Carp::croak('this scope has no p
 sub raw_path     { return $_[0]{raw_path}    // Carp::croak('this scope has no path') }
 sub request_uri  { return $_[0]{request_uri} // Carp::croak('this scope has no path') }
 
-sub path_params {
-    my ($self, %opts) = @_;
-    my $strict = delete $opts{strict};
-    Carp::croak('Unknown options to path_params: ' . join(', ', sort keys %opts)) if %opts;
-
-    my $params = $self->scope->{path_params};
-    Carp::croak('path_params not set in scope (no router configured?). Pass strict => 0 to allow this.')
-        if $strict && !defined $params;
-    return $params // {};
+sub uri {
+    my ($self) = @_;
+    my $path = $self->raw_path;
+    my $uri = $self->_uri_origin;
+    $uri->path($path);
+    my $query = $self->query_string;
+    $uri->query($query) if length $query;
+    return $uri;
 }
 
-sub _default_path_param_strict_opt { return 1 }
+sub base_uri {
+    my ($self) = @_;
+    my $uri = $self->_uri_origin;
+    $uri->path(_encode_path($self->root_path . '/'));
+    return $uri;
+}
+
+sub _uri_origin {
+    my ($self) = @_;
+    my $uri = URI->new($self->scheme . ':');
+    my @hosts = @{ $self->headers->get_all('host') };
+    Carp::croak('Multiple Host fields cannot supply a URI authority') if @hosts > 1;
+    if (length $hosts[0]) {
+        Carp::croak('Host cannot contain userinfo') if $hosts[0] =~ /@/;
+        $uri->authority($hosts[0]);
+        return $uri;
+    }
+    my ($host, $port) = @{ $self->server // [] };
+    Carp::croak('No network authority in scope') unless length $host && defined $port;
+    $uri->host($host);
+    $uri->port($port) unless $port == $uri->default_port;
+    return $uri;
+}
+
+sub path_params {
+    my ($self) = @_;
+    return $self->scope->{path_params} // {};
+}
 
 sub path_param {
-    my ($self, $name, %opts) = @_;
-    my $strict = exists $opts{strict} ? delete $opts{strict} : $self->_default_path_param_strict_opt;
-    Carp::croak('Unknown options to path_param: ' . join(', ', sort keys %opts)) if %opts;
-
-    my $params = $self->path_params;
-    if ($strict && !exists $params->{$name}) {
-        my @names = sort keys %$params;
-        Carp::croak("path_param '$name' not found. "
-            . (@names ? 'Available: ' . join(', ', @names) : 'No path params set (no router?)'));
-    }
-    return $params->{$name};
+    my ($self, $name) = @_;
+    return $self->path_params->{$name};
 }
 
 sub query_params {
@@ -77,10 +103,17 @@ sub query_param {
 sub prepare {
     my ($self, $args) = @_;
     my $scope = $self->{scope} = $args->{scope} // Carp::croak('scope is required');
-    $self->{query_string} = _uri_bytes($scope->{query_string} // '');
+    $self->{query_string} = $scope->{query_string} // '';
+    utf8::downgrade($self->{query_string}, 1) or Carp::croak('query_string must contain bytes');
     my ($path, $root_path, $raw_path) = @{$scope}{qw(path root_path raw_path)};
+    $self->{root_path} = $root_path // '';
+    $self->{scheme} = $scope->{scheme} // (($scope->{type} // '') eq 'websocket' ? 'ws' : 'http');
+    $self->{server} = [@{ $scope->{server} }] if defined $scope->{server};
     $self->{path} = $path;
-    $self->{raw_path} = $self->prepare_raw_path($path, $root_path, $raw_path);
+    $self->{raw_path} = $self->prepare_raw_path($path, $self->root_path, $raw_path);
+    if (defined $self->{raw_path}) {
+        utf8::downgrade($self->{raw_path}, 1) or Carp::croak('raw_path must contain bytes');
+    }
     $self->{request_uri} = $self->prepare_request_uri($self->{raw_path}, $self->query_string);
     $self->{headers} = $self->prepare_headers($scope->{headers} // []);
     $self->{cookies} = $self->prepare_cookies($self->headers);
@@ -95,32 +128,19 @@ sub prepare_raw_path {
 
     $root_path //= '';
     $root_path =~ s{/+\z}{};
-    my $full_path = $root_path . $path;
-    my $bytes = Encode::encode('UTF-8', $full_path, Encode::FB_CROAK);
-    $bytes =~ s{([^A-Za-z0-9\-._~/])}{sprintf('%%%02X', ord $1)}ge;
-    return $bytes;
+    return _encode_path($root_path . $path);
 }
 
-sub _uri_bytes {
-    my ($value) = @_;
-    return Encode::encode('UTF-8', $value) if utf8::is_utf8($value) && $value =~ /[^\x00-\xFF]/;
-    return $value;
-}
-
-sub _escape_unsafe_bytes {
-    my $value = _uri_bytes($_[0]);
-    $value =~ s{([^A-Za-z0-9\-._~!\$&'()*+,;=:\@/?%])}{sprintf('%%%02X', ord $1)}ge;
-    return $value;
-}
+sub _encode_path { return URI::Escape::uri_escape_utf8($_[0], '^A-Za-z0-9._~/-') }
 
 sub prepare_request_uri {
     my ($self, $raw_path, $query) = @_;
     return undef unless defined $raw_path;
-    my $target = _escape_unsafe_bytes($raw_path);
-    $target =~ s{\?}{%3F}g;
-    $target =~ s{\A/{2,}}{/};
-    $target .= '?' . _escape_unsafe_bytes($query) if length $query;
-    return $target;
+    $raw_path =~ s{\A/{2,}}{/};
+    my $target = URI->new('');
+    $target->path($raw_path);
+    $target->query($query) if length $query;
+    return $target->as_string;
 }
 
 sub prepare_headers {
@@ -148,17 +168,12 @@ sub prepare_cookies {
 
 sub prepare_query_params {
     my ($self, $query, %opts) = @_;
-    my $flags = ($opts{strict} ? Encode::FB_CROAK : Encode::FB_DEFAULT) | Encode::LEAVE_SRC;
+    my $mode = $opts{raw} ? 'raw' : $opts{strict} ? 'strict' : 'text';
     my @pairs;
     for my $part (split /[&;]/, $query) {
         next unless length $part;
         my ($key, $value) = split /=/, $part, 2;
-        for my $component ($key, $value) {
-            $component //= '';
-            $component =~ tr/+/ /;
-            $component =~ s/%([0-9a-fA-F]{2})/chr hex $1/eg;
-            push @pairs, $opts{raw} ? $component : Encode::decode('UTF-8', $component, $flags);
-        }
+        push @pairs, map { PAGI::Utils::_decode_url_component($_, $mode) } ($key, $value);
     }
     return Hash::MultiValue->new(@pairs);
 }
@@ -202,6 +217,14 @@ constructor and can declare additional named arguments.
 
 Returns the original PAGI scope hash reference.
 
+=head2 state
+
+    my ($pool, $queue) = $conn->state->get_many(qw(db queue));
+
+Returns a read-only L<PAGI::State> view of this scope's application state.
+The connection creates the reader on first access. A request can use the
+shared resources installed at lifespan startup.
+
 =head2 connection
 
 Returns the server's C<pagi.connection> object for this request. For
@@ -219,6 +242,33 @@ to be written to the client:
 
 See L<PAGI::Spec::Www/Transport Flow Control>.
 
+=head2 client
+
+Returns the server's C<[host, port]> arrayref for the remote peer, or
+C<undef> when the server omitted the endpoint.
+
+=head2 server
+
+Returns the local endpoint captured from the scope: C<[host, port]> for
+a network listener, C<[path, undef]> for a Unix socket, or C<undef> when
+omitted. The URI readers use the network endpoint as their Host fallback.
+
+=head2 scheme
+
+Returns the request scheme. The default is C<http> for HTTP and SSE and
+C<ws> for WebSocket. Both L</uri> and L</base_uri> use this reader.
+
+=head2 root_path
+
+Returns the decoded mount prefix, such as C</shop/reports>, or the empty
+string at the root. L</base_uri> and the L</raw_path> fallback use this
+reader, so a subclass can override the mount in one place.
+
+=head2 http_version
+
+Returns the HTTP version string from the scope, such as C<1.0>, C<1.1> or
+C<2>. The default is C<1.1>.
+
 =head2 path
 
 The decoded path within the application. A request for
@@ -229,6 +279,7 @@ The reader raises C<this scope has no path> if the scope omitted it.
 
 The full path bytes as received, including the mount prefix and the
 original percent escapes. In the example above this is C</shop/orders/a%2Fb>.
+In a hand-built scope, supply decoded text in C<path> or wire bytes in C<raw_path>.
 When the server omits C<raw_path>, preparation joins C<root_path> and
 C<path> and percent-encodes the result as UTF-8. Only a supplied raw path
 can tell you whether the client encoded a slash.
@@ -243,6 +294,33 @@ in the path becomes C<%3F>, and multiple leading slashes become one.
 C<raw_path> and C<request_uri> both raise C<this scope has no path> when
 the scope supplies neither path source.
 
+=head2 uri
+
+    my $next = $conn->uri;
+    $next->query_param(page => 2);
+
+Returns a fresh L<URI> for the absolute request URL. You can edit it or
+stringify it without affecting subsequent calls. The scheme comes from
+the scope and defaults to C<http> for HTTP and SSE, or C<ws> for WebSocket.
+The authority comes from the Host header, falling back to the scope's
+network server address. A Unix socket path alone cannot supply a host.
+
+The URL preserves the full encoded path, including a leading double slash,
+and the original query until you edit it. Use L</query_param> for PAGI's
+decoded request parameters. On the URI object, C<query_param> follows
+L<URI>'s conventions: it returns bytes and its scalar form reads the first
+value of a repeated parameter.
+
+=head2 base_uri
+
+    my $asset = URI->new_abs('assets/report.css', $conn->base_uri);
+
+Returns a fresh L<URI> for the current application's mount, with a trailing
+slash and no query. For a reports app mounted under C</shop/reports>, the
+base is C<https://example.org/shop/reports/> and the example resolves to
+C<https://example.org/shop/reports/assets/report.css>. At the deployment
+root the base path is C</>.
+
 =head2 path_params
 
     my $captures = $conn->path_params;
@@ -250,18 +328,15 @@ the scope supplies neither path source.
 Returns the current route's capture hashref from C<< $scope->{path_params} >>.
 A router can install or replace it after the connection is constructed.
 Each lookup sees the latest match on that scope. Before a router supplies
-captures, the reader returns an empty hashref. Pass C<< strict => 1 >> to
-require the router to have supplied a hashref, even an empty one.
+captures, the reader returns an empty hashref.
 
 =head2 path_param
 
     my $id = $conn->path_param('id');
-    my $tab = $conn->path_param('tab', strict => 0);
+    my $tab = $conn->path_param('tab') // 'summary';
 
-Looks up one name through C<path_params>. By default a missing name raises
-an error listing the available names. With C<< strict => 0 >> a missing
-name returns C<undef>. Values are returned exactly as the router supplied
-them. A framework that stores captures on its own match object can
+Returns the named capture as supplied by the router, or C<undef> when
+the name is absent. A framework that stores captures on its own match object can
 override C<path_params> and inherit this lookup.
 
 =head2 headers
@@ -295,8 +370,10 @@ or C<undef> when the name is absent.
 =head2 query_string
 
 Returns the query bytes captured at construction, or the empty string
-when the request has no query string. If a hand-built scope supplies a
-character outside the byte range, the string is encoded as UTF-8 first.
+when the request has no query string. In a hand-built scope, supply the
+query as it would appear on the wire. For example, C<q=caf%C3%A9> gives
+C<query_param('q')> the decoded value C<"caf\x{e9}">. A character above
+U+00FF in C<query_string> or C<raw_path> raises an error at construction.
 
 =head2 query_params
 
@@ -352,12 +429,6 @@ precedence when both options are set.
 
 =head1 SUBCLASSING
 
-=head2 _default_path_param_strict_opt
-
-Returns the default strictness for C<path_param>. A subclass can return
-C<0> here to make missing named captures optional by default. An explicit
-C<strict> argument takes precedence.
-
 =head2 prepare($args)
 
 C<BUILD> calls C<prepare> once with the constructor arguments as a hashref.
@@ -370,8 +441,9 @@ that argument before calling C<< $self->SUPER::prepare($args) >>.
 
 =head2 prepare_raw_path($path, $root_path, $raw_path)
 
-Receives the three scope values, each possibly C<undef>. Return the full
-encoded path bytes, or C<undef> if there is no path source.
+Receives the scope's path, the value of L</root_path>, and the scope's
+raw path. Either scope path may be C<undef>. Return the full encoded path
+bytes, or C<undef> if there is no path source.
 
 =head2 prepare_request_uri($raw_path, $query_string)
 

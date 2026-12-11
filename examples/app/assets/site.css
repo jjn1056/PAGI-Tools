@@ -1,0 +1,8 @@
+body {
+  margin: 3rem auto;
+  max-width: 42rem;
+  padding: 0 1rem;
+  font: 1rem/1.6 "Source Sans 3", system-ui, sans-serif;
+}
+
+a { color: #145e77; }

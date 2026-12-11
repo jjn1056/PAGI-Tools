@@ -9,6 +9,8 @@ sub new {
     return bless { pairs => \@pairs }, $class;
 }
 
+sub to_pairs { return [map { [@$_] } @{ $_[0]{pairs} }] }
+
 sub get_all {
     my ($self, $name) = @_;
     my $key = $name =~ tr/A-Z/a-z/r;
@@ -19,6 +21,51 @@ sub get_single {
     my ($self, $name) = @_;
     my $values = $self->get_all($name);
     return @$values == 1 ? $values->[0] : undef;
+}
+
+my $token = qr/[!#\$%&'*+.^_`|~0-9A-Za-z-]+/;
+# Quoted text excludes the quote and backslash. Either can appear escaped.
+my $quoted_text = qr/[\t\x20-\x21\x23-\x5b\x5d-\x7e\x80-\xff]/;
+my $quoted_pair = qr/\\[\t\x20-\x7e\x80-\xff]/;
+
+my $media_type = qr{$token/$token};
+
+sub _parse_field {
+    my ($self, $name, $leading) = @_;
+    my $field = $self->get_single($name) // return;
+    return unless $field =~ m{\A[ \t]*($leading)[ \t]*}gc;
+    my $type = $1 =~ tr/A-Z/a-z/r;
+    my %params;
+    while ($field =~ /\G;[ \t]*/gc) {
+        next if $field =~ /\G(?=;|\z)/;
+        return unless $field =~ /\G($token)[ \t]*=[ \t]*/gc;
+        my $name = $1 =~ tr/A-Z/a-z/r;
+        return if exists $params{$name};
+        if ($field =~ /\G($token)[ \t]*/gc) {
+            $params{$name} = $1;
+        } elsif ($field =~ /\G"((?:$quoted_text++|$quoted_pair)*)"[ \t]*/gc) {
+            ($params{$name} = $1) =~ s/\\(.)/$1/gs;
+        } else {
+            return;
+        }
+    }
+    return unless pos($field) == length($field);
+    return ($type, \%params);
+}
+
+sub content_type {
+    my ($type) = $_[0]->_parse_field('content-type', $media_type);
+    return $type;
+}
+
+sub content_type_parameters {
+    my (undef, $parameters) = $_[0]->_parse_field('content-type', $media_type);
+    return $parameters;
+}
+
+sub content_disposition_parameters {
+    my (undef, $parameters) = $_[0]->_parse_field('content-disposition', $token);
+    return $parameters;
 }
 
 1;
@@ -53,6 +100,11 @@ Names match case-insensitively in ASCII. Values are bytes and keep their
 original order within each field name. Changes to the source pairs after
 construction leave the snapshot intact.
 
+=head2 to_pairs
+
+Returns a fresh list of name/value pairs in wire order. Changing the returned
+pairs leaves the headers intact.
+
 =head2 get_all
 
 Returns a fresh arrayref with every value for the given name, or an empty
@@ -64,6 +116,30 @@ including any commas in that value.
 Returns the value when the field occurs exactly once and C<undef> when
 it is absent or repeated. A single empty field returns the empty string.
 Use C<defined> when the distinction matters.
+
+=head2 content_type
+
+    my $type = $headers->content_type;  # e.g. text/html
+
+Returns the lowercase media type. Both Content-Type readers return C<undef>
+if the field is absent, repeated, malformed, or repeats a parameter name.
+
+=head2 content_type_parameters
+
+    my $params = $headers->content_type_parameters;
+    my $charset = defined $params ? $params->{charset} : undef;
+
+Returns a fresh hashref with lowercase parameter names. Values keep their
+case. Quoted values have their surrounding quotes removed and quoted-pair
+escapes decoded. A valid media type without parameters returns an empty
+hashref.
+
+=head2 content_disposition_parameters
+
+Returns the parameters of a single valid Content-Disposition field, using
+the same quoting and duplicate-name rules as L</content_type_parameters>.
+Multipart parts use C<name> and C<filename> from this hash. A missing or
+malformed field returns C<undef>.
 
 =head1 SEE ALSO
 

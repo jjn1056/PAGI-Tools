@@ -2,7 +2,22 @@ use v5.24;
 use warnings;
 use Test2::V0;
 
-use PAGI::Utils;
+use File::Spec;
+use PAGI::Utils qw(app_home);
+
+subtest 'app_home resolves the application directory at call time' => sub {
+    local $ENV{PAGI_HOME};
+    delete $ENV{PAGI_HOME};
+    my $entry = File::Spec->catfile('demo', 'app.pl');
+    is app_home(), File::Spec->rel2abs('.'), 'defaults to the working directory';
+    is app_home($entry), File::Spec->rel2abs('demo'), 'entry file supplies its directory';
+    $ENV{PAGI_HOME} = '';
+    is app_home($entry), File::Spec->rel2abs('demo'), 'empty override is ignored';
+    $ENV{PAGI_HOME} = 'deployment';
+    is app_home($entry), File::Spec->rel2abs('deployment'), 'relative override wins';
+    $ENV{PAGI_HOME} = File::Spec->rel2abs('elsewhere');
+    is PAGI::Utils::app_home(), $ENV{PAGI_HOME}, 'absolute override works without an entry file';
+};
 
 package Local::Name {
     use overload '""' => sub { 'Ada' }, fallback => 1;

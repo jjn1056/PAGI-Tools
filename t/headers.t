@@ -26,4 +26,38 @@ my $values = $headers->get_all('x-tag');
 $values->[1] = 'edited';
 is $headers->get_all('x-tag'), ['first', 'second'], 'source and result edits leave snapshot intact';
 is $headers->get_single('x-same'), undef, 'removing an input pair leaves snapshot intact';
+
+subtest 'Content-Type readers' => sub {
+    my $value = ' Multipart/Form-Data ; Boundary="X;Y"; Note="say \"hi\""; TOKEN=Foo ';
+    my $h = PAGI::Headers->new([['Content-Type', $value]]);
+    is $h->content_type, 'multipart/form-data', 'type and subtype are folded';
+    my $params = $h->content_type_parameters;
+    is $params, {boundary => 'X;Y', note => 'say "hi"', token => 'Foo'};
+    $params->{boundary} = 'edited';
+    is $h->content_type_parameters->{boundary}, 'X;Y', 'callers own the result';
+    is $h->get_single('content-type'), $value, 'raw header remains available';
+
+    $h = PAGI::Headers->new([['content-type', 'application/json']]);
+    is $h->content_type_parameters, {}, 'valid type without parameters';
+    $h = PAGI::Headers->new([['content-type', 'text/plain; ; foo = "";']]);
+    is $h->content_type_parameters, {foo => ''}, 'empty quoted value and empty parameter slots';
+
+    for my $values ([], [''], ['text'], ['text/plain', 'text/plain'],
+        ['text/plain, application/json'], ['text/plain; charset='],
+        ['text/plain; x=1; X=2'], ['text/plain; x="abc'], ['text/plain; x="abc"junk'],
+        ["text/plain; x=\"a\nb\""]) {
+        $h = PAGI::Headers->new([map { ['content-type', $_] } @$values]);
+        is $h->content_type, undef, 'unusable field has no type';
+        is $h->content_type_parameters, undef, 'unusable field has no parameters';
+    }
+};
+subtest 'scope-only Content-Type example' => sub {
+    skip_all 'examples use Perl 5.40' if $] < 5.040;
+    require PAGI::Test::Client;
+    my $app = do './examples/app/connection-content-type.pl' or die $@ || $!;
+    my $client = PAGI::Test::Client->new(app => $app);
+    my $reply = $client->get('/', headers => [['Content-Type', 'Text/Plain; Charset=UTF-8']]);
+    is $reply->json, {type => 'text/plain', parameters => {charset => 'UTF-8'}};
+    is $client->get('/')->json, {type => undef, parameters => undef};
+};
 done_testing;

@@ -1,0 +1,127 @@
+=head1 NAME
+
+PAGI::Request::Part - Read one field or file from a multipart form as it arrives
+
+=head1 SYNOPSIS
+
+A form submits a UTF-8 C<title> field and one or more files named C<doc>.
+This handler reads the short title into memory and computes a digest for
+each file as its bytes arrive. Fields and files can arrive in either order.
+
+    use v5.40;
+    use Future::AsyncAwait;
+    use Digest::SHA ();
+    use Encode ();
+    use PAGI::Exception::HTTP ();
+
+    async sub summarize ($req) {
+        my $parts = $req->multipart_stream(max_parts => 8);
+        my ($title, @documents);
+
+        while (my $part = await $parts->next) {
+            my $name = $part->name // '';
+            if ($name eq 'title' && !$part->is_file) {
+                my $bytes = '';
+                while (defined(my $chunk = await $part->next_chunk)) {
+                    PAGI::Exception::HTTP->throw(status_code => 413, client_message => 'Title exceeds 256 bytes')
+                        if $part->size > 256;
+                    $bytes .= $chunk;
+                }
+                $title = Encode::decode('UTF-8', $bytes);
+            } elsif ($name eq 'doc' && $part->is_file) {
+                my $digest = Digest::SHA->new(256);
+                while (defined(my $chunk = await $part->next_chunk)) {
+                    $digest->add($chunk);
+                }
+                push @documents, { bytes => $part->size, sha256 => $digest->hexdigest };
+            }
+        }
+        return { title => $title, documents => \@documents };
+    }
+
+Run the complete app from the distribution root and submit a form with curl.
+
+    pagi-server --app examples/request/multipart-parts.pl --port 5000
+    curl -F title=Notes -F doc=@README.md http://localhost:5000/
+
+=head1 READING A PART
+
+Call C<< await $parts->next >> on a L<PAGI::Request::MultipartStream> to
+get a Part. Its headers are ready to inspect. Its content is a live,
+one-pass reader on the request. Pull bytes with L</next_chunk> and finish
+one operation before starting another.
+
+To skip a part, advance the outer iterator. It drains any unread content,
+including the remainder of a partially read file. Subsequent reads on the
+old Part yield C<undef>. If you need to read a file again later, choose
+L<PAGI::Request/upload> before claiming the request stream. It returns a
+collected L<PAGI::Request::Upload> with a seekable filehandle.
+
+=head1 METHODS
+
+=head2 name
+
+Returns the C<name> parameter from this part's Content-Disposition header.
+For C<< curl -F doc=@README.md >> the name is C<doc>. An explicitly empty
+name is the empty string. A missing name, or a missing, repeated, or malformed
+Content-Disposition, gives C<undef>. Names and filenames are header bytes
+with any surrounding quotes and quoted-pair escapes removed.
+
+=head2 filename
+
+Returns the client-supplied C<filename> parameter, such as C<README.md>.
+An ordinary text field has C<undef> here. A file field can have an empty
+filename. If you save the file, choose the destination path in your application.
+
+=head2 is_file
+
+True when C<filename> is defined, including C<filename="">. Use this to
+distinguish a file from a text field. A zero-byte file is still a file.
+A C<filename*> parameter alone leaves C<filename> undefined.
+
+=head2 headers
+
+Returns the read-only L<PAGI::Headers> for this part. Header names are
+case-insensitive. Use it for the full Content-Type parameters or any
+other part header.
+
+    my $params = $part->headers->content_type_parameters // {};
+    my $charset = $params->{charset};
+
+=head2 content_type
+
+Returns the part's lowercase media type. For
+C<Content-Type: Text/CSV; charset=windows-1252>, this returns C<text/csv>.
+An absent, repeated, or malformed Content-Type gives C<undef>. Reading
+the media type leaves the content bytes untouched.
+
+=head2 next_chunk
+
+    while (defined(my $bytes = await $part->next_chunk)) {
+        $digest->add($bytes);
+    }
+
+Returns a Future for the next nonempty string of raw content bytes. The
+multipart boundaries and headers have already been consumed by the parser.
+Chunk boundaries can fall inside a line or a multibyte character. For a
+small text field, collect the bytes and decode them using the encoding your
+endpoint expects. For an asynchronous destination, await each write before
+pulling another chunk.
+
+C<undef> ends this part. An empty part yields C<undef> on the first pull.
+Use C<defined> in the loop because a chunk containing just C<"0"> is valid.
+Continue the outer iterator until C<< await $parts->next >> yields C<undef>
+to confirm the entire HTTP request completed. A later pull can still report
+a client disconnect or malformed multipart input after an earlier file was
+read successfully. See L<PAGI::Request::MultipartStream/next> for errors
+and the part-count limit.
+
+=head2 size
+
+The number of content bytes returned by this part's C<next_chunk> so far.
+It starts at zero and gives the complete size once you read the part to
+EOF. Bytes drained by advancing the iterator do not increase this count.
+For a streaming size limit, check C<size> after each pull and before
+storing the chunk, as in the title example above.
+
+=cut

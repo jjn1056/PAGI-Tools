@@ -3,14 +3,13 @@ package PAGI::Middleware;
 use v5.24;
 use warnings;
 use parent 'PAGI::App';
-use Carp ();
-use Scalar::Util ();
+use PAGI::Utils ();
 use Class::Tiny qw(app);
 
 # An app given to new is made a code reference, as wrap makes one.
 sub BUILD {
     my ($self, $args) = @_;
-    $self->{app} = _application($args->{app}) if exists $args->{app};
+    $self->{app} = PAGI::Utils::to_app($args->{app}) if exists $args->{app};
     return;
 }
 
@@ -20,16 +19,8 @@ sub BUILD {
 # around exists, and applied later, as a builder does.
 sub wrap {
     my ($self, $app) = @_;
-    $self->app(_application($app));
+    $self->app(PAGI::Utils::to_app($app));
     return $self->to_app;
-}
-
-# The application as a code reference: one already, or an object's to_app.
-sub _application {
-    my ($app) = @_;
-    return $app if ref $app eq 'CODE';
-    return $app->to_app if Scalar::Util::blessed($app) && $app->can('to_app');
-    Carp::croak('app must be an application: a code reference or an object with to_app');
 }
 
 1;

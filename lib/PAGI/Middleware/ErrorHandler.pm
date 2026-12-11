@@ -182,11 +182,13 @@ error naming both, for the server to report:
 
 =head1 WHERE TO WRAP IT
 
-Wrap it closest to your application, with every other middleware outside
-it. Its answer goes out through what it was given to send with, so only the
-layers outside it add to that answer: a CORS header, or a session cookie,
-from a layer inside it never reaches the 404. Starlette puts its
-C<ExceptionMiddleware> in the same place, innermost.
+Wrap the application and any middleware whose errors you want to answer.
+In particular, place ErrorHandler outside L<PAGI::Middleware::BodyLimit>
+to handle a 413 raised before dispatch as well as one raised during a
+read. See L<PAGI::Middleware::BodyLimit/Give both rejection paths the same JSON response>.
+
+Its answer goes out through what it was given to send with, so only the
+layers outside it can add a CORS header or a session cookie to the 413.
 
 =head1 SEE ALSO
 

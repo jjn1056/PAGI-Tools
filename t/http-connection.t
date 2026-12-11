@@ -5,9 +5,12 @@ use PAGI::HTTPConnection;
 
 my $bytes = "\x85\xA0\xC3\xA0\xC9";
 for my $type (qw(http websocket sse)) {
-    my $scope = { type => $type, headers => [['X-Request-ID', $bytes]] };
+    my $peer = ['::1', 4242];
+    my $scope = { type => $type, headers => [['X-Request-ID', $bytes]], client => $peer, http_version => '2' };
     my $conn = PAGI::HTTPConnection->new(scope => $scope);
     is $conn->scope, exact_ref($scope), "$type keeps its own scope";
+    is $conn->client, exact_ref($peer), "$type exposes the peer endpoint";
+    is $conn->http_version, '2', "$type preserves the protocol version";
     push @{ $scope->{headers} }, ['x-request-id', 'later'];
     my $headers = $conn->headers;
     is $headers->get_single('x-request-id'), $bytes, 'snapshot taken during construction';
@@ -20,6 +23,8 @@ for my $type (qw(http websocket sse)) {
 my $scope = { type => 'http' };
 my $conn = PAGI::HTTPConnection->new(scope => $scope);
 is $conn->headers->get_all('absent'), [], 'empty headers';
+is $conn->client, undef, 'no peer supplied';
+is $conn->http_version, '1.1', 'default HTTP version';
 is $scope, { type => 'http' }, 'reading leaves the scope untouched';
 
 subtest 'server handles' => sub {
