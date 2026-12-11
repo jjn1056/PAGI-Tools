@@ -10,17 +10,14 @@ use Scalar::Util ();
 # Built by PAGI::Response::Stream for one request, and given to its body.
 sub new {
     my ($class, %args) = @_;
-    return bless { %args, on_close => [] }, $class;
+    return bless { %args, closeables => [] }, $class;
 }
 
 # Run one request's producer and wait for its sends and cleanup.
 async sub run_body {
     my ($self, $body) = @_;
     # Body cleanup runs first, even when the client left before the first read.
-    if ($body->can('close')) {
-        $self->{closing}{Scalar::Util::refaddr($body)} = 1;
-        unshift @{ $self->{on_close} }, sub { $body->close($_[0]->outcome) };
-    }
+    $self->_closes($body);
     my $connection = $self->connection;
     if (defined $connection->disconnect_reason) {
         await $self->_ended('disconnected');
@@ -94,15 +91,8 @@ sub _closes {
     my $id = Scalar::Util::refaddr($source);
     return if $self->{closing}{$id};
     $self->{closing}{$id} = 1;
-    $self->on_close(sub { $source->close($_[0]->outcome) });
+    push @{ $self->{closeables} }, $source;
     return;
-}
-
-# Cleanup, run once the stream has ended: finished, left, or failed.
-sub on_close {
-    my ($self, $callback) = @_;
-    push @{ $self->{on_close} }, $callback;
-    return $self;
 }
 
 sub head { return $_[0]{head} }
@@ -128,14 +118,13 @@ async sub _finish_response {
     return;
 }
 
-# The stream ended: the outcome is set, then each on_close callback runs,
-# in order, waited for; one that dies is warned about, and the rest run.
+# The body was registered first. Await each close outside run_until_end.
 async sub _ended {
     my ($self, $outcome) = @_;
     $self->{outcome} = $outcome;
-    for my $callback (@{ $self->{on_close} }) {
-        my $ok = eval { await Future->wrap($callback->($self)); 1 };
-        warn "on_close callback died: $@" unless $ok;
+    for my $source (@{ delete $self->{closeables} }) {
+        my $ok = eval { await Future->wrap($source->close($outcome)); 1 };
+        warn ref($source) . " close failed: $@" unless $ok;
     }
     return;
 }
@@ -153,7 +142,6 @@ PAGI::Response::Writer - what a stream's body writes with
 =head1 SYNOPSIS
 
     PAGI::Response::Stream->new(body => async sub ($writer) {
-        $writer->on_close(sub ($writer) { warn 'ended: ', $writer->outcome, "\n" });
         await $writer->write("bytes\n");
         await $writer->write_text("characters, as UTF-8 🌍\n");
         await $writer->pipe_from($source);
@@ -193,7 +181,6 @@ the response start before the first such event.
 
 =head2 run_body
 
-    $writer->on_close($cleanup);
     await $writer->run_body($body);
 
 Call once on a fresh writer with a prepared body object. The writer runs
@@ -203,10 +190,11 @@ the final body event and any declared trailers. If the client has already
 left, the producer is skipped. If it leaves while the producer is running,
 the connection cancels the producer.
 
-The writer records its L</outcome>, calls the body's optional C<close($outcome)>, and
-runs the request's L</on_close> callbacks. The returned Future waits for
-each cleanup Future, including when the producer was skipped. A producer or send failure propagates
-after cleanup. For cancellation of the request Future itself, see
+The writer records its L</outcome> and calls the body's optional C<close($outcome)>,
+even when production was skipped. It then closes sources given to L</pipe_from>
+in registration order. The writer awaits each close before starting the next.
+A cleanup failure produces a warning. Any producer or send error propagates
+after the remaining sources close. For cancellation of the request Future, see
 L<PAGI::Response::Stream/TIMING OUT A STREAM>.
 
 =head1 METHODS
@@ -267,9 +255,7 @@ If the source has a C<close> method, it is called once when the stream
 ends, however it ends, and whether or not the source had given its last
 chunk. It is given the L</outcome>, C<< $source->close($outcome) >>:
 C<finished>, C<disconnected> or C<failed>. A source may ignore it; one
-that needs to can commit on C<finished> and roll back otherwise. It is
-called as an C<on_close> callback is, after the outcome is set, and may
-return a Future, which is waited for. A source without one is left alone.
+that needs to can commit on C<finished> and roll back otherwise. The writer awaits any Future returned by C<close>. A source without one is left alone.
 
 Piping the same object several times registers one close per request.
 This also applies when a producer calls C<< $writer->pipe_from($self) >>.
@@ -290,20 +276,6 @@ trailers if the request declared them. If the body dies or the final body
 send fails, the stream skips the trailers. See
 L<PAGI::Response::Stream/has_trailers>.
 
-=head2 on_close
-
-    $writer->on_close(sub ($writer) { ... });
-
-Cleanup, run once the stream has ended: after the end was sent, after the
-client left, or after the body died. Not if something cancels C<call>'s
-Future: nothing after that point runs. To time a stream out, abort the
-connection instead (L<PAGI::Response::Stream/TIMING OUT A STREAM>).
-Callbacks run in
-the order given, and each may return a Future, which is waited for before
-the next runs. One that dies is warned about, and the rest still run.
-C<call> returns, or dies, after them. Register them before the body's first
-C<await>, so they're in place whatever happens next.
-
 =head2 head
 
     $writer->head->set('x-total-count', $count);
@@ -317,10 +289,9 @@ result, set the headers before returning from the producer.
 
     my $connection = $writer->connection;
 
-The request's C<pagi.connection>
-(L<PAGI::Spec::Www/Connection State>): whether the client is still there,
-and why it left. For a writer of your own, given by
-L<PAGI::Response::Stream/writer_class>, that needs to know.
+The request's C<pagi.connection> (L<PAGI::Spec::Www/Connection State>).
+Use C<on_end> for synchronous observation of transport termination. Put
+resource cleanup that returns a Future in the producer's or source's C<close>.
 
 =head2 outcome
 
@@ -328,7 +299,7 @@ L<PAGI::Response::Stream/writer_class>, that needs to know.
 
 How the stream ended: C<finished>, C<disconnected> or C<failed>
 (L<PAGI::Response::Stream/HOW A STREAM ENDS>). C<undef> while the body
-runs; set before the C<on_close> callbacks run.
+runs. The writer sets it before closing the producer and piped sources.
 
 =head1 SEE ALSO
 

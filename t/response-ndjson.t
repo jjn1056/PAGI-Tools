@@ -49,29 +49,6 @@ subtest 'characters, sent as UTF-8' => sub {
     is $res->content, qq({"city":"Z\xc3\xbcrich"}\n), 'the UTF-8 bytes';
 };
 
-subtest 'an item that is not plain data ends the stream failed' => sub {
-    my $outcome;
-    # stream, not get: get answers any failure before the end with its 500.
-    my $res = PAGI::Test::Client->new(app => PAGI::Response::NDJSON->new(body => async sub {
-        my ($writer) = @_;
-        $writer->on_close(sub { $outcome = $_[0]->outcome });
-        await $writer->write_item({ ok => 1 });
-        await $writer->write_item(Local::Point->new(x => 1, y => 2));
-    }))->stream('/')->response;
-    is $outcome, 'failed', 'an object, even with TO_JSON: outcome failed, not converted';
-    is $res->content, qq({"ok":1}\n), 'the items before it were sent';
-    like $res->exception, qr/\Aencountered object '/, "and the encoder's own error";
-
-    undef $outcome;
-    $res = get(PAGI::Response::NDJSON->new(body => async sub {
-        my ($writer) = @_;
-        $writer->on_close(sub { $outcome = $_[0]->outcome });
-        await $writer->write_item(sub { 'a code reference' });
-    }));
-    is $outcome, 'failed', 'a code reference: outcome failed';
-    ok defined $res->exception, 'and the error reaches the caller';
-};
-
 {
     package Local::FriendlyNDJSON;
     use parent -norequire, 'PAGI::Response::NDJSON';
@@ -112,6 +89,20 @@ subtest 'json_encoder: a subclass picks its settings' => sub {
     use parent -norequire, 'Local::Items';
     sub close { my ($self, @given) = @_; $self->{closed}++; $self->{given} = [@given]; return }
 }
+
+subtest 'an item that is not plain data ends the stream failed' => sub {
+    my $items = Local::ClosingItems->new(items => [{ ok => 1 }, Local::Point->new(x => 1, y => 2)]);
+    # stream, not get: get answers any failure before the end with its 500.
+    my $res = PAGI::Test::Client->new(app => PAGI::Response::NDJSON->new(items => $items))->stream('/')->response;
+    is $items->{given}, ['failed'], 'an object, even with TO_JSON: outcome failed, not converted';
+    is $res->content, qq({"ok":1}\n), 'the items before it were sent';
+    like $res->exception, qr/\Aencountered object '/, "and the encoder's own error";
+
+    $items = Local::ClosingItems->new(items => [sub { 'a code reference' }]);
+    $res = get(PAGI::Response::NDJSON->new(items => $items));
+    is $items->{given}, ['failed'], 'a code reference: outcome failed';
+    ok defined $res->exception, 'and the error reaches the caller';
+};
 
 # Calls a response with a connection still open and a $send that records.
 sub recorded {
@@ -346,6 +337,17 @@ subtest "format_item: the response's own, for every way the items come" => sub {
     Scalar::Util::weaken($left);
     undef $call;
     is $left, undef, 'and one whose client left is freed too';
+};
+
+subtest 'the NDJSON example records the response outcome on encoding failure' => sub {
+    plan skip_all => 'example requires Perl 5.40' if $] < 5.040;
+    my $app = do './examples/response/ndjson.pl' or die $@ || $!;
+    my $client = PAGI::Test::Client->new(app => $app);
+    my $res;
+    my $warnings = warnings { $res = $client->stream('/broken')->response };
+    is $res->content, qq({"ok":1}\n), 'the first row is intact';
+    ok defined $res->exception, 'the invalid second row fails the request';
+    is $warnings, ["broken ended: failed\n"], 'the export logs the outcome once';
 };
 
 done_testing;

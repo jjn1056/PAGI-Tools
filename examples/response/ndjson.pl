@@ -14,16 +14,20 @@ use Future::AsyncAwait;
 use Future::IO;
 use PAGI::Response::NDJSON;
 
-# People, one at a time, as a database cursor would give them.
-package People {
-    sub new ($class) {
-        return bless { rows => [
-            { id => 1, name => 'Zoë',    city => 'Zürich' },
-            { id => 2, name => 'Łukasz', city => 'Kraków' },
-            { id => 3, name => 'João',   city => 'São Paulo' },
-        ] }, $class;
+# A per-request producer logs the outcome once the final send has settled.
+package PeopleExport {
+    use Future::AsyncAwait;
+
+    sub new ($class, %args) { return bless \%args, $class }
+
+    async sub produce ($self, $writer) {
+        for my $row (@{ $self->{rows} }) {
+            await $writer->write_item($row);
+            await Future::IO->sleep($self->{delay}) if $self->{delay};
+        }
     }
-    sub next ($self) { return shift @{ $self->{rows} } }
+
+    sub close ($self, $outcome) { warn "$self->{name} ended: $outcome\n" }
 }
 
 # A format of NDJSON's own: its keys sorted, by giving it an encoder.
@@ -34,14 +38,13 @@ package Sorted::NDJSON {
 }
 
 sub people_from ($class) {
-    return $class->new(body => async sub ($writer) {
-        $writer->on_close(sub ($writer) { warn 'people ended: ', $writer->outcome, "\n" });
-        my $people = People->new;
-        while (defined(my $person = $people->next)) {
-            await $writer->write_item($person);    # one line of JSON
-            await Future::IO->sleep(0.5);
-        }
-    });
+    return $class->new(body => PeopleExport->new(
+        name => 'people', delay => 0.5, rows => [
+            { id => 1, name => 'Zoë',    city => 'Zürich' },
+            { id => 2, name => 'Łukasz', city => 'Kraków' },
+            { id => 3, name => 'João',   city => 'São Paulo' },
+        ],
+    ));
 }
 
 my $app = async sub ($scope, $receive, $send) {
@@ -50,11 +53,9 @@ my $app = async sub ($scope, $receive, $send) {
     my $response =
         $scope->{path} eq '/people' ? people_from('PAGI::Response::NDJSON')
       : $scope->{path} eq '/sorted' ? people_from('Sorted::NDJSON')
-      : $scope->{path} eq '/broken' ? PAGI::Response::NDJSON->new(body => async sub ($writer) {
-            $writer->on_close(sub ($writer) { warn 'broken ended: ', $writer->outcome, "\n" });
-            await $writer->write_item({ ok => 1 });
-            await $writer->write_item({ handler => sub { 1 } });    # JSON can't carry code: the stream fails
-        })
+      : $scope->{path} eq '/broken' ? PAGI::Response::NDJSON->new(body => PeopleExport->new(
+            name => 'broken', rows => [{ ok => 1 }, { handler => sub { 1 } }],   # JSON can't carry code
+        ))
       : PAGI::Response::NDJSON->new(status => 404, body => async sub ($writer) {
             await $writer->write_item({ error => 'not found' });
         });

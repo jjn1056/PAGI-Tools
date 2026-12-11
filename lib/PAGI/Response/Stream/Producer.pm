@@ -85,7 +85,8 @@ it from a response subclass's L<PAGI::Response::Stream/prepare_body>.
 
 The producer interface is duck typed. When writing a producer of your
 own, implement C<produce($writer)> in an ordinary Perl class and add
-C<close($outcome)> if it owns a resource. No inheritance is required.
+C<close($outcome)> if it owns a resource or records the result of the final
+send. No inheritance is required.
 See L<PAGI::Response::Stream/PRODUCER INTERFACE> for the full contract,
 including when the writer calls each method and how cancellation works.
 
@@ -115,7 +116,8 @@ If a conditional response bypasses the writer, the caller retains cleanup
 of an already-open cursor. See L<PAGI::Response::Stream/When cleanup starts>.
 
 A producer holding an open cursor belongs to one request. To reuse a
-response, open a fresh cursor inside the producer callback on each call.
+response with a byte source, open a fresh source inside the producer
+callback and pass it immediately to L<PAGI::Response::Writer/pipe_from>.
 
 =head1 WRITING YOUR OWN PRODUCER
 
@@ -150,6 +152,8 @@ can read the cursor directly and let the NDJSON response encode each order.
 
 C<produce> returns a Future that completes after the last write.
 C<close> releases this request's cursor even if the client disconnects
-before the first read. If C<finish> returns a Future, the writer awaits it.
+before the first read. If C<finish> returns a Future, the writer awaits it
+before closing any piped sources. Explicit cancellation of the response
+Future can interrupt cleanup. See L<PAGI::Response::Stream/TIMING OUT A STREAM>.
 
 =cut

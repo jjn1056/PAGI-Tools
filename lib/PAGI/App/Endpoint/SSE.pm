@@ -1,0 +1,136 @@
+package PAGI::App::Endpoint::SSE;
+
+use v5.24;
+use warnings;
+use parent 'PAGI::App::Endpoint::_Protocol';
+use Future::AsyncAwait;
+use PAGI::SSE ();
+
+sub keepalive_interval { 0 }
+
+sub _new_stream {
+    my ($self, $scope, $receive, $send) = @_;
+    return PAGI::SSE->new(scope => $scope, receive => $receive, send => $send,
+        keepalive_interval => $self->keepalive_interval);
+}
+
+async sub on_connect {
+    my ($self, $sse) = @_;
+    await $sse->start;
+}
+
+sub _disconnect_args {
+    my ($self, $sse) = @_;
+    return ($sse->disconnect_reason, $sse->disconnect_detail);
+}
+
+1;
+
+__END__
+
+=head1 NAME
+
+PAGI::App::Endpoint::SSE - Serve an event stream with connect and disconnect hooks
+
+=head1 SYNOPSIS
+
+    use v5.40;
+    use PAGI::App::URLMap;
+
+    package Presence {
+        use parent 'PAGI::App::Endpoint::SSE';
+        use Class::Tiny { watchers => sub { {} } };
+        use Future;
+        use Future::AsyncAwait;
+        use Scalar::Util qw(refaddr);
+
+        sub keepalive_interval { 20 }
+
+        async sub publish_count ($self) {
+            my @streams = values %{$self->watchers};
+            my @sends = map { $_->try_send_event(event => 'presence', data => scalar @streams) } @streams;
+            await Future->needs_all(@sends);
+        }
+
+        async sub on_connect ($self, $sse) {
+            await $sse->start;
+            return unless $sse->is_started;
+            $self->watchers->{refaddr($sse)} = $sse;
+            await $self->publish_count;
+        }
+
+        async sub on_disconnect ($self, $sse, $reason, $detail) {
+            return unless delete $self->watchers->{refaddr($sse)};
+            await $self->publish_count;
+        }
+    }
+
+    # The count is local to this worker.
+    my $map = PAGI::App::URLMap->new;
+    $map->mount('/presence' => Presence->new);
+    $map->to_app;
+
+Save the application as F<sse.pl> and start it in one terminal.
+
+    pagi-server -Ilib --workers 1 --app sse.pl --port 5000
+
+Connect from another terminal.
+
+    curl -N -H 'Accept: text/event-stream' http://127.0.0.1:5000/presence
+
+Open a second curl connection to see both subscribers receive a presence
+event with data 2. Stop one curl and the remaining subscriber receives 1.
+
+=head1 DESCRIPTION
+
+Mount an instance with C<to_app>. Each request gets its own L<PAGI::SSE>.
+A mounted endpoint can serve several subscribers at once. Keep per-subscriber
+resources keyed by stream on a shared instance. The presence example keeps its count in one server process.
+
+=head1 METHODS
+
+=head2 on_connect($sse)
+
+The default starts the stream. An override gets the unanswered request.
+Call C<< await $sse->start >> before sending events or registering a
+subscription. To refuse the request, return C<< await $sse->decline($response) >>.
+See L<PAGI::SSE/REQUEST AND HANDSHAKE>.
+
+An override must start or decline a live request. Returning from the hook
+with a started stream keeps it open until the client
+leaves. For a finite stream, await the final event and C<< await $sse->close >>
+in the hook. A disconnect interrupts pending setup or production. An
+already-issued start, decline, or close is allowed to settle, including a
+refusal's HTTP response cleanup.
+
+=head2 on_disconnect($sse, $reason, $detail)
+
+After a successful start, dispatch awaits this hook once when the client
+leaves, the endpoint closes the stream, or the handler fails. The default
+is an async no-op. A declined request or failed start has no subscription
+to clean up. Setup that acquires resources before starting owns their cleanup.
+
+The last two arguments come from the connection. A client disconnect can
+supply C<client_closed> and diagnostic detail. Both can be undefined on a
+clean close or when a handler fails while the peer is still connected.
+A handler error propagates after cleanup. If cleanup alone fails, its
+exception propagates. If both fail, dispatch warns about the cleanup error
+and preserves the handler error.
+
+The application Future includes this hook, so graceful shutdown can wait
+for an asynchronous unsubscribe within the server's shutdown deadline.
+Explicit cancellation of the application Future can interrupt the hook.
+
+=head2 keepalive_interval
+
+Seconds between server-generated comments. Override this method to enable
+keepalive for every stream this endpoint starts. The default is zero.
+C<start> awaits the keepalive request after the server accepts the stream,
+including when an override of C<on_connect> supplies custom headers.
+
+=head1 SEE ALSO
+
+L<PAGI::SSE>, L<PAGI::App::Endpoint::HTTP>, L<PAGI::App::Endpoint::WebSocket>.
+F<examples/endpoint/sse.pl> shows two subscribers sharing one endpoint.
+
+=cut

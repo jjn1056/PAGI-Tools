@@ -17,7 +17,7 @@
 #   curl 'http://localhost:5000/publish?Gr%C3%BC%C3%9Fe%20%F0%9F%8C%8D'   # from another terminal: Grüße 🌍
 #   curl -N http://localhost:5000/feed-10s
 #
-# How each stream ended is logged to the server's STDERR. Text goes out as
+# How each feed subscription ended is logged to the server's STDERR. Text goes out as
 # UTF-8: write_text for characters, write for bytes you already have.
 
 use v5.40;
@@ -67,7 +67,7 @@ package Feed {
     sub new ($class) { return bless { subscriptions => {} }, $class }
 
     sub subscribe ($self) {
-        my $subscription = Feed::Subscription->new;
+        my $subscription = Feed::Subscription->new($self);
         $self->{subscriptions}{ Scalar::Util::refaddr($subscription) } = $subscription;
         return $subscription;
     }
@@ -83,12 +83,23 @@ package Feed {
 }
 
 package Feed::Subscription {
-    sub new ($class) { return bless { queue => [], waiting => undef }, $class }
+    use Future::AsyncAwait;
 
-    # The next message: at once if one is queued, else a Future of its own.
-    sub next ($self) {
-        return Future->done(shift @{ $self->{queue} }) if @{ $self->{queue} };
-        return $self->{waiting} = Future->new;
+    sub new ($class, $feed) {
+        # Send the greeting first, including when a message arrives during that write.
+        return bless { feed => $feed, queue => ['Following the feed; publish with /publish?your-message'] }, $class;
+    }
+
+    async sub next_chunk ($self) {
+        my $message = @{ $self->{queue} }
+            ? shift @{ $self->{queue} }
+            : await ($self->{waiting} = Future->new);
+        return Encode::encode('UTF-8', "$message\n", Encode::FB_CROAK);
+    }
+
+    sub close ($self, $outcome) {
+        $self->{feed}->unsubscribe($self);
+        warn "feed ended: $outcome\n";
     }
 
     sub deliver ($self, $message) {
@@ -100,24 +111,13 @@ package Feed::Subscription {
 
 my $feed = Feed->new;
 
-# Following the feed: the loop never ends by itself. When the client
-# leaves, the body is cancelled at its await, and on_close unsubscribes.
+# The writer takes the subscription before reading or sending the greeting.
 sub follow_feed () {
     return PAGI::Response::Stream->new(
         content_type => 'text/plain; charset=utf-8',
         body         => async sub ($writer) {
             my $subscription = $feed->subscribe;
-            $writer->on_close(sub ($writer) {
-                $feed->unsubscribe($subscription);
-                warn 'feed ended: ', $writer->outcome, "\n";
-            });
-
-            # A first line, so the client has the headers before any message.
-            await $writer->write_text("Following the feed; publish with /publish?your-message\n");
-            while (1) {
-                my $message = await $subscription->next;
-                await $writer->write_text("$message\n");    # characters, sent as UTF-8
-            }
+            await $writer->pipe_from($subscription);
         },
     );
 }
@@ -136,7 +136,7 @@ my $app = async sub ($scope, $receive, $send) {
 
     if ($path eq '/feed-10s') {
         # To give up on a stream, end the connection: the body is cancelled
-        # and on_close runs, as when the client leaves.
+        # and the writer closes its subscription, as when the client leaves.
         my $timer = Future::IO->sleep(10)->on_done(sub {
             $scope->{'pagi.connection'}->abort('ten seconds are up');
         });

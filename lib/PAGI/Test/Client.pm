@@ -1383,7 +1383,7 @@ receiving all of it>. Pass the one Request on instead.
     my $res = $client->query($path, json => { where => 'title' });
 
 Sends the QUERY method (a safe, idempotent request that carries a body, as
-L<PAGI::Endpoint::HTTP> answers with a C<query> method). It takes the same
+L<PAGI::App::Endpoint::HTTP> answers with a C<query> method). It takes the same
 options as the others: its body is given as for C<post>.
 
 =head3 Request Options
@@ -1552,8 +1552,8 @@ waits, then dies with C<WebSocket handshake did not complete within 5 seconds>.
 
 An application that fails after accepting the socket fails the test, as an
 HTTP application's failure does: the test client stands in for the server,
-which would report it. The failure -- including one from an C<on_close>
-callback, which L<PAGI::WebSocket/finished> carries -- is raised once, when
+which would report it. A failure from the application, including an awaited
+endpoint disconnect hook, is raised once, when
 the test ends the interaction: as C<websocket> returns in callback style
 (after the callback's own error, if any), as it returns the object in
 explicit style if the application has already failed, or from L<PAGI::Test::WebSocket/close>

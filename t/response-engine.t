@@ -550,16 +550,15 @@ subtest q{close: a source that has one is closed once, however the stream ends} 
     ok $call->is_done && !$plain->{closed}, q{and the stream ends as any other};
 
     my $piped = Local::Closing->new(rows => [[1]]);
-    my ($outcome, $closed_when_piped);
+    my $closed_when_piped;
     ($call, $sent) = recorded(PAGI::Response::Stream->new(body => async sub {
         my ($writer) = @_;
-        $writer->on_close(sub { $outcome = $_[0]->outcome . q{, closed } . $piped->{closed} });
         await $writer->write(q{head});
         await $writer->pipe_from($piped);
         $closed_when_piped = $piped->{closed};
     }));
     is $closed_when_piped, 0, q{pipe_from: not closed when its last chunk is written};
-    is [$piped->{closed}, $outcome], [1, q{finished, closed 0}], q{but once the stream has ended, after the callbacks set before it};
+    is [$piped->{closed}, $piped->{given}], [1, [q{finished}]], q{closed once the final send completes};
 };
 
 {
@@ -590,7 +589,7 @@ subtest 'a prepared source has its cleanup selected at construction' => sub {
     our @seen;
     sub run_body {
         my ($self, $body) = @_;
-        $self->on_close(sub { push @seen, $_[0]->outcome; return });
+        $self->connection->on_end(sub { push @seen, [@_]; return });
         return $self->SUPER::run_body($body);
     }
 
@@ -599,7 +598,7 @@ subtest 'a prepared source has its cleanup selected at construction' => sub {
     sub writer_class { 'Local::ObservingWriter' }
 }
 
-subtest 'a framework observer runs after producer cleanup, even before the first read' => sub {
+subtest 'a framework observes disconnect synchronously while producer cleanup is pending' => sub {
     local @Local::ObservingWriter::seen;
     my $gone = PAGI::Test::ConnectionState->new;
     $gone->_mark_disconnected('client_closed');
@@ -608,14 +607,16 @@ subtest 'a framework observer runs after producer cleanup, even before the first
     is [$cursor->{calls}, $cursor->{closed}, $cursor->{given}], [0, 1, ['disconnected']],
         'an unread producer still closes once';
     ok !$call->is_ready, 'the request waits for producer cleanup';
-    is \@Local::ObservingWriter::seen, [], 'the observer waits too';
+    is \@Local::ObservingWriter::seen, [['client_closed', undef]], 'the observer already received the terminal reason';
     $cursor->{close_future}->done;
     ok $call->is_done, 'the request completes';
-    is \@Local::ObservingWriter::seen, ['disconnected'], 'the observer runs once after close';
+    is scalar @Local::ObservingWriter::seen, 1, 'cleanup does not notify the observer again';
 
-    ($call) = recorded(Local::ObservedStream->new(body => Local::Rows->new(rows => [])));
+    my $open = PAGI::Test::ConnectionState->new;
+    ($call) = recorded(Local::ObservedStream->new(body => Local::Rows->new(rows => [])), 'pagi.connection' => $open);
     ok $call->is_done, 'a producer without close finishes normally';
-    is \@Local::ObservingWriter::seen, ['disconnected', 'finished'], 'the same observer sees normal completion';
+    $open->_mark_complete;
+    is $Local::ObservingWriter::seen[1], [undef, undef], 'the same observer sees normal scope completion';
 };
 
 subtest q{close is told how the stream ended} => sub {

@@ -293,4 +293,25 @@ subtest 'a handshake that times out is abandoned' => sub {
     is($resumed, 0, 'and the handler does not resume later');
 };
 
+subtest 'JSON crosses the text boundary as Perl characters' => sub {
+    require JSON::PP;
+    my $label = "caf\x{e9} \x{1f642}";
+    my $observed;
+    my $app = async sub {
+        my ($scope, $recv, $send) = @_;
+        await $recv->();
+        await $send->({type => 'websocket.accept'});
+        my $msg = await $recv->();
+        $observed = JSON::PP->new->decode($msg->{text});
+        await $send->({type => 'websocket.send', text => qq({"label":"$label"})});
+        await $recv->();
+    };
+    PAGI::Test::Client->new(app => $app)->websocket('/', sub {
+        my ($peer) = @_;
+        $peer->send_json({label => $label});
+        is $observed, {label => $label}, 'send_json delivered characters to raw app';
+        is $peer->receive_json, {label => $label}, 'receive_json parsed literal text from raw app';
+    });
+};
+
 done_testing;

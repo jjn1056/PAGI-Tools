@@ -1,0 +1,44 @@
+use v5.24;
+use warnings;
+use Test2::V0;
+use PAGI::Test::Client;
+plan skip_all => 'example requires Perl 5.40' if $] < 5.040;
+
+my $app = do './examples/websocket/echo.pl' or die $@ || $!;
+my @wire;
+my $client = PAGI::Test::Client->new(app => sub {
+    my ($scope, $receive, $send) = @_;
+    return $app->($scope, $receive, sub { push @wire, $_[0]{type}; return $send->(@_) });
+});
+$client->websocket('/', sub {
+    my ($peer) = @_;
+    $peer->send_text('');
+    is $peer->receive_text, '';
+    $peer->send_bytes("\x00\xff");
+    is $peer->receive_bytes, "\x00\xff";
+    $peer->send_text('0');
+    is $peer->receive_text, '0';
+    $peer->send_bytes('');
+    is $peer->receive_bytes, '';
+    $peer->send_bytes('bye');
+    is $peer->receive_bytes, 'bye', 'only a text command closes the session';
+    $peer->send_text('bye');
+    is $peer->close_code, 1000;
+});
+is scalar(grep { $_ eq 'websocket.close' } @wire), 1, 'one application close';
+@wire = ();
+my $gone = $client->websocket('/');
+ok lives { $gone->simulate_abnormal_close(reason => 'read_error') };
+is \@wire, ['websocket.accept'], 'no application close after abnormal end';
+use lib 't/lib';
+use PAGITest::Connected qw(ws_scope);
+my $scope = ws_scope();
+my $gate = Future->new;
+@wire = ();
+my $handshake = $app->($scope, sub {die 'unexpected read'}, sub { push @wire, $_[0]{type}; return $gate });
+$scope->{'pagi.connection'}->_mark_disconnected('client_closed');
+$gate->done;
+ok PAGI::Test::_Drive::drive($handshake, 1);
+ok $handshake->is_done;
+is \@wire, ['websocket.accept'], 'client left while middleware held accept';
+done_testing;

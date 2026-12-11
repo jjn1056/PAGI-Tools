@@ -1,0 +1,159 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Echo Room</title>
+<style>
+:root { color-scheme:light; --paper:#f7f6ed; --ink:#182f2e; --green:#c9f879; --rule:#b3beb0 }
+* { box-sizing:border-box }
+body { margin:0; background:var(--paper); color:var(--ink); font:16px/1.5 "DM Sans",system-ui,sans-serif }
+main { max-width:48rem; padding:clamp(1.2rem,5vw,3.5rem); margin:auto }
+header, .toolbar, form, .meta { display:flex; align-items:center; gap:.8rem; flex-wrap:wrap }
+header, .toolbar { justify-content:space-between }
+header { padding-bottom:.9rem; border-bottom:2px solid }
+h1 { font:700 clamp(3.1rem,11vw,6rem)/1 "DM Sans",system-ui,sans-serif; letter-spacing:-.085em; margin:2.2rem 0 1.3rem }
+h2, label { font-weight:700; font-size:1.05rem }
+h2 { margin:0 }
+code, .meta, #status { font: .82rem/1.4 "IBM Plex Mono", monospace }
+#status { background:var(--ink); color:white; padding:.35rem .65rem; border-radius:3px }
+#status[data-live="true"] { background:var(--green); color:var(--ink) }
+form { margin:.45rem 0 1.8rem; align-items:stretch }
+input { min-width:8rem; flex:1; padding:.9rem; font:inherit; border:1px solid var(--ink); border-radius:4px; background:#fffef8 }
+button { cursor:pointer; font:inherit; color:inherit }
+form button { background:var(--ink); color:white; padding:.65rem 1rem; border:0; border-radius:4px }
+button:disabled { opacity:.55; cursor:default }
+.link { border:0; background:none; padding:.25rem 0; text-decoration:underline; text-underline-offset:.24em }
+a:focus-visible, input:focus-visible, button:focus-visible { outline:3px solid #577b21; outline-offset:3px }
+section { margin-top:1.6rem }
+ol { padding:0; list-style:none; margin:.6rem 0 }
+#echoes li { padding:.75rem 0; border-top:1px solid var(--rule); display:grid; grid-template-columns:1fr auto 1fr; gap:1rem; overflow-wrap:anywhere; align-items:baseline }
+#echoes strong { font-size:1.25rem }
+#events li { padding:.25rem 0; font:.85rem/1.5 "IBM Plex Mono",monospace }
+#empty { color:#526462; border-block:1px dashed var(--rule); padding:1rem 0 }
+footer { margin-top:2rem; border-top:1px solid var(--rule); padding-top:.7rem }
+[hidden] { display:none !important }
+</style>
+</head>
+<body>
+<main>
+<header><b>PAGI / WebSocket</b><span role="status" id="status">Connecting…</span></header>
+<h1>Echo Room</h1>
+<label for="message">Say something. Hear it backwards.</label>
+<form id="form"><input id="message" maxlength="500" placeholder="Hello, orbit" autocomplete="off" required><button id="send" disabled>Send ↵</button></form>
+<section aria-labelledby="history"><div class="toolbar"><h2 id="history">Your echoes</h2><span class="meta" id="room"></span></div>
+<p id="empty">Your first echo goes here.</p><ol id="echoes" aria-live="polite"></ol></section>
+<section aria-labelledby="activity"><div class="toolbar"><h2 id="activity">Connection log</h2><button class="link" id="drop" disabled>Test reconnect</button></div>
+<ol id="events" aria-live="polite"></ol></section>
+<footer><button class="link" id="clear">Clear session</button><button class="link" id="restart" hidden>Start a new session</button></footer>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+let socket, timer, attempts = 0, stopped = false, suspended = false;
+function status(text, live = false) {
+  $('status').textContent = text;
+  $('status').dataset.live = live;
+  $('send').disabled = $('drop').disabled = !live;
+}
+function log(text) {
+  const li = document.createElement('li');
+  li.textContent = new Date().toLocaleTimeString() + ' · ' + text;
+  $('events').prepend(li);
+  if ($('events').children.length > 12) $('events').lastChild.remove();
+}
+function echo(entry) {
+  const li = document.createElement('li');
+  for (const [tag, value] of [['span',entry.sent], ['span','→'], ['strong',entry.echo]]) {
+    const node = document.createElement(tag);
+    node.textContent = value;
+    li.append(node);
+  }
+  $('echoes').prepend(li);
+  if ($('echoes').children.length > 30) $('echoes').lastChild.remove();
+  $('empty').hidden = true;
+}
+function endSession(label) {
+  stopped = true;
+  clearTimeout(timer);
+  if (socket && socket.readyState < WebSocket.CLOSING) socket.close();
+  status(label);
+  $('room').textContent = '';
+  $('echoes').replaceChildren();
+  $('empty').hidden = false;
+  $('clear').hidden = true;
+  $('restart').hidden = false;
+  log(label);
+}
+function retry() {
+  if (stopped || suspended) return;
+  const delay = Math.min(8000, 500 * 2 ** Math.min(attempts++, 4));
+  status('Reconnecting…');
+  timer = setTimeout(async () => {
+    try {
+      const response = await fetch('/session', {cache:'no-store'});
+      if (stopped || suspended) return;
+      if (response.status === 410) return endSession('Session ended');
+      if (!response.ok) throw new Error('Session check failed');
+      connect();
+    } catch { retry(); }
+  }, delay);
+}
+function connect() {
+  if (stopped || suspended || (socket && socket.readyState < WebSocket.CLOSING)) return;
+  const url = new URL('/echo', location.href);
+  url.protocol = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  const ws = socket = new WebSocket(url);
+  ws.onmessage = event => {
+    if (stopped || ws !== socket) return;
+    const msg = JSON.parse(event.data);
+    if (msg.type === 'welcome') {
+      attempts = 0;
+      $('echoes').replaceChildren();
+      $('empty').hidden = false;
+      msg.history.forEach(echo);
+      $('room').textContent = 'Room ' + msg.room + ' / socket ' + msg.visit;
+      status('Connected', true);
+      log('Socket ' + msg.visit + ' · ' + msg.kind);
+    } else if (msg.type === 'echo') echo(msg.entry);
+  };
+  ws.onclose = event => {
+    if (ws !== socket || stopped || suspended) return;
+    if (event.code === 4001) return endSession('Session cleared');
+    log('Socket closed · ' + event.code);
+    retry();
+  };
+}
+$('form').onsubmit = event => {
+  event.preventDefault();
+  if ($('send').disabled || socket.readyState !== WebSocket.OPEN) return;
+  socket.send($('message').value);
+  $('message').value = '';
+  $('message').focus();
+};
+$('drop').onclick = () => {
+  log('You requested a reconnect');
+  status('Disconnecting…');
+  socket.close(4000, 'Reconnect demo');
+};
+$('clear').onclick = async () => {
+  $('clear').disabled = true;
+  try {
+    const response = await fetch('/session', {method:'DELETE'});
+    if (!response.ok) throw new Error('Clear failed');
+    if (!stopped) endSession('Session cleared');
+  } catch { log('Clear failed. Try again.'); }
+  $('clear').disabled = false;
+};
+$('restart').onclick = () => location.reload();
+addEventListener('pagehide', () => {
+  suspended = true;
+  clearTimeout(timer);
+  if (socket && socket.readyState < WebSocket.CLOSING) socket.close(1000, 'Page leaving');
+});
+addEventListener('pageshow', event => {
+  if (event.persisted && !stopped) { suspended = false; status('Reconnecting…'); retry(); }
+});
+connect();
+</script>
+</body>
+</html>

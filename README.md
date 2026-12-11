@@ -55,7 +55,8 @@ from the scope alone, in middleware or across HTTP, WebSocket and SSE
 - [PAGI::Middleware::Authentication](https://metacpan.org/pod/PAGI%3A%3AMiddleware%3A%3AAuthentication) for application authentication backends, which read a PAGI::HTTPConnection
 - [PAGI::Middleware::Requires](https://metacpan.org/pod/PAGI%3A%3AMiddleware%3A%3ARequires) to declare the scopes a route, mount or application requires
 - [PAGI::State](https://metacpan.org/pod/PAGI%3A%3AState), [PAGI::Stash](https://metacpan.org/pod/PAGI%3A%3AStash), [PAGI::Session](https://metacpan.org/pod/PAGI%3A%3ASession), [PAGI::CSRF](https://metacpan.org/pod/PAGI%3A%3ACSRF), and [PAGI::Transport](https://metacpan.org/pod/PAGI%3A%3ATransport)
-- [PAGI::FutureOwner](https://metacpan.org/pod/PAGI%3A%3AFutureOwner) for work an application starts and does not wait for
+- [PAGI::App::Endpoint::SSE](lib/PAGI/App/Endpoint/SSE.pm) for an event stream with awaited subscription cleanup
+- [PAGI::App::Endpoint::WebSocket](lib/PAGI/App/Endpoint/WebSocket.pm) for an application with async connect, receive and disconnect methods
 - [PAGI::Test::Client](https://metacpan.org/pod/PAGI%3A%3ATest%3A%3AClient) and related in-process testing tools
 
 The toolkit stays below application conventions and dependency assembly.
@@ -118,6 +119,8 @@ subclass [PAGI::App::Compose](https://metacpan.org/pod/PAGI%3A%3AApp%3A%3ACompos
 end the module with `__PACKAGE__->run_if_script`
 in place of `1;`: `pagi-server -Ilib --app lib/MyApp.pm` serves it, and
 `perl -Ilib lib/MyApp.pm GET /` runs one request from the shell.
+
+For a worked port from the 0.002002 WebSocket and SSE close hooks, see the [upgrade notes](UPGRADING.md).
 
 # IMPORTS
 
@@ -193,15 +196,15 @@ job:
 
 A [Router](https://metacpan.org/pod/PAGI%3A%3ARouting%3A%3ARouter) tries its children in order. When nothing
 matches it answers 404; when a path matches but not its method it answers 405
-with the `Allow` header, and it answers HEAD for you; an Endpoint::HTTP class
+with the `Allow` header, and it answers HEAD for you; an App::Endpoint::HTTP class
 also answers OPTIONS.
 [Compose](https://metacpan.org/pod/PAGI%3A%3ACompose) builds the top Router from your routes and wraps it
 with application middleware, lifespan startup and shutdown, an error page for
 exceptions, HEAD handling, and a guard that finishes a response the
 application left incomplete.
 
-[PAGI::Endpoint::HTTP](https://metacpan.org/pod/PAGI%3A%3AEndpoint%3A%3AHTTP), [PAGI::Endpoint::WebSocket](https://metacpan.org/pod/PAGI%3A%3AEndpoint%3A%3AWebSocket) and
-[PAGI::Endpoint::SSE](https://metacpan.org/pod/PAGI%3A%3AEndpoint%3A%3ASSE) are for when one route's behavior is big enough to
+[PAGI::App::Endpoint::HTTP](lib/PAGI/App/Endpoint/HTTP.pm), [PAGI::App::Endpoint::WebSocket](lib/PAGI/App/Endpoint/WebSocket.pm) and
+[PAGI::App::Endpoint::SSE](lib/PAGI/App/Endpoint/SSE.pm) are for when one route's behavior is big enough to
 want a class; they do not build routes. Name the class at its route with
 `endpoint`, which loads and builds it:
 `route('/notes' => endpoint('MyApp::Notes', page_size => 50))`. A class

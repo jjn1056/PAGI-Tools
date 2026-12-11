@@ -67,6 +67,17 @@ subtest 'sse receive_json convenience' => sub {
     });
 };
 
+subtest 'receive_json decodes an SSE character string' => sub {
+    my $label = "caf\x{e9} \x{1f642}";
+    my $client = PAGI::Test::Client->new(app => async sub {
+        my ($scope, $receive, $send) = @_;
+        await $send->({type => 'sse.start'});
+        await $send->({type => 'sse.send', data => qq("$label")});
+        await $send->({type => 'sse.close'});
+    });
+    is $client->sse('/events')->receive_json, $label;
+};
+
 subtest 'sse explicit style' => sub {
     my $client = PAGI::Test::Client->new(app => $sse_app);
     my $sse = $client->sse('/events');

@@ -1,0 +1,119 @@
+use v5.24;
+use warnings;
+use Test2::V0;
+use Future;
+use PAGI::Response;
+use lib 't/lib';
+use PAGITest::SSE qw(sse_scope);
+
+{
+    package Local::Feed;
+    use parent 'PAGI::SSE';
+    sub prepare {
+        my ($self, $args) = @_;
+        $self->SUPER::prepare($args);
+        $self->{job} = $self->path_param('job');
+    }
+}
+
+sub feed {
+    my ($scope, $send) = @_;
+    return Local::Feed->new(scope => $scope, receive => sub { die 'unexpected read' },
+        send => $send // sub { Future->done });
+}
+
+for my $case ([[], undef], [['0'], '0'], [[''], ''], [[qw(a b)], undef]) {
+    my $sse = feed(sse_scope(method => 'POST', path_params => {job => 'reports'},
+        headers => [map { ['last-event-id', $_] } @{$case->[0]}]));
+    is $sse->last_event_id, $case->[1];
+    is $sse->method, 'POST';
+    is $sse->{job}, 'reports';
+    is $sse->connection_state, 'pending';
+}
+
+my $response = PAGI::Response->new(status => 204);
+subtest 'handshake in progress' => sub {
+    my $scope = sse_scope();
+    my $gate = Future->new;
+    my @wire;
+    my $sse = feed($scope, sub { push @wire, $_[0]; $gate });
+    ok !$sse->can('on_close') && !$sse->can('finished'), 'caller owns terminal work';
+    like dies { $sse->on(close => sub {}) }, qr/Unknown SSE event/;
+    like dies { $sse->close->get }, qr/start/i;
+    my $start = $sse->start(headers => ['x-job' => 'demo']);
+    ok $sse->start->is_failed;
+    ok $sse->decline($response)->is_failed;
+    $sse->connection->_mark_disconnected('client_closed');
+    $gate->done;
+    ok $start->is_done;
+    ok $sse->is_closed;
+    ok !$sse->is_started;
+    is \@wire, [{type => 'sse.start', status => 200, headers => [['x-job','demo']]}];
+};
+
+subtest 'cancelling the only start observer leaves the stream able to send' => sub {
+    my $scope = sse_scope();
+    my $gate = Future->new;
+    my @wire;
+    my $sse = feed($scope, sub {
+        push @wire, $_[0]{type};
+        return $_[0]{type} eq 'sse.start' ? $gate : Future->done;
+    });
+    my $start = $sse->start;
+    $start->cancel;
+    undef $start;
+    ok !$gate->is_cancelled;
+    ok !$sse->is_started;
+    $sse->connection->_mark_response_started;
+    $gate->done;
+    ok $sse->is_started;
+    $sse->send('ready')->get;
+    is \@wire, [qw(sse.start sse.send)];
+    $sse->connection->_mark_complete;
+};
+
+subtest 'failed start leaves an unanswered request available for refusal' => sub {
+    my $scope = sse_scope();
+    my $c = $scope->{'pagi.connection'};
+    my @wire;
+    my $sse = feed($scope, sub {
+        my ($event) = @_;
+        push @wire, $event->{type};
+        return Future->fail('start failed') if $event->{type} eq 'sse.start';
+        $c->_mark_response_started if $event->{type} eq 'http.response.start';
+        $c->_mark_complete if $event->{type} eq 'http.response.body';
+        return Future->done;
+    });
+    ok $sse->start->is_failed;
+    $sse->decline($response)->get;
+    $sse->close->get;
+    ok $sse->decline($response)->is_failed;
+    is \@wire, [qw(sse.start http.response.start http.response.body)];
+};
+
+subtest 'concurrent close callers await a single ordered send' => sub {
+    my $scope = sse_scope();
+    my $wire_close = Future->new;
+    my (@wire, @callbacks);
+    my $sse = feed($scope, sub {
+        push @wire, $_[0];
+        return $_[0]{type} eq 'sse.close' ? $wire_close : Future->done;
+    });
+    $sse->connection->on_end(sub { push @callbacks, [@_] });
+    $sse->start->get;
+    ok $sse->decline($response)->is_failed;
+    my $first = $sse->close(reason => 'job_complete');
+    my $second = $sse->close;
+    is $sse->connection_state, 'closing';
+    ok !$second->is_ready;
+    $first->cancel;
+    ok !$wire_close->is_cancelled;
+    $sse->connection->_mark_complete;
+    ok !$second->is_ready;
+    $wire_close->done;
+    ok $first->is_cancelled && $second->is_done;
+    is \@callbacks, [[undef, undef]];
+    is $wire[-1], {type => 'sse.close', reason => 'job_complete'};
+    is scalar @wire, 2;
+};
+done_testing;

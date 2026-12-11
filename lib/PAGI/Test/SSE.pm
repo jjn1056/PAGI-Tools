@@ -259,7 +259,8 @@ sub receive_json {
     return undef unless defined $event;
 
     require JSON::MaybeXS;
-    return JSON::MaybeXS::decode_json($event->{data});
+    my $codec = $self->{json_codec} //= JSON::MaybeXS->new(utf8 => 0, allow_nonref => 1);
+    return $codec->decode($event->{data});
 }
 
 sub close {
@@ -445,10 +446,9 @@ Example:
 Waits for an event, extracts the data field, decodes it as JSON, and returns
 the resulting Perl data structure. Dies if the data is not valid JSON.
 
-This is a convenience method equivalent to:
-
-    my $event = $sse->receive_event;
-    my $data = decode_json($event->{data});
+The peer decodes the PAGI event's character string. JSON C<null> and
+end of stream both return C<undef>. Use C<receive_event> when you need
+to distinguish them.
 
 =head1 LIMITATIONS
 

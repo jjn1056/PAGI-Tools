@@ -1,0 +1,100 @@
+use v5.24;
+use warnings;
+use utf8;
+use Test2::V0;
+use PAGI::Test::Client;
+use lib 't/lib';
+use PAGITest::Connected qw(ws_scope send_to);
+plan skip_all => 'example requires Perl 5.40' if $] < 5.040;
+
+use lib 'examples/websocket/echo-room/lib';
+local $ENV{PAGI_HOME};
+my $app = do './examples/websocket/echo-room/lib/EchoRoom/App.pm' or die $@ || $!;
+isa_ok $app, 'PAGI::App::Runnable';
+my $browser = PAGI::Test::Client->new(app => $app);
+my @log;
+local $SIG{__WARN__} = sub { push @log, @_ };
+
+ok $browser->websocket('/echo')->refused, 'visit the page to join';
+is $browser->get('/')->status, 200;
+my $token = $browser->cookie('pagi_echo_room');
+like $token, qr/\A[0-9a-f]{48}\z/;
+ok $browser->websocket('/echo', headers => [['origin', 'http://other.test']])->refused, 'browser origin must match';
+my $one = $browser->websocket('/echo');
+my $first = $one->receive_json;
+is $first->{kind}, 'first visit';
+$one->send_text("a\x{301}b");
+is $one->receive_json->{entry}{echo}, "ba\x{301}", 'reverse whole graphemes';
+
+my $separate = PAGI::Test::Client->new(app => EchoRoom::App->new);
+$separate->set_cookie(pagi_echo_room => $token);
+is $separate->get('/session')->status, 410, 'a token belongs to its app instance';
+$separate->get('/');
+my $independent = $separate->websocket('/echo');
+is $independent->receive_json->{room}, $first->{room}, 'each app starts its own room count';
+$independent->close;
+
+my $two = $browser->websocket('/echo');
+is $two->receive_json->{kind}, 'additional connection';
+$one->close(1000, 'Done for today');
+$two->simulate_abnormal_close(reason => 'read_error');
+ok grep(/socket=1 disconnected code=1000 .*remaining=1 reason="Done for today"$/, @log), 'other tab is still connected';
+ok grep(/socket=2 disconnected .*cause=read_error remaining=0$/, @log), 'abnormal end logged';
+
+my $back = $browser->websocket('/echo');
+my $welcome = $back->receive_json;
+is $welcome->{room}, $first->{room};
+is $welcome->{kind}, 'resumed';
+is scalar @{$welcome->{history}}, 1;
+# Dispatch can fail before the peer answers our close. Its visit is already over.
+my $broken = $browser->websocket('/echo', close_mode => 'manual');
+$broken->receive_json;
+{
+    no warnings qw(redefine once);
+    local *EchoRoom::echo = sub { die "room formatter failed\n" };
+    $broken->send_text('broken');
+}
+is $app->{rooms}{$token}->remaining_visits, 1, 'handler removed just the failing visit';
+like dies { $broken->complete_close }, qr/room formatter failed/;
+$back->send_text('ok');
+is $back->receive_json->{entry}{echo}, 'ko', 'other visit survives the error';
+
+my $other = PAGI::Test::Client->new(app => $app);
+$other->get('/');
+my $peer = $other->websocket('/echo');
+is $peer->receive_json->{history}, [], 'a different browser has its own history';
+# A third tab is waiting on accept when the browser clears the session.
+my $pending_scope = ws_scope(path => '/echo', headers => [['cookie', "pagi_echo_room=$token"]]);
+my $accept = Future->new;
+my @wire;
+my $send = send_to($pending_scope, \@wire);
+my $pending = $app->websocket($pending_scope, sub { die 'unexpected receive' }, sub {
+    $send->(@_);
+    return $_[0]{type} eq 'websocket.accept' ? $accept : Future->done;
+});
+ok !$pending->is_ready;
+is $browser->delete('/session')->status, 204;
+is $back->close_code, 4001;
+$accept->done;
+ok $pending->is_done;
+is [map { $_->{type} } @wire], ['websocket.accept', 'websocket.close'];
+is $wire[-1]{code}, 4001, 'revoked during admission; no welcome or registered visit';
+is $browser->get('/session')->status, 410;
+$browser->set_cookie(pagi_echo_room => $token);
+ok $browser->websocket('/echo')->refused, 'old token is revoked server-side';
+$browser->get('/');
+isnt $browser->cookie('pagi_echo_room'), $token;
+my $new_token = $browser->cookie('pagi_echo_room');
+my $welcome_scope = ws_scope(path => '/echo', headers => [['cookie', "pagi_echo_room=$new_token"]]);
+my @events;
+my $normal_send = send_to($welcome_scope, \@events);
+my $failed = $app->websocket($welcome_scope, sub { die 'unexpected receive' }, sub {
+    return Future->fail("welcome send failed\n") if $_[0]{type} eq 'websocket.send';
+    return $normal_send->(@_);
+});
+is $failed->failure, "welcome send failed\n";
+is $app->{rooms}{$new_token}->remaining_visits, 0, 'released even when the welcome send failed';
+$welcome_scope->{'pagi.connection'}->_mark_disconnected('write_error');
+$peer->close;
+unlike join('', @log), qr/\Q$token\E/, 'session secret is never logged';
+done_testing;

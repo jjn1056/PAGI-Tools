@@ -291,7 +291,7 @@ sub send_json {
     my ($self, $data) = @_;
 
     require JSON::MaybeXS;
-    my $text = JSON::MaybeXS::encode_json($data);
+    my $text = JSON::MaybeXS->new(utf8 => 0, allow_nonref => 1)->encode($data);
 
     return $self->send_text($text);
 }
@@ -342,7 +342,7 @@ sub receive_json {
     return undef unless defined $text;
 
     require JSON::MaybeXS;
-    return JSON::MaybeXS::decode_json($text);
+    return JSON::MaybeXS->new(utf8 => 0, allow_nonref => 1)->decode($text);
 }
 
 # The application's failure after the socket was accepted (or the stream
