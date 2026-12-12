@@ -86,7 +86,14 @@ sub _was_accepted { $_[0]->{_connection_state} ne $_[0]->_initial_state }
 
 sub _pending_protocol_reply {
     my ($self) = @_;
-    return $self->{_reply} && $self->{_reply}->without_cancel;
+    my $reply = $self->{_reply} or return;
+    return $reply->without_cancel->followed_by(sub {
+        return Future->done unless $self->{_dispatching};
+        # abort() can notify the endpoint before the hook has even
+        # received its Future. On an ended scope run_until_end resumes
+        # next turn, giving the hook first chance to see the result.
+        return $self->connection->run_until_end(sub { Future->done });
+    });
 }
 
 # The caller subscribes before the send can end this scope.
@@ -101,6 +108,7 @@ sub _begin_reply {
 sub _send_handshake {
     my ($self, $event) = @_;
     $self->{_accept_attempted} = 1;
+    local $self->{_dispatching} = 1;
     my ($reply, $caller) = $self->_begin_reply;
     my $sent = $self->_wire_send($event);
     $sent->on_done(sub {
@@ -134,6 +142,7 @@ sub _close_result {
 sub _send_close {
     my ($self, $event) = @_;
     $self->{_connection_state} = 'closing';
+    local $self->{_dispatching} = 1;
     my ($reply, $caller) = $self->_begin_reply;
     $self->{_close_send} = $reply;
     $self->_wire_send($event)->on_ready(sub {
@@ -158,6 +167,7 @@ sub _refuse {
     $self->{_refusing} = 1;
     # Cancellation belongs to the refusal app. The endpoint only observes
     # when the caller has received the result.
+    local $self->{_dispatching} = 1;
     my $observed = $self->{_reply} = Future->new;
     my $refusal = Future->call($app, $self->scope, $self->{receive}, $self->{send});
     $refusal->on_ready(sub {

@@ -272,6 +272,34 @@ subtest 'refusal can end the scope before returning its cleanup Future' => sub {
     is scalar $call->failure, "refusal task failed\n";
 };
 
+for my $action (qw(deny accept close)) {
+    subtest "$action aborts and fails before returning to on_connect" => sub {
+        my $scope = ws_scope();
+        my $auth = Future->new;
+        my @warnings;
+        local $SIG{__WARN__} = sub { push @warnings, @_ };
+        my $endpoint = Local::Socket->new(connect => async sub {
+            my ($ws) = @_;
+            await $auth;
+            if ($action eq 'deny') {
+                await $ws->deny(Local::AbortedRefusal->new(cleanup => Future->done));
+            } else {
+                await $ws->accept;
+                await $ws->close if $action eq 'close';
+            }
+        });
+        my $call = $endpoint->call($scope, $unused, sub {
+            return Future->done if $_[0]{type} ne "websocket.$action";
+            $scope->{'pagi.connection'}->abort('send aborted');
+            die "send failed\n";
+        });
+        $auth->done;
+        ok PAGI::Test::_Drive::drive($call, 1);
+        is scalar $call->failure, $action eq 'deny' ? "refusal task failed\n" : "send failed\n";
+        is \@warnings, [];
+    };
+}
+
 package Local::RefusalBody {
     use Class::Tiny qw(gate outcomes);
     async sub produce {
