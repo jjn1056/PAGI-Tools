@@ -78,7 +78,7 @@ async sub close_or_deny {
     my ($self, $code, $reason, $response) = @_;
     return $self if $self->is_closed || $self->{_refusing};
     if ($self->connection_state eq 'connecting') {
-        croak 'Wait for WebSocket accept to finish' if exists $self->{_admission_waiter};
+        croak 'Wait for WebSocket accept to finish' if $self->{_reply};
         return $self if $self->connection->response_started;
         require PAGI::Response::Text;
         await $self->deny($response // PAGI::Response::Text->new(

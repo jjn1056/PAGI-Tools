@@ -99,6 +99,20 @@ subtest 'failed start leaves an unanswered request available for refusal' => sub
     is \@wire, [qw(sse.start http.response.start http.response.body)];
 };
 
+package Local::PendingDecline {
+    sub to_app { my ($self) = @_; return sub { $self->{work} } }
+}
+
+subtest 'cancelling decline cancels the HTTP app and releases the unanswered request' => sub {
+    my $sse = feed(sse_scope());
+    my $work = Future->new;
+    my $decline = $sse->decline(bless {work => $work}, 'Local::PendingDecline');
+    $decline->cancel;
+    ok $work->is_cancelled;
+    $sse->start->get;
+    ok $sse->is_started;
+};
+
 subtest 'concurrent close callers await a single ordered send' => sub {
     my $scope = sse_scope();
     my $wire_close = Future->new;

@@ -242,6 +242,36 @@ subtest 'an in-flight handshake delivers its failed send to on_connect' => sub {
     is \@codes, [];
 };
 
+package Local::AbortedRefusal {
+    use Class::Tiny qw(cleanup);
+    sub to_app {
+        my ($self) = @_;
+        return async sub {
+            my ($scope) = @_;
+            $scope->{'pagi.connection'}->abort('cannot send the refusal');
+            await $self->cleanup;
+            die "refusal task failed\n";
+        };
+    }
+}
+
+subtest 'refusal can end the scope before returning its cleanup Future' => sub {
+    my $scope = ws_scope();
+    my ($auth, $cleanup) = (Future->new, Future->new);
+    my $endpoint = Local::Socket->new(connect => async sub {
+        my ($ws) = @_;
+        await $auth;
+        await $ws->deny(Local::AbortedRefusal->new(cleanup => $cleanup));
+    });
+    my $call = $endpoint->call($scope, $unused, $unused);
+    $auth->done;
+    ok !$scope->{'pagi.connection'}->is_connected;
+    ok !$cleanup->is_ready;
+    ok !$call->is_ready, 'scope end did not cancel the refusal';
+    $cleanup->done unless $cleanup->is_ready;
+    is scalar $call->failure, "refusal task failed\n";
+};
+
 package Local::RefusalBody {
     use Class::Tiny qw(gate outcomes);
     async sub produce {

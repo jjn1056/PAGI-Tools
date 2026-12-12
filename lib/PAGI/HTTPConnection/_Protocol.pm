@@ -38,17 +38,11 @@ sub prepare {
     return;
 }
 
-# Every send a protocol helper makes comes through here. PAGI::Spec::Www 0.7
-# ("Sends Are Sequential") has the server keep a scope's sends in the order
-# they were called, so each goes to the server at once and several producers
-# on one connection need no queue. A send that dies is a failed Future, as
-# from any send. Application waiters are isolated from the wire Future.
+# The server orders sends. Retain each one so a cancelled application
+# waiter cannot abandon middleware that has already taken the event.
 sub _wire_send {
     my ($self, $event) = @_;
-    my $sent = eval { Future->wrap($self->{send}->($event)) } // Future->fail($@);
-    # A middleware send may itself be a suspended async sub. Keep the
-    # server's Future alive even if its last application waiter cancels.
-    return $sent->retain;
+    return Future->call($self->{send}, $event)->retain;
 }
 
 sub _forward_send {
@@ -90,45 +84,34 @@ sub json_codec {
 # endpoint observes it while its on_connect hook may still be running.
 sub _was_accepted { $_[0]->{_connection_state} ne $_[0]->_initial_state }
 
-# Install the slot before calling user-supplied send or refusal code: that
-# code can end the scope synchronously. Allocate a waiter only on demand.
 sub _pending_protocol_reply {
     my ($self) = @_;
-    return $self->{_close_send}->without_cancel if $self->{_close_send};
-    return unless exists $self->{_admission_waiter};
-    return ($self->{_admission_waiter} //= Future->new)->without_cancel;
+    return $self->{_reply} && $self->{_reply}->without_cancel;
 }
 
-sub _admission_result {
-    my ($self, $result, $kind) = @_;
-    my $waiter;
-    $result->on_ready(sub { $waiter = delete $self->{_admission_waiter} });
-
-    # The caller can cancel a delegated refusal. A wire handshake already
-    # handed to the server must continue even if the caller cancels.
-    my $caller = $kind eq 'refusal'
-        ? $result->then(sub { Future->done(@_) })
-        : $result->without_cancel;
-
-    # Let the hook see its result before an endpoint observing disconnect
-    # interrupts the remainder of the hook.
-    $result->on_ready(sub { $_[0]->on_ready($waiter) if $waiter });
-    return $caller;
+# The caller subscribes before the send can end this scope.
+# It must see the outcome before an endpoint starts cancelling its hook.
+sub _begin_reply {
+    my ($self) = @_;
+    my $reply = $self->{_reply} = Future->new;
+    $reply->on_ready(sub { delete $self->{_reply} });
+    return ($reply, $reply->without_cancel);
 }
 
 sub _send_handshake {
     my ($self, $event) = @_;
     $self->{_accept_attempted} = 1;
-    $self->{_admission_waiter} = undef;
+    my ($reply, $caller) = $self->_begin_reply;
     my $sent = $self->_wire_send($event);
-    $sent->on_ready(sub {
-        # A server may successfully discard a send after disconnect. If it
-        # admitted this handshake first, response_started survives scope end.
+    $sent->on_done(sub {
+        # A send discarded after disconnect also succeeds. Only an admitted
+        # handshake leaves response_started set when the scope ends.
         my $conn = $self->connection;
         $self->{_connection_state} = $self->_open_state
-            if $_[0]->is_done && ($conn->is_connected || $conn->response_started);
+            if $conn->is_connected || $conn->response_started;
     });
-    return $self->_admission_result($sent, 'handshake');
+    $sent->on_ready($reply);
+    return $caller;
 }
 
 sub try_send_json  { my $self = shift; return $self->_try_send('send_json', @_) }
@@ -151,17 +134,15 @@ sub _close_result {
 sub _send_close {
     my ($self, $event) = @_;
     $self->{_connection_state} = 'closing';
-    my $settled = $self->{_close_send} = Future->new;
-    # Deliver the result to the closing hook before a scope-end observer.
-    my $caller = $self->_close_result;
-    my $send = $self->_wire_send($event);
-    $send->on_ready(sub {
+    my ($reply, $caller) = $self->_begin_reply;
+    $self->{_close_send} = $reply;
+    $self->_wire_send($event)->on_ready(sub {
         my ($ready) = @_;
-        if ($ready->is_failed) { $settled->fail($ready->failure) }
-        elsif ($ready->is_cancelled) { $settled->fail("Close send was cancelled\n") }
-        else { $settled->done }
+        if ($ready->is_failed) { $reply->fail($ready->failure) }
+        elsif ($ready->is_cancelled) { $reply->fail("Close send was cancelled\n") }
+        else { $reply->done }
     });
-    return $caller;
+    return $caller->then(sub { Future->done($self) });
 }
 
 sub _refuse {
@@ -170,18 +151,22 @@ sub _refuse {
     croak "$label requires one response or application object with to_app"
         unless @targets == 1 && blessed($targets[0]) && $targets[0]->can('to_app');
     croak "$label already refusing the connection" if $self->{_refusing};
-    croak "$label must wait for the handshake to finish" if exists $self->{_admission_waiter};
+    croak "$label must wait for the handshake to finish" if $self->{_reply};
     croak "$label requires a live connection with no response started"
         unless $self->connection_state eq $self->_initial_state && !$connection->response_started;
     my $app = PAGI::Utils::to_app($targets[0]);
     $self->{_refusing} = 1;
-    $self->{_admission_waiter} = undef;
+    # Cancellation belongs to the refusal app. The endpoint only observes
+    # when the caller has received the result.
+    my $observed = $self->{_reply} = Future->new;
     my $refusal = Future->call($app, $self->scope, $self->{receive}, $self->{send});
-    # A refusal that starts no response leaves the connection available for another attempt.
     $refusal->on_ready(sub {
+        delete $self->{_reply};
         delete $self->{_refusing} unless $connection->response_started;
     });
-    return $self->_admission_result($refusal, 'refusal');
+    my $caller = $refusal->then(sub { Future->done(@_) });
+    $refusal->on_ready(sub { $observed->done });
+    return $caller;
 }
 
 # True while the connection is open: answered, and not yet closing, closed or
