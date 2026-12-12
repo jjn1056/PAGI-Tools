@@ -3,7 +3,7 @@ package PAGI::HTTPConnection;
 use v5.24;
 use warnings;
 use Carp ();
-use Class::Tiny;
+use Class::Tiny qw(scope scheme server root_path query_string headers cookies);
 use PAGI::Utils ();
 use Hash::MultiValue ();
 use PAGI::Headers ();
@@ -16,25 +16,17 @@ sub BUILD {
     $self->prepare($args);
 }
 
-sub scope   { return $_[0]{scope} }
-sub state   { return $_[0]{_state} //= PAGI::State->new(source => $_[0]) }
-sub connection { return $_[0]->scope->{'pagi.connection'} }
-sub transport  { return $_[0]->scope->{'pagi.transport'} }
+sub state        { return $_[0]{_state} //= PAGI::State->new(source => $_[0]) }
+sub connection   { return $_[0]->scope->{'pagi.connection'} }
+sub transport    { return $_[0]->scope->{'pagi.transport'} }
 sub client       { return $_[0]->scope->{client} }
-sub server       { return $_[0]{server} }
-sub scheme       { return $_[0]{scheme} }
-sub root_path    { return $_[0]{root_path} }
 sub http_version { return $_[0]->scope->{http_version} // '1.1' }
-
-sub headers { return $_[0]{headers} }
-sub cookies { return $_[0]{cookies} }
 
 sub cookie {
     my ($self, $name) = @_;
     return $self->cookies->{$name};
 }
 
-sub query_string { return $_[0]{query_string} }
 sub path         { return $_[0]{path}        // Carp::croak('this scope has no path') }
 sub raw_path     { return $_[0]{raw_path}    // Carp::croak('this scope has no path') }
 sub request_uri  { return $_[0]{request_uri} // Carp::croak('this scope has no path') }
@@ -101,14 +93,14 @@ sub query_param {
 }
 
 sub prepare {
-    my ($self, $args) = @_;
-    my $scope = $self->{scope} = $args->{scope} // Carp::croak('scope is required');
+    my ($self) = @_;
+    my $scope = $self->scope;
     $self->{query_string} = $scope->{query_string} // '';
     utf8::downgrade($self->{query_string}, 1) or Carp::croak('query_string must contain bytes');
     my ($path, $root_path, $raw_path) = @{$scope}{qw(path root_path raw_path)};
     $self->{root_path} = $root_path // '';
     $self->{scheme} = $scope->{scheme} // (($scope->{type} // '') eq 'websocket' ? 'ws' : 'http');
-    $self->{server} = [@{ $scope->{server} }] if defined $scope->{server};
+    $self->{server} = defined $scope->{server} ? [@{ $scope->{server} }] : undef;
     $self->{path} = $path;
     $self->{raw_path} = $self->prepare_raw_path($path, $self->root_path, $raw_path);
     if (defined $self->{raw_path}) {
@@ -210,8 +202,12 @@ Middleware can use the same reader with just the scope it received.
 
     my $conn = PAGI::HTTPConnection->new(scope => $scope);
 
-Keeps the scope for this request. Subclasses inherit the L<Class::Tiny>
+Pass the scope supplied by the server. Subclasses inherit the L<Class::Tiny>
 constructor and can declare additional named arguments.
+
+Treat the accessors as readers. For example, changing C<query_string>
+after construction leaves the prepared query parameters unchanged.
+To use a different scope, build a new connection.
 
 =head2 scope
 
@@ -432,12 +428,14 @@ precedence when both options are set.
 =head2 prepare($args)
 
 C<BUILD> calls C<prepare> once with the constructor arguments as a hashref.
-The base implementation keeps the required scope and captures its query
-string and decoded path. It calls C<prepare_raw_path> and passes that
-result to C<prepare_request_uri>. It then calls C<prepare_headers>, C<prepare_cookies> and
-C<prepare_query_params> in order, storing each return value for its reader.
-If a subclass needs a constructor argument in one of those hooks, set up
-that argument before calling C<< $self->SUPER::prepare($args) >>.
+L<Class::Tiny> has already stored C<scope> and the values passed for
+attributes your subclass declares. You can read them before calling
+C<< $self->SUPER::prepare($args) >>.
+
+The base implementation captures the query string and decoded path.
+It calls C<prepare_raw_path> and passes the result to C<prepare_request_uri>.
+It then calls C<prepare_headers>, C<prepare_cookies> and C<prepare_query_params>
+in order, storing each return value for its reader.
 
 =head2 prepare_raw_path($path, $root_path, $raw_path)
 

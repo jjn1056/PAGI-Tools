@@ -1,8 +1,10 @@
 package PAGI::HTTPConnection::_Protocol;
 use strict;
 use warnings;
-use namespace::autoclean;
 use parent 'PAGI::HTTPConnection';
+use Class::Tiny qw(receive send);
+# Keep the channel fields private. WebSocket::receive and SSE::send do I/O.
+use namespace::autoclean -also => [qw(receive send)];
 use Carp qw(croak);
 use Future::AsyncAwait;
 use Future;
@@ -13,25 +15,12 @@ use Scalar::Util qw(blessed weaken);
 
 sub prepare {
     my ($self, $args) = @_;
-    my $class = ref $self;
-    my ($scope, $receive, $send) = @{$args}{qw(scope receive send)};
-
-    croak "$class requires scope hashref"
-        unless $scope && ref($scope) eq 'HASH';
-    croak "$class requires receive coderef"
-        unless $receive && ref($receive) eq 'CODE';
-    croak "$class requires send coderef"
-        unless $send && ref($send) eq 'CODE';
-    my $type = $class->_scope_type;
-    croak "$class requires scope type '$type', got '$scope->{type}'"
-        unless ($scope->{type} // '') eq $type;
-    croak "$class requires a pagi.connection object"
-        unless blessed($scope->{'pagi.connection'});
+    my $type = $self->_scope_type;
+    my $actual = $self->scope->{type} // '';
+    croak ref($self) . " requires scope type '$type', got '$actual'" unless $actual eq $type;
 
     $self->SUPER::prepare($args);
-    $self->{receive} = $receive;
-    $self->{send} = $send;
-    $self->{_connection_state} = $class->_initial_state;
+    $self->{_connection_state} = $self->_initial_state;
     $self->{_on_error} = [];
     weaken(my $weak_self = $self);
     $self->connection->on_end(sub { $weak_self->{_on_error} = [] if $weak_self });

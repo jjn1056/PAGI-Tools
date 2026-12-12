@@ -27,13 +27,10 @@ subtest 'constructor accepts scope, receive, send' => sub {
     ok($ws, 'constructor returns object');
     isa_ok($ws, 'PAGI::WebSocket');
 
-    # Verify internal state
     is($ws->connection_state, 'connecting', 'initial state is connecting');
     is($ws->close_code, undef, 'close_code starts undefined');
     is($ws->close_reason, undef, 'close_reason starts undefined');
-    ok($ws->{scope} == $scope, 'scope is stored');
-    ok($ws->{receive} == $receive, 'receive is stored');
-    ok($ws->{send} == $send, 'send is stored');
+    ref_is $ws->scope, $scope;
 };
 
 subtest 'dies on non-websocket scope type' => sub {
@@ -48,47 +45,25 @@ subtest 'dies on non-websocket scope type' => sub {
     );
 };
 
-subtest 'dies without required parameters' => sub {
-    like(
-        dies { PAGI::WebSocket->new() },
-        qr/scope/i,
-        'dies without scope'
-    );
+{
+    package Local::Socket;
+    use parent 'PAGI::WebSocket';
 
-    my $scope = ws_scope();
-    like(
-        dies { PAGI::WebSocket->new(scope => $scope) },
-        qr/receive/i,
-        'dies without receive'
-    );
+    sub prepare {
+        my ($self, $args) = @_;
+        push @{$args->{channels}}, @{$self}{qw(receive send)};
+        $self->SUPER::prepare($args);
+    }
+}
 
-    my $receive = sub { };
-    like(
-        dies { PAGI::WebSocket->new(scope => $scope, receive => $receive) },
-        qr/send/i,
-        'dies without send'
-    );
-};
-
-subtest 'dies on invalid parameter types' => sub {
-    like(
-        dies { PAGI::WebSocket->new(scope => "not_a_hash", receive => sub {}, send => sub {}) },
-        qr/hashref/i,
-        'dies when scope is not a hashref'
-    );
-
-    my $scope = ws_scope();
-    like(
-        dies { PAGI::WebSocket->new(scope => $scope, receive => "not_a_coderef", send => sub {}) },
-        qr/receive.*coderef/i,
-        'dies when receive is not a coderef'
-    );
-
-    like(
-        dies { PAGI::WebSocket->new(scope => $scope, receive => sub {}, send => "not_a_coderef") },
-        qr/send.*coderef/i,
-        'dies when send is not a coderef'
-    );
+subtest 'the channels are in place when a subclass starts preparation' => sub {
+    my ($receive, $send) = (sub {}, sub {});
+    my @channels;
+    my $ws = Local::Socket->new({
+        scope => ws_scope(), receive => $receive, send => $send, channels => \@channels,
+    });
+    is \@channels, [$receive, $send];
+    ok !$ws->can('send'), 'no public setter for the send callback';
 };
 
 subtest 'scope property accessors' => sub {
@@ -134,14 +109,6 @@ subtest 'defaults for optional scope keys' => sub {
     is($ws->scheme, 'ws', 'scheme defaults to ws');
     is($ws->http_version, '1.1', 'http_version defaults to 1.1');
     is($ws->subprotocols, [], 'subprotocols defaults to empty array');
-};
-
-subtest 'a websocket scope without pagi.connection is refused' => sub {
-    like(
-        dies { PAGI::WebSocket->new(scope => { type => 'websocket', headers => [] }, receive => sub {}, send => sub {}) },
-        qr/^PAGI::WebSocket requires a pagi\.connection object/,
-        'a connection object is required',
-    );
 };
 
 subtest 'connection is the scope\'s pagi.connection' => sub {

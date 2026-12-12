@@ -5,29 +5,29 @@ use PAGI::HTTPConnection;
 
 package Local::Connection {
     use parent 'PAGI::HTTPConnection';
+    use Class::Tiny qw(calls);
 
     sub prepare {
         my ($self, $args) = @_;
-        push @{ $args->{calls} }, 'prepare';
-        $self->{calls} = $args->{calls};
+        push @{ $self->calls }, 'prepare', $self->scope;
         $self->SUPER::prepare($args);
     }
 
     sub prepare_raw_path {
         my ($self, $path, $root, $raw) = @_;
-        push @{ $self->{calls} }, 'raw_path';
+        push @{ $self->calls }, 'raw_path';
         return $self->SUPER::prepare_raw_path($path, $root, $raw) . '/custom';
     }
 
     sub prepare_headers {
         my ($self, $pairs) = @_;
-        push @{ $self->{calls} }, 'headers';
+        push @{ $self->calls }, 'headers';
         return $self->SUPER::prepare_headers([@$pairs, ['cookie', 'extra=yes']]);
     }
 
     sub prepare_cookies {
         my ($self, $headers) = @_;
-        push @{ $self->{calls} }, 'cookies';
+        push @{ $self->calls }, 'cookies';
         my $cookies = $self->SUPER::prepare_cookies($headers);
         $cookies->{colour} = delete $cookies->{color};
         return $cookies;
@@ -35,7 +35,7 @@ package Local::Connection {
 
     sub prepare_query_params {
         my ($self, $query, %opts) = @_;
-        push @{ $self->{calls} }, "query $opts{raw}/$opts{strict}";
+        push @{ $self->calls }, "query $opts{raw}/$opts{strict}";
         return $self->SUPER::prepare_query_params("$query&extra=1", %opts);
     }
 }
@@ -43,8 +43,8 @@ package Local::Connection {
 my @calls;
 my $scope = { type => 'http', path => '/items', headers => [['Cookie', 'color=blue']], query_string => 'x=%FF' };
 my $conn = Local::Connection->new(scope => $scope, calls => \@calls);
-my @built = (qw(prepare raw_path headers cookies), 'query 0/0');
-is \@calls, \@built, 'new prepares path, headers, cookies and default query params in order';
+my @built = ('prepare', $scope, qw(raw_path headers cookies), 'query 0/0');
+is \@calls, \@built, 'scope and subclass attributes are available before SUPER::prepare';
 is $conn->raw_path, '/items/custom', 'raw-path reader uses the subclass result';
 is $conn->request_uri, '/items/custom?x=%FF', 'URI uses the same prepared raw path';
 $scope->{query_string} = 'x=ok';
