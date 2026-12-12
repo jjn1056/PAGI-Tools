@@ -240,9 +240,11 @@ async sub receive_json {
     return $self->json_codec->decode($text);
 }
 
-sub _each_message {
+async sub _each_message {
     my ($self, $callback) = @_;
-    return $self->connection->run_until_end(async sub {
+    my $in_loop;
+    await $self->connection->run_until_end(async sub {
+        $in_loop = 1;
         $self->_require_accepted if $self->connection_state eq 'connecting';
         while ($self->is_connected) {
             my $event = await $self->_receive_event;
@@ -250,8 +252,13 @@ sub _each_message {
             next unless $event->{type} eq 'websocket.receive';
             await Future->wrap(scalar $callback->($event));
         }
+        $in_loop = 0;
         return;
     });
+    # The peer can finish the handshake while send middleware is still
+    # working. Only an interrupted loop needs to rejoin the close.
+    await $self->_close_result if $in_loop && $self->{_close_send};
+    return;
 }
 
 sub each_message { shift->_each_message(@_) }
@@ -492,9 +499,13 @@ for it before reading again. A callback failure fails the loop.
 See F<examples/websocket/echo.pl> for an C<each_message> callback that
 echoes text and binary messages and closes on the text command C<bye>.
 
-When a callback calls C<close>, the loop finishes that message and returns
-without reading the next. If another task calls C<close> while a read is
-pending, the loop discards the result when the read settles.
+When a callback calls C<close>, the loop stops reading. If the peer
+answers while send middleware is still working, the loop waits for
+that send and reports any failure. A close error the callback has
+already handled stays handled.
+
+If another task calls C<close> while a read is pending, the loop
+discards the result when the read settles.
 
 =head2 handle_invalid_json
 

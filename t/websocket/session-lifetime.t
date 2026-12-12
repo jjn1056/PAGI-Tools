@@ -2,9 +2,10 @@ use v5.24;
 use warnings;
 use Test2::V0;
 use Future;
+use Future::AsyncAwait;
 use PAGI::WebSocket;
 use lib 't/lib';
-use PAGITest::Connected qw(ws_scope send_to);
+use PAGITest::Connected qw(ws_scope send_to receive_from);
 
 for my $method (qw(run each_message each_text each_bytes each_json)) {
     subtest "$method stops pending callback work at disconnect" => sub {
@@ -29,6 +30,22 @@ for my $method (qw(run each_message each_text each_bytes each_json)) {
         is \@errors, [];
     };
 }
+
+subtest 'a failed close handled by the callback stays handled' => sub {
+    my $scope = ws_scope();
+    my $send = send_to($scope, []);
+    my $ws = PAGI::WebSocket->new(scope => $scope,
+        receive => receive_from($scope, {type => 'websocket.receive', text => 'bye'}),
+        send => sub { $_[0]{type} eq 'websocket.close' ? Future->fail("close failed\n") : $send->(@_) });
+    $ws->accept->get;
+    my $caught;
+    my $loop = $ws->each_text(async sub {
+        eval { await $ws->close };
+        $caught = $@;
+    });
+    is $caught, "close failed\n";
+    ok $loop->is_done;
+};
 
 subtest 'independent cancellation fails the live loop' => sub {
     my $scope = ws_scope();

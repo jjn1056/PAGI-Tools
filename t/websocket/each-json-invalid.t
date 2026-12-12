@@ -65,6 +65,26 @@ subtest 'by default invalid JSON closes 1007 and the handler returns' => sub {
     is \@log, ['callback 1', 'handler returned'], 'a clean return, no error';
 };
 
+subtest 'the default 1007 close waits for send middleware' => sub {
+    my $gate = Future->new;
+    my $call;
+    my $browser = PAGI::Test::Client->new(app => sub {
+        my ($scope, $receive, $send) = @_;
+        my $ws = PAGI::WebSocket->new(scope => $scope, receive => $receive, send => async sub {
+            my ($event) = @_;
+            await $send->($event);
+            await $gate if $event->{type} eq 'websocket.close';
+        });
+        return $call = echo_json($ws);
+    });
+    my $peer = $browser->websocket('/');
+    $peer->send_text('{');
+    is $peer->close_code, 1007;
+    ok !$call->is_ready;
+    $gate->fail("close failed\n");
+    is scalar $call->failure, "close failed\n";
+};
+
 subtest 'on_invalid_json replies and reading continues' => sub {
     my $ws = $client->websocket('/reply');
     $ws->send_text('{bad');

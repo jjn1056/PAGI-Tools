@@ -95,6 +95,8 @@ my $failed = $app->websocket($welcome_scope, sub { die 'unexpected receive' }, s
 is $failed->failure, "welcome send failed\n";
 is $app->{rooms}{$new_token}->remaining_visits, 0, 'released even when the welcome send failed';
 $welcome_scope->{'pagi.connection'}->_mark_disconnected('write_error');
-$peer->close;
+$peer->send_text('x' x 501);
+is $peer->close_code, 1009;
+is $peer->close_reason, 'Message too long';
 unlike join('', @log), qr/\Q$token\E/, 'session secret is never logged';
 done_testing;

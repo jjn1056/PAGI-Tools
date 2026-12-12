@@ -1,6 +1,7 @@
 use v5.24;
 use warnings;
 use Test2::V0;
+use Future::AsyncAwait;
 use PAGI::Test::Client;
 plan skip_all => 'example requires Perl 5.40' if $] < 5.040;
 
@@ -41,4 +42,34 @@ $gate->done;
 ok PAGI::Test::_Drive::drive($handshake, 1);
 ok $handshake->is_done;
 is \@wire, ['websocket.accept'], 'client left while middleware held accept';
+
+for my $fail (0, 1) {
+    subtest 'peer acknowledges bye before middleware ' . ($fail ? 'fails' : 'finishes') => sub {
+        my $audit = Future->new;
+        my ($call, $closes);
+        my $browser = PAGI::Test::Client->new(app => sub {
+            my ($scope, $receive, $send) = @_;
+            return $call = $app->($scope, $receive, async sub {
+                my ($event) = @_;
+                await $send->($event);
+                if ($event->{type} eq 'websocket.close') {
+                    ++$closes;
+                    await $audit;
+                }
+            });
+        });
+        my $peer = $browser->websocket('/');
+        $peer->send_text('bye');
+        is $peer->close_code, 1000;
+        ok !$call->is_ready, 'application still owns the close send';
+        if ($fail) {
+            $audit->fail("audit failed\n");
+            is scalar $call->failure, "audit failed\n";
+        } else {
+            $audit->done;
+            ok $call->is_done;
+        }
+        is $closes, 1;
+    };
+}
 done_testing;
