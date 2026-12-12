@@ -118,7 +118,7 @@ subtest 'close is idempotent' => sub {
     is($send_count, 1, 'close only sends once');
 };
 
-subtest 'run() re-raises when receive fails' => sub {
+subtest 'each_message re-raises when receive fails' => sub {
     my $scope = ws_scope();
     my $receive = sub { Future->fail("connection reset by peer\n") };
     my $ws = PAGI::WebSocket->new(scope => $scope, receive => $receive, send => sub { Future->done });
@@ -128,8 +128,8 @@ subtest 'run() re-raises when receive fails' => sub {
     local $SIG{__WARN__} = sub { push @warnings, $_[0] };
 
     # The server, not the helper, decides the terminal outcome.
-    is dies { $ws->run->get }, "connection reset by peer\n",
-        'run() re-raises the receive failure';
+    is dies { $ws->each_message(sub { die 'unexpected message' })->get }, "connection reset by peer\n",
+        'each_message re-raises the receive failure';
     is \@warnings, [], 'receive failure was not warned';
 };
 

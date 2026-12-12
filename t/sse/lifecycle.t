@@ -38,7 +38,7 @@ subtest 'handshake in progress' => sub {
     my @wire;
     my $sse = feed($scope, sub { push @wire, $_[0]; $gate });
     ok !$sse->can('on_close') && !$sse->can('finished'), 'caller owns terminal work';
-    like dies { $sse->on(close => sub {}) }, qr/Unknown SSE event/;
+    ok !$sse->can('on'), 'use on_error directly';
     like dies { $sse->close->get }, qr/start/i;
     my $start = $sse->start(headers => ['x-job' => 'demo']);
     ok $sse->start->is_failed;

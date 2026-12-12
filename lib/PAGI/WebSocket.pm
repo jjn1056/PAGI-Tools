@@ -18,39 +18,9 @@ sub subprotocols { return $_[0]->scope->{subprotocols} // [] }
 sub close_code   { return $_[0]->connection->close_code }
 sub close_reason { return $_[0]->connection->close_reason }
 
-# Message callbacks are released with the others.
-sub _release_callbacks {
-    my ($self) = @_;
-    $self->SUPER::_release_callbacks;
-    $self->{_on_message} = [];
-    return;
-}
-
 sub _byte_string {
     my ($bytes) = @_;
     return utf8::downgrade($bytes, 1) ? $bytes : undef;
-}
-
-# Register callback to run on message receive
-sub on_message {
-    my ($self, $callback) = @_;
-    push @{$self->{_on_message}}, $callback unless $self->is_closed;
-    return $self;
-}
-
-# Generic event registration (Socket.IO style)
-sub on {
-    my ($self, $event, $callback) = @_;
-
-    if ($event eq 'message') {
-        return $self->on_message($callback);
-    }
-    elsif ($event eq 'error') {
-        return $self->on_error($callback);
-    }
-    else {
-        croak "Unknown event type: $event (expected message or error)";
-    }
 }
 
 # Accept the WebSocket connection
@@ -304,24 +274,6 @@ async sub handle_invalid_json {
     return;
 }
 
-# Callback-based event loop (alternative to each_* iteration)
-sub run {
-    my ($self) = @_;
-    return $self->_each_message(async sub {
-        my ($event) = @_;
-        my $data = $event->{text} // $event->{bytes};
-        for my $callback (@{$self->{_on_message}}) {
-            my $ok = eval { await Future->wrap(scalar $callback->($data, $event)); 1 };
-            unless ($ok) {
-                my $error = $@;
-                await $self->_trigger_error($error);
-                die $error;
-            }
-        }
-        return;
-    });
-}
-
 # Keepalive support using WebSocket protocol-level ping/pong (RFC 6455)
 # Sends websocket.keepalive event to server - loop-agnostic, server handles timers
 async sub keepalive {
@@ -441,6 +393,11 @@ ended. See L<PAGI::Spec::Www/Connection Object Interface>.
 
 =head1 MESSAGES
 
+Use C<receive> or a typed receive method to read one message at a time.
+Use C<each_message> or a typed loop to handle messages in order. For a
+class with a method per hook, implement C<on_receive> on
+L<PAGI::App::Endpoint::WebSocket>.
+
 =head2 send_text, send_bytes, send_json
 
 Await one send. C<send_text> takes a Perl character string. C<send_bytes>
@@ -514,16 +471,15 @@ is malformed. The default closes with 1007. Override it in a subclass or
 pass C<< on_invalid_json => sub { ... } >> after the message callback to
 handle one loop differently. Reading continues if the socket is still open.
 
-=head2 on_message, on_error, on, run
+=head2 on_error
 
-C<on_message> registers a callback receiving C<($data, $event)>.
-C<await $ws-E<gt>run> dispatches messages to registered callbacks and
-awaits any Future they return. If a handler starts a local close, the remaining
-handlers still see the current message while the transport is live. A failing message callback calls the
-C<on_error> callbacks with the error and fails the loop.
+    $ws->on_error(sub ($error) { warn "Notification failed: $error" });
 
-C<on(message =E<gt> $cb)> and C<on(error =E<gt> $cb)> register the same
-callbacks by name. The helper releases its callbacks when the scope ends.
+A failed C<try_send_text>, C<try_send_bytes> or C<try_send_json> calls
+each handler with the error and waits for it before calling the next.
+If a handler dies, the helper warns and continues. The send returns
+false. A socket that can no longer send returns false quietly.
+The helper releases these callbacks at scope end.
 
 =head2 keepalive and flow control
 

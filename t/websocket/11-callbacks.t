@@ -10,181 +10,47 @@ use lib 't/lib';
 use PAGI::WebSocket;
 use PAGITest::Connected qw(ws_scope receive_from);
 
-# Helper to create connected WebSocket with message queue
-# Each call creates a fresh scope to avoid singleton caching issues
-sub create_ws {
-    my (%opts) = @_;
-    my @sent;
-    my @messages = @{$opts{messages} // []};
+subtest 'each_message is the callback interface' => sub {
+    ok !PAGI::WebSocket->can($_), "no $_" for qw(on_message on run);
+};
 
-    my $send = sub {
-        push @sent, $_[0];
-        return Future->done;
-    };
-
+subtest 'a message exception fails the loop directly' => sub {
     my $scope = ws_scope();
-    my $receive = receive_from($scope,
-        { type => 'websocket.connect' },
-        (map { { type => 'websocket.receive', text => $_ } } @messages),
-        { type => 'websocket.disconnect' },
-    );
-
-    my $ws = PAGI::WebSocket->new(scope => $scope, receive => $receive, send => $send);
+    my $ws = PAGI::WebSocket->new(scope => $scope, send => sub { Future->done },
+        receive => receive_from($scope, {type => 'websocket.receive', text => 'hello'}));
     $ws->accept->get;
-
-    return ($ws, \@sent);
-}
-
-subtest 'on_error registers error callback' => sub {
-    my ($ws) = create_ws();
     my @errors;
+    $ws->on_error(sub { push @errors, @_ });
+    is dies { $ws->each_message(sub { die "handler failed\n" })->get }, "handler failed\n";
+    is \@errors, [];
+};
 
-    $ws->on_error(sub {
-        my ($error) = @_;
-        push @errors, $error;
+subtest 'try_send waits for error handlers in order and warns if one fails' => sub {
+    my $error = "wire failed\n";
+    my $ws = PAGI::WebSocket->new(scope => ws_scope(), receive => sub { die },
+        send => sub { $_[0]{type} eq 'websocket.send' ? Future->fail($error) : Future->done });
+    $ws->accept->get;
+    my $gate = Future->new;
+    my (@args, @order, @warnings);
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
+    $ws->on_error(async sub {
+        @args = @_;
+        push @order, 'first';
+        await $gate;
+        die "handler failed\n";
     });
-
-    $ws->_trigger_error("Test error 1");
-    $ws->_trigger_error("Test error 2");
-
-    is(scalar @errors, 2, 'error callback called twice');
-    like($errors[0], qr/Test error 1/, 'first error captured');
-    like($errors[1], qr/Test error 2/, 'second error captured');
-};
-
-subtest 'on_error multiple callbacks' => sub {
-    my ($ws) = create_ws();
-    my @log1;
-    my @log2;
-
-    $ws->on_error(sub { push @log1, $_[0] });
-    $ws->on_error(sub { push @log2, $_[0] });
-
-    $ws->_trigger_error("Shared error");
-
-    is(scalar @log1, 1, 'first callback called');
-    is(scalar @log2, 1, 'second callback called');
-};
-
-subtest 'with no on_error handlers nothing is printed' => sub {
-    my ($ws) = create_ws();
-    my @warnings;
-
-    local $SIG{__WARN__} = sub { push @warnings, $_[0] };
-    $ws->_trigger_error("Unhandled error");
-
-    # run() re-raises the error for the server to report; a warn here would
-    # report it twice.
-    is(\@warnings, [], 'no warning');
-};
-
-subtest 'on_message registers message callback' => sub {
-    my ($ws) = create_ws();
-    my @received;
-
-    $ws->on_message(sub {
-        my ($data) = @_;
-        push @received, $data;
-    });
-
-    is(scalar @{$ws->{_on_message}}, 1, 'callback registered');
-};
-
-subtest 'on() generic event registration' => sub {
-    my ($ws) = create_ws();
-
-    ok !$ws->can('on_close') && !$ws->can('finished'), 'caller owns terminal work';
-    like dies { $ws->on(close => sub { }) }, qr/Unknown event type/;
-    $ws->on(message => sub { });
-    $ws->on(error => sub { });
-
-    is(scalar @{$ws->{_on_message}}, 1, 'message callback registered');
-    is(scalar @{$ws->{_on_error}}, 1, 'error callback registered');
-};
-
-subtest 'on() dies for unknown event' => sub {
-    my ($ws) = create_ws();
-
-    like(
-        dies { $ws->on(unknown => sub { }) },
-        qr/Unknown event type/,
-        'dies for unknown event type'
-    );
-};
-
-subtest 'on() returns $self for chaining' => sub {
-    my ($ws) = create_ws();
-
-    my $result = $ws->on(message => sub { });
-    ok($result == $ws, 'returns self for chaining');
-
-    # Chain test
-    $ws->on(message => sub { })
-       ->on(error => sub { });
-
-    is(scalar @{$ws->{_on_message}}, 2, 'chained message callbacks');
-};
-
-subtest 'run() dispatches to message callbacks' => sub {
-    my ($ws) = create_ws(messages => ['hello', 'world']);
-    my @received;
-
-    $ws->on_message(sub {
-        my ($data) = @_;
-        push @received, $data;
-    });
-
-    $ws->run->get;
-
-    is(\@received, ['hello', 'world'], 'all messages dispatched');
-};
-
-subtest 'run() handles async callbacks' => sub {
-    my ($ws) = create_ws(messages => ['async test']);
-    my @received;
-
-    $ws->on_message(async sub {
-        my ($data) = @_;
-        push @received, $data;
-        return;
-    });
-
-    $ws->run->get;
-
-    is(\@received, ['async test'], 'async callback executed');
-};
-
-subtest 'run() triggers error handlers on exception' => sub {
-    my ($ws) = create_ws(messages => ['trigger error']);
-    my @errors;
-
-    $ws->on_message(sub {
-        die "Callback explosion";
-    });
-
-    $ws->on_error(sub {
-        my ($error) = @_;
-        push @errors, $error;
-    });
-
-    like dies { $ws->run->get }, qr/Callback explosion/,
-        'run() re-raises the message error after on_error';
-    is(scalar @errors, 1, 'error handler called');
-    like($errors[0], qr/Callback explosion/, 'error message captured');
-};
-
-subtest 'run() calls multiple message callbacks' => sub {
-    my ($ws) = create_ws(messages => ['multi']);
-    my @log1;
-    my @log2;
-
-    $ws->on_message(sub { push @log1, $_[0] });
-    $ws->on_message(sub { push @log2, $_[0] });
-
-    $ws->run->get;
-
-    is(\@log1, ['multi'], 'first callback received message');
-    is(\@log2, ['multi'], 'second callback received message');
+    $ws->on_error(sub { push @order, 'second' });
+    my $send = $ws->try_send_text('hello');
+    is \@args, [$error];
+    is \@order, ['first'];
+    ok !$send->is_ready;
+    $gate->done;
+    ok !$send->get;
+    is \@order, ['first', 'second'];
+    is \@warnings, [match qr/handler failed/];
+    $ws->connection->_mark_complete;
+    ok !$ws->try_send_text('late')->get;
+    is \@order, ['first', 'second'];
 };
 
 done_testing;

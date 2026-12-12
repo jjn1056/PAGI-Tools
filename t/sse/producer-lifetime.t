@@ -9,7 +9,7 @@ subtest 'best effort send returns its pending wire result' => sub {
     my ($gate, @wire, @errors);
     my $sse = PAGI::SSE->new(scope => sse_scope(), receive => sub { die 'unexpected read' },
         send => sub { push @wire, $_[0]; return $gate // Future->done });
-    $sse->on(error => sub { push @errors, [@_] });
+    $sse->on_error(sub { push @errors, [@_] });
     ok !$sse->try_send('before start')->get;
     $sse->start->get;
     ok $sse->try_send('hello')->get;

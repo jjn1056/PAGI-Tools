@@ -24,12 +24,6 @@ sub method        { $_[0]->scope->{method} }
 sub last_event_id { $_[0]->headers->get_single('last-event-id') }
 sub is_started    { $_[0]->is_connected }
 
-sub on {
-    my ($self, $event, $callback) = @_;
-    return $self->on_error($callback) if $event eq 'error';
-    croak "Unknown SSE event '$event' (expected error)";
-}
-
 async sub start {
     my ($self, %opts) = @_;
     return $self if $self->is_closed;
@@ -210,6 +204,13 @@ return it to a caller that will await it. Sends reach the server in call
 order. Cancelling a waiter leaves a send already handed to the server in
 progress.
 
+=head2 on_error
+
+C<< $sse->on_error($callback) >> registers a handler for failed
+best-effort sends. Each handler receives C<($sse, $error)>. The helper
+awaits them in order, warns if one fails and continues with the next.
+It releases the handlers at scope end.
+
 =head1 CONNECTION LIFETIME
 
 C<connection_state> progresses from C<pending> to C<started>, C<closing>
@@ -227,8 +228,7 @@ server-side diagnostics. If the close send fails, let the failure reach the
 server so it can end the scope. Closing the current stream allows the browser to
 reconnect. To convey a final message to the page, send it before closing.
 
-C<on_error> callbacks receive C<($sse, $error)>. C<< on(error => $callback) >>
-is the named form. For a synchronous callback at scope end, register
+For a synchronous callback at scope end, register
 C<< $sse->connection->on_end(sub ($reason, $detail) { ... }) >>. The callback's
 return value is ignored.
 

@@ -34,7 +34,7 @@ sub prepare {
     $self->{_connection_state} = $class->_initial_state;
     $self->{_on_error} = [];
     weaken(my $weak_self = $self);
-    $self->connection->on_end(sub { $weak_self->_release_callbacks if $weak_self });
+    $self->connection->on_end(sub { $weak_self->{_on_error} = [] if $weak_self });
     return;
 }
 
@@ -273,13 +273,6 @@ sub is_writable {
     return $t->buffered_amount < $high ? 1 : 0;
 }
 
-sub _release_callbacks {
-    my ($self) = @_;
-    $self->{_on_error} = [];
-    return;
-}
-
-# Register callback to run on errors
 sub on_error {
     my ($self, $callback) = @_;
     push @{$self->{_on_error}}, $callback unless $self->is_closed;
@@ -292,10 +285,7 @@ async sub _trigger_error {
 
     for my $cb (@{$self->{_on_error}}) {
         eval {
-            my $r = $cb->($self->_error_callback_args($error));
-            if (blessed($r) && $r->isa('Future')) {
-                await $r;
-            }
+            await Future->wrap(scalar $cb->($self->_error_callback_args($error)));
         };
         if ($@) {
             warn $self->_on_error_warning_name . " on_error callback error: $@";
