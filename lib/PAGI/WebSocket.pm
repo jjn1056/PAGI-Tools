@@ -485,12 +485,45 @@ The helper releases these callbacks at scope end.
 
 C<await $ws-E<gt>keepalive($interval, $timeout)> asks the server to
 manage ping/pong. Intervals are in seconds. Zero disables the timer.
-The timeout is optional. C<buffered_amount>, C<high_water_mark>,
-C<low_water_mark>, C<is_writable>, C<on_high_water> and C<on_drain>
-delegate to the optional transport. Without one, the amount is zero,
-the marks are undefined, and C<is_writable> is true.
+The timeout is optional. Await each send to let the server pace the
+writer. For a look at the outbound buffer, see L</Watching the transport>.
 
 =head1 COOKBOOK
+
+=head2 Watching the transport
+
+Suppose a dashboard can skip stale readings from an asynchronous
+source C<$sensor>. Check the queued byte count before sending another
+update. Without a transport the count is unknown, so this example just
+awaits each send.
+
+    my $transport = $ws->transport;
+    await $ws->connection->run_until_end(async sub {
+        while (defined(my $reading = await $sensor->next)) {
+            next if $transport && $transport->buffered_amount > 32_768;
+            await $ws->send_json($reading);
+        }
+    });
+
+If your server supports both watermark callbacks and the sensor can
+pause, stop the source instead of dropping readings.
+
+    my $transport = $ws->transport;
+    $transport->on_high_water(sub { $sensor->pause });
+    $transport->on_drain(sub { $sensor->resume });
+
+    await $ws->connection->run_until_end(async sub {
+        while (defined(my $reading = await $sensor->next)) {
+            await $ws->send_json($reading);
+        }
+    });
+
+In both examples C<run_until_end> stops a pending sensor read when
+the connection ends. After the loop, C<< await $ws->close if $ws->is_connected >>.
+
+Wait for C<on_drain> to resume the sensor. The buffer can fall below
+the high watermark while the server is still waiting for it to reach
+the low watermark. See L<PAGI::Spec::Www/Transport Flow Control>.
 
 =head2 Stop waiting for application work when the peer leaves
 

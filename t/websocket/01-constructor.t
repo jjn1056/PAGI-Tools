@@ -139,8 +139,8 @@ subtest 'defaults for optional scope keys' => sub {
 subtest 'a websocket scope without pagi.connection is refused' => sub {
     like(
         dies { PAGI::WebSocket->new(scope => { type => 'websocket', headers => [] }, receive => sub {}, send => sub {}) },
-        qr/^PAGI::WebSocket requires pagi\.connection capabilities /,
-        'PAGI::Spec::Www 0.6 requires the connection object',
+        qr/^PAGI::WebSocket requires a pagi\.connection object/,
+        'a connection object is required',
     );
 };
 
@@ -148,6 +148,18 @@ subtest 'connection is the scope\'s pagi.connection' => sub {
     my $scope = ws_scope();
     my $ws = PAGI::WebSocket->new(scope => $scope, receive => sub {}, send => sub {});
     ref_is($ws->connection, $scope->{'pagi.connection'}, 'the server-supplied object');
+};
+
+{
+    package Local::Connection;
+    sub on_end {}
+}
+
+subtest 'construction does not probe unused connection methods' => sub {
+    my $connection = bless {}, 'Local::Connection';
+    my $scope = {type => 'websocket', headers => [], 'pagi.connection' => $connection};
+    my $ws = PAGI::WebSocket->new(scope => $scope, receive => sub {}, send => sub {});
+    ref_is $ws->connection, $connection;
 };
 
 done_testing;

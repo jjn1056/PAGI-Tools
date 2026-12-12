@@ -25,8 +25,8 @@ sub prepare {
     my $type = $class->_scope_type;
     croak "$class requires scope type '$type', got '$scope->{type}'"
         unless ($scope->{type} // '') eq $type;
-    # PAGI::Spec::Www 0.6: servers provide pagi.connection on every scope.
-    $class->_require_connection($scope);
+    croak "$class requires a pagi.connection object"
+        unless blessed($scope->{'pagi.connection'});
 
     $self->SUPER::prepare($args);
     $self->{receive} = $receive;
@@ -76,11 +76,7 @@ sub _handshake_headers {
         croak 'handshake headers require name/value pairs'
             unless ref($pair) eq 'ARRAY' && @$pair == 2;
         my ($name, $value) = @$pair;
-        croak 'handshake header name must be an HTTP token'
-            unless defined($name) && !ref($name) && $name =~ /\A[!#\$%&'*+.^_`|~0-9A-Za-z-]+\z/;
-        $value = $self->_string_value($value);
-        croak 'handshake header value must be bytes' unless defined($value) && utf8::downgrade($value, 1);
-        push @pairs, [$name, $value];
+        push @pairs, [$name, $self->_string_value($value)];
     }
     return \@pairs;
 }
@@ -168,22 +164,6 @@ sub _send_close {
     return $caller;
 }
 
-# Admission and helper cleanup use these public capabilities. A version string
-# is diagnostic context, not proof that the connection implements the contract.
-sub _require_connection {
-    my ($class, $scope) = @_;
-    my $connection = $scope->{'pagi.connection'};
-    my $version = ($scope->{pagi} // {})->{spec_version} // 'unspecified';
-    my @required = qw(response_started is_connected on_end disconnect_reason disconnect_detail run_until_end);
-    push @required, qw(close_code close_reason) if $scope->{type} eq 'websocket';
-    my @missing = blessed($connection)
-        ? grep { !$connection->can($_) } @required : @required;
-    croak "$class requires pagi.connection capabilities " . join(', ', @missing)
-        . " (server reports spec_version $version; current connection contract required)"
-        if @missing;
-    return $connection;
-}
-
 sub _refuse {
     my ($self, $label, @targets) = @_;
     my $connection = $self->connection;
@@ -226,51 +206,6 @@ sub connection_state {
 sub is_closed {
     my $self = shift;
     return $self->connection_state eq 'closed';
-}
-
-# Outbound flow-control introspection (delegates to the pagi.transport handle)
-sub buffered_amount {
-    my $self = shift;
-    my $t = $self->transport;
-    return 0 unless $t;
-    return $t->buffered_amount;
-}
-
-sub high_water_mark {
-    my $self = shift;
-    my $t = $self->transport;
-    return undef unless $t && $t->can('high_water_mark');
-    return $t->high_water_mark;
-}
-
-sub low_water_mark {
-    my $self = shift;
-    my $t = $self->transport;
-    return undef unless $t && $t->can('low_water_mark');
-    return $t->low_water_mark;
-}
-
-sub on_high_water {
-    my ($self, $cb) = @_;
-    my $t = $self->transport;
-    $t->on_high_water($cb) if $t && $t->can('on_high_water');
-    return $self;
-}
-
-sub on_drain {
-    my ($self, $cb) = @_;
-    my $t = $self->transport;
-    $t->on_drain($cb) if $t && $t->can('on_drain');
-    return $self;
-}
-
-sub is_writable {
-    my $self = shift;
-    my $t = $self->transport;
-    return 1 unless $t;
-    my $high = $self->high_water_mark;
-    return 1 unless defined $high;
-    return $t->buffered_amount < $high ? 1 : 0;
 }
 
 sub on_error {

@@ -218,9 +218,10 @@ and C<closed>. C<is_started> and C<is_connected> are true while the helper
 can issue stream events. C<is_closed>, C<disconnect_reason> and
 C<disconnect_detail> read terminal facts from the connection. The helper
 uses C<connection> to learn when the peer leaves, leaving C<$receive>
-available for the request body. Transport flow-control accessors include
-C<buffered_amount>, C<is_writable>, C<high_water_mark>, C<low_water_mark>,
-C<on_high_water> and C<on_drain>.
+available for the request body. Await each send to let the server pace
+the stream. For the optional C<< $sse->transport >> handle, see
+L<PAGI::WebSocket/Watching the transport>. The same examples work
+with C<< $sse->send_json >>.
 
 C<< await $sse->close >> waits for the terminal send. Concurrent closes
 join that send. An optional C<< reason => 'job_complete' >> supplies

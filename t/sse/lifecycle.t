@@ -31,6 +31,14 @@ for my $case ([[], undef], [['0'], '0'], [[''], ''], [[qw(a b)], undef]) {
     is $sse->connection_state, 'pending';
 }
 
+subtest 'start accepts a header object with repeated names' => sub {
+    my @wire;
+    my $sse = feed(sse_scope(), sub { push @wire, $_[0]; Future->done });
+    my $headers = PAGI::Headers->new([['X-Tag', 'a'], ['X-Tag', 'b']]);
+    $sse->start(headers => $headers)->get;
+    is $wire[0]{headers}, [['x-tag', 'a'], ['x-tag', 'b']];
+};
+
 my $response = PAGI::Response->new(status => 204);
 subtest 'handshake in progress' => sub {
     my $scope = sse_scope();

@@ -2,6 +2,8 @@ use strict;
 use warnings;
 use Test2::V0;
 use Future;
+use Future::AsyncAwait;
+use PAGI::Test::Client;
 use PAGI::WebSocket;
 use PAGI::Response::Text;
 use lib 't/lib';
@@ -156,4 +158,40 @@ subtest 'two close callers after accept share one close' => sub {
     is [map { $_->{type} } @$sent], [qw(websocket.accept websocket.close)];
     $ws->connection->_mark_complete;
 };
+
+{
+    package Local::Header;
+    use overload '""' => sub { 'one' };
+}
+
+subtest 'accept copies ordered pairs and stringifies values' => sub {
+    my ($ws, $sent) = helper_with_send();
+    my $pairs = [['x-tag', bless({}, 'Local::Header')], ['x-tag', "\xff"]];
+    $ws->accept(headers => $pairs)->get;
+    $pairs->[1][1] = 'changed';
+    is $sent->[0]{headers}, [['x-tag', 'one'], ['x-tag', "\xff"]];
+};
+
+subtest 'odd header lists fail before calling send' => sub {
+    my ($ws, $sent) = helper_with_send();
+    like dies { $ws->accept(headers => ['x-tag'])->get }, qr/name\/value pairs/;
+    is $sent, [];
+};
+
+subtest 'the sender validates header names and bytes' => sub {
+    for my $case (['bad name', 'ok', qr/RFC 9110 token/], ['x-tag', "\x{100}", qr/encode it to bytes/]) {
+        my ($name, $value, $problem) = @$case;
+        my $error;
+        my $client = PAGI::Test::Client->new(app => async sub {
+            my ($scope, $receive, $send) = @_;
+            my $ws = PAGI::WebSocket->new(scope => $scope, receive => $receive, send => $send);
+            eval { await $ws->accept(headers => [$name, $value]) };
+            $error = $@;
+            await $ws->close_or_deny;
+        });
+        ok $client->websocket('/')->refused;
+        like $error, $problem;
+    }
+};
+
 done_testing;
