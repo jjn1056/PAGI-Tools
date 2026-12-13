@@ -27,6 +27,10 @@ subtest 'a message exception fails the loop directly' => sub {
 
 subtest 'try_send waits for error handlers in order and warns if one fails' => sub {
     { package Local::Socket; use parent 'PAGI::WebSocket' }
+    {
+        package Local::HandlerError;
+        use overload bool => sub { 0 }, '""' => sub { "second failed\n" }, fallback => 1;
+    }
     my $error = bless {}, 'Local::SendError';
     my $ws = Local::Socket->new(scope => ws_scope(), receive => sub { die },
         send => sub { $_[0]{type} eq 'websocket.send' ? Future->fail($error) : Future->done });
@@ -36,6 +40,9 @@ subtest 'try_send waits for error handlers in order and warns if one fails' => s
     local $SIG{__WARN__} = sub { push @warnings, @_ };
     $ws->on_error(async sub {
         @first = @_;
+        # Mutating a handler's arguments must not change the next handler's.
+        $_[0] = undef;
+        $_[1] = 'handled';
         push @order, 'first';
         await $gate;
         die "handler failed\n";
@@ -43,6 +50,7 @@ subtest 'try_send waits for error handlers in order and warns if one fails' => s
     $ws->on_error(sub {
         @second = @_;
         push @order, 'second';
+        die bless {}, 'Local::HandlerError';
     });
     my $send = $ws->try_send_text('hello');
     is \@first, [exact_ref($ws), exact_ref($error)];
@@ -52,7 +60,10 @@ subtest 'try_send waits for error handlers in order and warns if one fails' => s
     ok !$send->get;
     is \@order, ['first', 'second'];
     is \@second, [exact_ref($ws), exact_ref($error)];
-    is \@warnings, [match qr/Local::Socket on_error callback error: handler failed/];
+    is \@warnings, [
+        match(qr/Local::Socket on_error callback error: handler failed/),
+        match(qr/Local::Socket on_error callback error: second failed/),
+    ];
     $ws->connection->_mark_complete;
     ok !$ws->try_send_text('late')->get;
     is \@order, ['first', 'second'];

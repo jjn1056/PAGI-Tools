@@ -154,7 +154,7 @@ sub on_error {
     unless ($self->{_on_error}) {
         $self->{_on_error} = [];
         weaken(my $weak_self = $self);
-        $self->connection->on_end(sub { delete $weak_self->{_on_error} if $weak_self });
+        $self->connection->on_end(sub { delete $weak_self->{_on_error} if defined $weak_self });
     }
     push @{$self->{_on_error}}, $callback;
     return $self;
@@ -165,12 +165,12 @@ async sub _trigger_error {
     # A handler registered during dispatch starts with the next failure.
     my @handlers = @{ $self->{_on_error} // [] };
     for my $cb (@handlers) {
-        eval {
-            await Future->wrap(scalar $cb->($self, $error));
+        my @args = ($self, $error);  # keep changes to @_ local to each handler
+        my $ok = eval {
+            await Future->wrap(scalar $cb->(@args));
+            1;
         };
-        if ($@) {
-            warn ref($self) . " on_error callback error: $@";
-        }
+        warn ref($self) . " on_error callback error: $@" unless $ok;
     }
 }
 

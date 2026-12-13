@@ -16,7 +16,13 @@ package Local::Connection {
     }
 }
 
-for my $case (['PAGI::WebSocket', 'websocket', 'accept'], ['PAGI::SSE', 'sse', 'start']) {
+# A closed feed evaluates to false even while its callbacks still hold it.
+package Local::Feed {
+    use parent 'PAGI::SSE';
+    use overload bool => sub { $_[0]->is_started }, fallback => 1;
+}
+
+for my $case (['PAGI::WebSocket', 'websocket', 'accept'], ['Local::Feed', 'sse', 'start']) {
     my ($class, $type, $open) = @$case;
     my $new = sub {
         my ($conn) = @_;
@@ -38,7 +44,7 @@ for my $case (['PAGI::WebSocket', 'websocket', 'accept'], ['PAGI::SSE', 'sse', '
             weaken($weak = $stream);
             $stream->on_error(sub {});
         }
-        is $weak, undef;
+        ok !defined $weak;
         $conn->_mark_complete;
     };
 
@@ -74,7 +80,7 @@ for my $case (['PAGI::WebSocket', 'websocket', 'accept'], ['PAGI::SSE', 'sse', '
                 $stream->on_error(sub { $stream->path });
                 is $conn->{registrations}, 1, 'late registration ignored';
             }
-            is $weak, undef, 'no cycle through either callback';
+            ok !defined $weak, 'no cycle through either callback';
         };
     }
 }
