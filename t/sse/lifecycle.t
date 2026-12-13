@@ -22,6 +22,9 @@ sub feed {
         send => $send // sub { Future->done });
 }
 
+like dies { feed(sse_scope(type => 'websocket')) },
+    qr/requires scope type 'sse', got 'websocket'/, 'reject a WebSocket before starting the feed';
+
 for my $case ([[], undef], [['0'], '0'], [[''], ''], [[qw(a b)], undef]) {
     my $sse = feed(sse_scope(method => 'POST', path_params => {job => 'reports'},
         headers => [map { ['last-event-id', $_] } @{$case->[0]}]));

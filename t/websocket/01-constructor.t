@@ -40,8 +40,8 @@ subtest 'dies on non-websocket scope type' => sub {
 
     like(
         dies { PAGI::WebSocket->new(scope => $scope, receive => $receive, send => $send) },
-        qr/websocket/i,
-        'dies with message about websocket'
+        qr/requires scope type 'websocket', got 'http'/,
+        'names both the expected and actual protocol'
     );
 };
 

@@ -15,10 +15,6 @@ use Scalar::Util qw(blessed weaken);
 
 sub prepare {
     my ($self, $args) = @_;
-    my $type = $self->_scope_type;
-    my $actual = $self->scope->{type} // '';
-    croak ref($self) . " requires scope type '$type', got '$actual'" unless $actual eq $type;
-
     $self->SUPER::prepare($args);
     $self->{_connection_state} = $self->_initial_state;
     $self->{_on_error} = [];

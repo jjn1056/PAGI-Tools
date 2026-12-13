@@ -7,12 +7,20 @@ use Carp qw(croak);
 use Future::AsyncAwait;
 use Future;
 
-sub _scope_type { 'websocket' }
 sub _initial_state { 'connecting' }
 sub _open_state { 'connected' }
 
 sub _error_callback_args { my ($self, $error) = @_; return ($error) }
 sub _on_error_warning_name { 'PAGI::WebSocket' }
+
+sub prepare {
+    my ($self, $args) = @_;
+    my $type = $self->scope->{type} // '';
+    croak "PAGI::WebSocket requires scope type 'websocket', got '$type'"
+        unless $type eq 'websocket';
+    $self->SUPER::prepare($args);
+    return;
+}
 
 sub subprotocols { return $_[0]->scope->{subprotocols} // [] }
 sub close_code   { return $_[0]->connection->close_code }

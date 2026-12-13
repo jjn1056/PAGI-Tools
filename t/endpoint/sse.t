@@ -4,7 +4,9 @@ use Test2::V0;
 use Future;
 use Future::AsyncAwait;
 use PAGI::Response;
+use PAGI::App::URLMap;
 use PAGI::Test::Client;
+use PAGI::Test::ConnectionState;
 use PAGI::App::Endpoint::SSE;
 use lib 't/lib';
 use PAGITest::SSE qw(sse_scope);
@@ -31,10 +33,20 @@ sub dispatch {
     return $endpoint->to_app->($scope, sub { die 'unexpected request read' }, $send);
 }
 
+subtest 'an HTTP request to an SSE mount fails before on_connect' => sub {
+    my ($connects, $reads, $writes) = (0, 0, 0);
+    my $ep = Local::Feed->new(connect => async sub { ++$connects });
+    my $app = PAGI::App::URLMap->new->mount('/chat' => $ep)->to_app;
+    my $scope = {type => 'http', method => 'GET', path => '/chat',
+        'pagi.connection' => PAGI::Test::ConnectionState->new};
+    like dies { $app->($scope, sub { ++$reads }, sub { ++$writes })->get },
+        qr/requires scope type 'sse', got 'http'/;
+    is [$connects, $reads, $writes], [0, 0, 0];
+};
+
 subtest 'default start parks the app and leaves the request body alone' => sub {
     my $ep = PAGI::App::Endpoint::SSE->new;
     like dies { PAGI::App::Endpoint::SSE->to_app }, qr/endpoint instance/;
-    like dies { dispatch($ep, sse_scope(type => 'http'), sub {})->get }, qr/scope type 'sse'/;
     my $scope = sse_scope();
     my @wire;
     my $app = dispatch($ep, $scope, sub { push @wire, $_[0]{type}; Future->done });

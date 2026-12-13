@@ -6,7 +6,9 @@ use Future::AsyncAwait;
 use PAGI::App::Endpoint::WebSocket;
 use PAGI::Response::Text;
 use PAGI::Response::Stream;
+use PAGI::App::URLMap;
 use PAGI::Test::Client;
+use PAGI::Test::ConnectionState;
 use lib 't/lib';
 use PAGITest::Connected qw(ws_scope receive_from send_to);
 
@@ -44,7 +46,16 @@ package Local::JSON {
 
 like dies { Local::Socket->to_app }, qr/instance/;
 my $unused = sub { die "unexpected channel use\n" };
-like dies { Local::Socket->new->to_app->({type => 'http'}, $unused, $unused)->get }, qr/scope type 'websocket'/;
+subtest 'an HTTP request to a WebSocket mount fails before on_connect' => sub {
+    my ($connects, $reads, $writes) = (0, 0, 0);
+    my $ep = Local::Socket->new(connect => async sub { ++$connects });
+    my $app = PAGI::App::URLMap->new->mount('/chat' => $ep)->to_app;
+    my $scope = {type => 'http', method => 'GET', path => '/chat',
+        'pagi.connection' => PAGI::Test::ConnectionState->new};
+    like dies { $app->($scope, sub { ++$reads }, sub { ++$writes })->get },
+        qr/requires scope type 'websocket', got 'http'/;
+    is [$connects, $reads, $writes], [0, 0, 0];
+};
 
 subtest 'typed readers await each message before dispatching the next' => sub {
     for my $case (

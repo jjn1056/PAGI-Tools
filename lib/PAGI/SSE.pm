@@ -7,7 +7,6 @@ use Carp qw(croak);
 use Future;
 use Future::AsyncAwait;
 
-sub _scope_type { 'sse' }
 sub _initial_state { 'pending' }
 sub _open_state { 'started' }
 sub _on_error_warning_name { 'PAGI::SSE' }
@@ -15,6 +14,9 @@ sub _error_callback_args { return @_ }
 
 sub prepare {
     my ($self, $args) = @_;
+    my $type = $self->scope->{type} // '';
+    croak "PAGI::SSE requires scope type 'sse', got '$type'"
+        unless $type eq 'sse';
     $self->SUPER::prepare($args);
     $self->{keepalive_interval} = $args->{keepalive_interval} // 0;
     return;
