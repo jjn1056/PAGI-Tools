@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use Future;
 use Future::AsyncAwait;
+use PAGI::Headers;
 use PAGI::Test::Client;
 use PAGI::WebSocket;
 use PAGI::Response::Text;
@@ -175,9 +176,24 @@ subtest 'accept copies ordered pairs and stringifies values' => sub {
     is $sent->[0]{headers}, [['x-tag', 'one'], ['x-tag', "\xff"]];
 };
 
-subtest 'odd header lists fail before calling send' => sub {
+subtest 'accept distinguishes omitted, empty, flat and snapshot headers' => sub {
+    my ($plain, $wire) = helper_with_send();
+    $plain->accept->get;
+    ok !exists $wire->[0]{headers};
+    my $pairs = [['x-tag', '0']];
+    for my $case ([[], []], [['x-tag' => '0'], $pairs], [PAGI::Headers->new($pairs), $pairs]) {
+        my ($input, $expected) = @$case;
+        my ($ws, $sent) = helper_with_send();
+        $ws->accept(headers => $input)->get;
+        is $sent->[0]{headers}, $expected;
+    }
+};
+
+subtest 'malformed header lists fail before calling send' => sub {
     my ($ws, $sent) = helper_with_send();
-    like dies { $ws->accept(headers => ['x-tag'])->get }, qr/name\/value pairs/;
+    for my $bad (['x-tag'], [['x-tag', 'a', 'b']]) {
+        like dies { $ws->accept(headers => $bad)->get }, qr/name\/value pairs/;
+    }
     is $sent, [];
 };
 

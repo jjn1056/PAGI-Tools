@@ -69,6 +69,13 @@ sub to_app {
     return $app;
 }
 
+# Structured values can take another path, e.g. JSON for an SSE event.
+sub _string_value {
+    my ($value) = @_;
+    return $value unless ref $value;
+    return overload::Method($value, '""') ? "$value" : undef;
+}
+
 # A value stringified: a string as it is, an object that overloads
 # stringification as its string, undef as undef. Any other reference
 # croaks, naming the argument. For a value an object is a reasonable thing
@@ -76,9 +83,9 @@ sub to_app {
 sub stringified {
     my ($value, $name) = @_;
     return undef unless defined $value;
-    Carp::croak("$name must be a string, or an object that stringifies")
-        if ref $value && !overload::Method($value, '""');
-    return "$value";
+    return "$value" unless ref $value;
+    return _string_value($value)
+        // Carp::croak("$name must be a string, or an object that stringifies");
 }
 
 # Common file extensions and the media types they name.

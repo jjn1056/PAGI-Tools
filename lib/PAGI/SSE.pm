@@ -6,6 +6,8 @@ use parent 'PAGI::HTTPConnection::_Protocol';
 use Carp qw(croak);
 use Future;
 use Future::AsyncAwait;
+use PAGI::Headers ();
+use PAGI::Utils ();
 
 sub _initial_state { 'pending' }
 sub _open_state { 'started' }
@@ -32,7 +34,7 @@ async sub start {
     croak 'SSE start requires an unanswered request'
         if $self->{_accept_attempted} || $self->{_refusing} || $self->connection->response_started;
     my $event = {type => 'sse.start', status => $opts{status} // 200};
-    $event->{headers} = $self->_handshake_headers($opts{headers}) if exists $opts{headers};
+    $event->{headers} = PAGI::Headers->as_pairs($opts{headers}) if exists $opts{headers};
     await $self->_send_handshake($event);
     my $interval = $self->{keepalive_interval};
     await $self->keepalive($interval) if $interval > 0 && $self->is_started;
@@ -64,7 +66,7 @@ async sub _emit {
 
 async sub send {
     my ($self, $text) = @_;
-    return await $self->_emit({type => 'sse.send', data => $self->_string_value($text)});
+    return await $self->_emit({type => 'sse.send', data => PAGI::Utils::_string_value($text)});
 }
 
 async sub send_json {
@@ -75,10 +77,10 @@ async sub send_json {
 async sub send_event {
     my ($self, %opts) = @_;
     my $data = $opts{data};
-    $data = $self->_string_value($data) // $self->json_codec->encode($data) if ref $data;
+    $data = PAGI::Utils::_string_value($data) // $self->json_codec->encode($data) if ref $data;
     my $event = {type => 'sse.send', data => $data};
     for my $field (qw(event id)) {
-        $event->{$field} = $self->_string_value($opts{$field}) // $opts{$field}
+        $event->{$field} = PAGI::Utils::_string_value($opts{$field}) // $opts{$field}
             if defined $opts{$field};
     }
     $event->{retry} = $opts{retry} if defined $opts{retry};
@@ -87,7 +89,7 @@ async sub send_event {
 
 async sub send_comment {
     my ($self, $text) = @_;
-    return await $self->_emit({type => 'sse.comment', comment => $self->_string_value($text)});
+    return await $self->_emit({type => 'sse.comment', comment => PAGI::Utils::_string_value($text)});
 }
 
 sub keepalive {
@@ -159,9 +161,9 @@ header returns C<undef>. The application chooses IDs and replay policy.
 =head2 start, decline
 
 C<< await $sse->start >> starts a 200 response. Optional C<status> and
-C<headers> pass response metadata. Headers may be pairs, a flat list in an
-array reference, or a L<PAGI::Headers> object. The server supplies default
-event-stream headers. Only one handshake can answer the request.
+C<headers> pass response metadata. Headers may be pairs, a flat arrayref
+or a header object. See L<PAGI::Headers/as_pairs>. The server supplies
+default event-stream headers. Only one handshake can answer the request.
 
 C<< await $sse->decline($response) >> delegates to a response or an
 application object with C<to_app> using the original scope and channels.

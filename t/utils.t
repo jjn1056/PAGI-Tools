@@ -24,6 +24,13 @@ package Local::Name {
     sub new { bless {}, shift }
 }
 
+subtest 'string values distinguish structured data from text' => sub {
+    is PAGI::Utils::_string_value({}), undef;
+    is PAGI::Utils::_string_value(Local::Name->new), 'Ada';
+    is PAGI::Utils::_string_value(''), '';
+    is PAGI::Utils::_string_value('0'), '0';
+};
+
 subtest 'stringified: strings, numbers and objects that stringify' => sub {
     is PAGI::Utils::stringified('hello', 'name'), 'hello', 'a string';
     is PAGI::Utils::stringified(42, 'name'), '42', 'a number, as a string';

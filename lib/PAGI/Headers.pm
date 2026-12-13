@@ -2,6 +2,9 @@ package PAGI::Headers;
 
 use v5.24;
 use warnings;
+use Carp ();
+use Scalar::Util ();
+use PAGI::Utils ();
 
 sub new {
     my ($class, $pairs) = @_;
@@ -10,6 +13,25 @@ sub new {
 }
 
 sub to_pairs { return [map { [@$_] } @{ $_[0]{pairs} }] }
+
+sub as_pairs {
+    my ($class, $headers) = @_;
+    $headers = $headers->to_pairs
+        if Scalar::Util::blessed($headers) && $headers->isa('PAGI::Headers');
+    Carp::croak('headers must be a list of pairs or a flat list')
+        unless ref($headers) eq 'ARRAY';
+
+    my @items = @$headers;
+    my $nested = ref($items[0]) eq 'ARRAY';
+    my @pairs;
+    while (@items) {
+        my $pair = $nested ? shift @items : [splice @items, 0, 2];
+        Carp::croak('headers require name/value pairs')
+            unless ref($pair) eq 'ARRAY' && @$pair == 2;
+        push @pairs, [$pair->[0], PAGI::Utils::_string_value($pair->[1])];
+    }
+    return \@pairs;
+}
 
 sub get_all {
     my ($self, $name) = @_;
@@ -104,6 +126,21 @@ construction leave the snapshot intact.
 
 Returns a fresh list of name/value pairs in wire order. Changing the returned
 pairs leaves the headers intact.
+
+=head2 as_pairs
+
+    my $pairs = PAGI::Headers->as_pairs(['x-tag' => 'a', 'x-tag' => 'b']);
+    # [['x-tag', 'a'], ['x-tag', 'b']]
+
+This class method prepares outgoing headers for L<PAGI::WebSocket> and
+L<PAGI::SSE>. Pass an arrayref of pairs, a flat arrayref of alternating
+names and values, or a C<PAGI::Headers> object. You get a fresh arrayref
+of pairs in the same order, including repeated fields. Names retain their
+spelling in array input. A header object supplies its lowercase names.
+
+Values that overload stringification are converted to strings. Supply
+byte values as you would for C<$send>. An incomplete pair raises an
+exception before sending. The sender checks field names and bytes.
 
 =head2 get_all
 

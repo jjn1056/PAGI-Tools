@@ -27,6 +27,21 @@ $values->[1] = 'edited';
 is $headers->get_all('x-tag'), ['first', 'second'], 'source and result edits leave snapshot intact';
 is $headers->get_single('x-same'), undef, 'removing an input pair leaves snapshot intact';
 
+subtest 'outgoing headers keep names, bytes and repeated values' => sub {
+    my $src = [['X-Tag', '0'], ['X-Tag', ''], ['x-bin', $bytes]];
+    my $copy = PAGI::Headers->as_pairs($src);
+    is(PAGI::Headers->as_pairs([]), []);
+    is(PAGI::Headers->as_pairs(['X-Tag', '0', 'X-Tag', '', 'x-bin', $bytes]), $src);
+    is(PAGI::Headers->as_pairs(PAGI::Headers->new($src)),
+        [['x-tag', '0'], ['x-tag', ''], ['x-bin', $bytes]]);
+    $src->[0][1] = 'changed';
+    $copy->[1][1] = 'changed';
+    is [$copy->[0], $src->[1], $copy->[2]],
+        [['X-Tag', '0'], ['X-Tag', ''], ['x-bin', $bytes]];
+    like dies { PAGI::Headers->as_pairs(['x']) }, qr/name\/value pairs/;
+    like dies { PAGI::Headers->as_pairs([['x', 1, 2]]) }, qr/name\/value pairs/;
+};
+
 subtest 'Content-Type readers' => sub {
     my $value = ' Multipart/Form-Data ; Boundary="X;Y"; Note="say \"hi\""; TOKEN=Foo ';
     my $h = PAGI::Headers->new([['Content-Type', $value]]);

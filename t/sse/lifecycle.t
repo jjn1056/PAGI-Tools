@@ -42,6 +42,31 @@ subtest 'start accepts a header object with repeated names' => sub {
     is $wire[0]{headers}, [['x-tag', 'a'], ['x-tag', 'b']];
 };
 
+subtest 'start distinguishes omitted, empty and nested headers' => sub {
+    for my $input (undef, [], [['X-Tag', '0']]) {
+        my @sent;
+        my $sse = feed(sse_scope(), sub { push @sent, $_[0]; Future->done });
+        if (defined $input) {
+            $sse->start(headers => $input)->get;
+            is $sent[0]{headers}, $input;
+        } else {
+            $sse->start->get;
+            ok !exists $sent[0]{headers};
+        }
+    }
+};
+
+subtest 'failed header conversion leaves the handshake unanswered' => sub {
+    { package Local::BadHeader; use overload '""' => sub { die "cannot stringify\n" } }
+    my @sent;
+    my $sse = feed(sse_scope(), sub { push @sent, $_[0]; Future->done });
+    like dies { $sse->start(headers => ['x'])->get }, qr/name\/value pairs/;
+    like dies { $sse->start(headers => [['x']])->get }, qr/name\/value pairs/;
+    like dies { $sse->start(headers => ['x' => bless({}, 'Local::BadHeader')])->get },
+        qr/cannot stringify/;
+    is \@sent, [];
+};
+
 my $response = PAGI::Response->new(status => 204);
 subtest 'handshake in progress' => sub {
     my $scope = sse_scope();

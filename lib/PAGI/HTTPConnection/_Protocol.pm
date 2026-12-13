@@ -8,7 +8,6 @@ use namespace::autoclean -also => [qw(receive send)];
 use Carp qw(croak);
 use Future::AsyncAwait;
 use Future;
-use overload ();
 use JSON::MaybeXS ();
 use PAGI::Utils ();
 use Scalar::Util qw(blessed weaken);
@@ -33,31 +32,6 @@ sub _wire_send {
 sub _forward_send {
     my ($self, $event) = @_;
     return $self->_wire_send($event)->without_cancel;
-}
-
-sub _string_value {
-    my ($self, $value) = @_;
-    return undef unless defined $value;
-    return $value unless ref $value;
-    return overload::Method($value, '""') ? "$value" : undef;
-}
-
-sub _handshake_headers {
-    my ($self, $headers) = @_;
-    $headers = $headers->to_pairs if blessed($headers) && $headers->isa('PAGI::Headers');
-    croak 'handshake headers must be a list of pairs or a flat list'
-        unless ref($headers) eq 'ARRAY';
-    my @items = @$headers;
-    my @pairs;
-    my $nested = @items && ref($items[0]) eq 'ARRAY';
-    while (@items) {
-        my $pair = $nested ? shift @items : [splice @items, 0, 2];
-        croak 'handshake headers require name/value pairs'
-            unless ref($pair) eq 'ARRAY' && @$pair == 2;
-        my ($name, $value) = @$pair;
-        push @pairs, [$name, $self->_string_value($value)];
-    }
-    return \@pairs;
 }
 
 sub json_codec {

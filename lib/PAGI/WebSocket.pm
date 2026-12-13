@@ -6,6 +6,8 @@ use parent 'PAGI::HTTPConnection::_Protocol';
 use Carp qw(croak);
 use Future::AsyncAwait;
 use Future;
+use PAGI::Headers ();
+use PAGI::Utils ();
 
 sub _initial_state { 'connecting' }
 sub _open_state { 'connected' }
@@ -46,7 +48,7 @@ async sub accept {
     };
     $event->{subprotocol} = $opts{subprotocol} if exists $opts{subprotocol};
     if (exists $opts{headers}) {
-        $event->{headers} = $self->_handshake_headers($opts{headers});
+        $event->{headers} = PAGI::Headers->as_pairs($opts{headers});
     }
 
     await $self->_send_handshake($event);
@@ -65,7 +67,7 @@ sub close {
         unless $self->is_connected;
     my ($code, $reason) = @args;
     if (defined $reason) {
-        defined($reason = $self->_string_value($reason))
+        defined($reason = PAGI::Utils::_string_value($reason))
             or croak 'close reason must be a string or an object that overloads stringification';
     }
     return $self->_send_close({
@@ -109,7 +111,7 @@ async sub send_text {
     my ($self, $text) = @_;
 
     $self->_require_accepted;
-    defined($text = $self->_string_value($text))
+    defined($text = PAGI::Utils::_string_value($text))
         or croak 'send_text requires a string or an object that overloads stringification';
 
     await $self->_forward_send({
@@ -125,7 +127,7 @@ async sub send_bytes {
     my ($self, $bytes) = @_;
 
     $self->_require_accepted;
-    defined($bytes = $self->_string_value($bytes))
+    defined($bytes = PAGI::Utils::_string_value($bytes))
         or croak 'send_bytes requires a string or an object that overloads stringification';
     defined($bytes = _byte_string($bytes))
         or croak 'send_bytes must be encoded bytes: it contains a character above 0xFF; encode text first, or use send_text';
@@ -353,8 +355,8 @@ enabling keepalive. If acceptance fails, the Future carries the handshake
 error. Let it propagate, or send an HTTP refusal if the connection is live
 and C<< $ws->connection->response_started >> is false. To select a protocol
 use C<< accept(subprotocol => $chosen) >>. Optional C<headers> takes
-name/value pairs, a flat array of alternating names and values, or a
-L<PAGI::Headers> object. C<receive> skips a queued C<websocket.connect>.
+pairs, a flat arrayref or a header object. See L<PAGI::Headers/as_pairs>.
+C<receive> skips a queued C<websocket.connect>.
 
 =head2 deny, close_or_deny
 
