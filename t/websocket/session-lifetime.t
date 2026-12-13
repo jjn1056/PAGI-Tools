@@ -147,7 +147,7 @@ subtest 'each_json propagates a failed callback Future' => sub {
         receive => sub { Future->done(shift @queue) });
     $ws->accept->get;
     my (@errors, @invalid);
-    $ws->on_error(sub { push @errors, $_[0] });
+    $ws->on_error(sub { push @errors, $_[1] });
     my $loop = $ws->each_json(sub { Future->fail("write failed\n") },
         on_invalid_json => sub { push @invalid, $_[0] });
     ok $loop->is_failed;

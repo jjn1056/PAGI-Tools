@@ -163,10 +163,10 @@ async sub _trigger_error {
 
     for my $cb (@{$self->{_on_error}}) {
         eval {
-            await Future->wrap(scalar $cb->($self->_error_callback_args($error)));
+            await Future->wrap(scalar $cb->($self, $error));
         };
         if ($@) {
-            warn $self->_on_error_warning_name . " on_error callback error: $@";
+            warn ref($self) . " on_error callback error: $@";
         }
     }
 }

@@ -63,7 +63,7 @@ subtest 'try_send_* failures reach on_error' => sub {
     for my $m (qw(try_send_text try_send_bytes try_send_json)) {
         my $ws = connected_ws_that_dies();
         my @errors;
-        $ws->on_error(sub { push @errors, $_[0] });
+        $ws->on_error(sub { push @errors, $_[1] });
         is($ws->$m($m eq 'try_send_json' ? { a => 1 } : 'x')->get, 0, "$m: a send error returns 0");
         is(scalar @errors, 1, "$m: and is reported once");
         like($errors[0], qr/real send error/, "$m: with the error itself");
@@ -72,7 +72,7 @@ subtest 'try_send_* failures reach on_error' => sub {
     my @errors;
     my $ws = PAGI::WebSocket->new(scope => ws_scope(path => '/ws'), receive => sub { Future->done }, send => sub { Future->done });
     $ws->accept->get;
-    $ws->on_error(sub { push @errors, $_[0] });
+    $ws->on_error(sub { push @errors, $_[1] });
     is($ws->try_send_text(bless {}, 'PAGITest::NotAString')->get, 0, 'a value that is not a string returns 0');
     like($errors[-1], qr/send_text requires a string or an object that overloads stringification/,
         'and the refusal is reported');

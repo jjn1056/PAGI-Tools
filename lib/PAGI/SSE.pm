@@ -11,8 +11,6 @@ use PAGI::Utils ();
 
 sub _initial_state { 'pending' }
 sub _open_state { 'started' }
-sub _on_error_warning_name { 'PAGI::SSE' }
-sub _error_callback_args { return @_ }
 
 sub prepare {
     my ($self, $args) = @_;
@@ -210,10 +208,15 @@ progress.
 
 =head2 on_error
 
+    $sse->on_error(sub ($stream, $error) {
+        warn "Update on " . $stream->path . " failed: $error";
+    });
+
 C<< $sse->on_error($callback) >> registers a handler for failed
 best-effort sends. Each handler receives C<($sse, $error)>. The helper
 awaits them in order, warns if one fails and continues with the next.
-It releases the handlers at scope end.
+It releases the handlers at scope end. C<on_error> returns the stream.
+You can register a handler before C<start>.
 
 =head1 CONNECTION LIFETIME
 

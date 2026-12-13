@@ -55,9 +55,10 @@ subtest 'all JSON helpers use the socket codec' => sub {
     my $bad = sub {};
     ok $ws->send_json($bad)->is_failed, 'ordinary send propagates encode error';
     my @errors;
-    $ws->on_error(sub { push @errors, $_[0] });
+    $ws->on_error(sub { push @errors, $_[1] });
     ok !$ws->try_send_json($bad)->get, 'safe send reports failure';
     is scalar @errors, 1;
+    ok defined $errors[0], 'handler receives the encoding error';
     $ws->close->get;
 };
 

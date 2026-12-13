@@ -24,6 +24,9 @@ package Presence {
     async sub on_connect ($self, $sse) {
         await $sse->start;
         return unless $sse->is_started;
+        $sse->on_error(sub ($stream, $error) {
+            warn "Broadcast to " . $stream->root_path . " failed: $error";
+        });
         $self->watchers->{refaddr($sse)} = $sse;
         await $self->publish_count;
     }

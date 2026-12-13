@@ -20,9 +20,10 @@ subtest 'best effort send returns its pending wire result' => sub {
         {type => 'sse.send', data => 'hello'}, {type => 'sse.comment', comment => 'tick'},
         {type => 'sse.send', data => 'null'}, {type => 'sse.send', data => 'job', id => '2'},
     ];
-    $gate = Future->fail("wire failed\n");
+    my $error = bless {}, 'Local::SendError';
+    $gate = Future->fail($error);
     ok !$sse->try_send('failed')->get;
-    is \@errors, [[$sse, "wire failed\n"]];
+    is \@errors, [[exact_ref($sse), exact_ref($error)]];
     $gate = Future->new;
     my $send = $sse->try_send('pending');
     $sse->connection->_mark_disconnected('client_closed');

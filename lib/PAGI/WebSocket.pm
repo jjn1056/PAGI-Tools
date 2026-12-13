@@ -12,9 +12,6 @@ use PAGI::Utils ();
 sub _initial_state { 'connecting' }
 sub _open_state { 'connected' }
 
-sub _error_callback_args { my ($self, $error) = @_; return ($error) }
-sub _on_error_warning_name { 'PAGI::WebSocket' }
-
 sub prepare {
     my ($self, $args) = @_;
     my $type = $self->scope->{type} // '';
@@ -483,13 +480,17 @@ handle one loop differently. Reading continues if the socket is still open.
 
 =head2 on_error
 
-    $ws->on_error(sub ($error) { warn "Notification failed: $error" });
+    $ws->on_error(sub ($socket, $error) {
+        warn "Notification on " . $socket->path . " failed: $error";
+    });
 
 A failed C<try_send_text>, C<try_send_bytes> or C<try_send_json> calls
-each handler with the error and waits for it before calling the next.
-If a handler dies, the helper warns and continues. The send returns
+each handler with C<($ws, $error)> and waits for it before calling the
+next. If a handler fails, the helper warns and continues. The send returns
 false. A socket that can no longer send returns false quietly.
-The helper releases these callbacks at scope end.
+
+C<on_error> returns the socket. You can register a handler before
+C<accept>. The socket releases its handlers at scope end.
 
 =head2 keepalive and flow control
 
