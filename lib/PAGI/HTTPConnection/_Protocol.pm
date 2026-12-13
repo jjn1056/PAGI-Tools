@@ -16,9 +16,6 @@ sub prepare {
     my ($self, $args) = @_;
     $self->SUPER::prepare($args);
     $self->{_connection_state} = $self->_initial_state;
-    $self->{_on_error} = [];
-    weaken(my $weak_self = $self);
-    $self->connection->on_end(sub { $weak_self->{_on_error} = [] if $weak_self });
     return;
 }
 
@@ -153,15 +150,21 @@ sub connection_state {
 
 sub on_error {
     my ($self, $callback) = @_;
-    push @{$self->{_on_error}}, $callback unless $self->is_closed;
+    return $self if $self->is_closed;
+    unless ($self->{_on_error}) {
+        $self->{_on_error} = [];
+        weaken(my $weak_self = $self);
+        $self->connection->on_end(sub { delete $weak_self->{_on_error} if $weak_self });
+    }
+    push @{$self->{_on_error}}, $callback;
     return $self;
 }
 
-# Internal: trigger error callbacks
 async sub _trigger_error {
     my ($self, $error) = @_;
-
-    for my $cb (@{$self->{_on_error}}) {
+    # A handler registered during dispatch starts with the next failure.
+    my @handlers = @{ $self->{_on_error} // [] };
+    for my $cb (@handlers) {
         eval {
             await Future->wrap(scalar $cb->($self, $error));
         };
