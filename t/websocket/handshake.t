@@ -192,7 +192,8 @@ subtest 'accept distinguishes omitted, empty, flat and snapshot headers' => sub 
 subtest 'malformed header lists fail before calling send' => sub {
     my ($ws, $sent) = helper_with_send();
     for my $bad (['x-tag'], [['x-tag', 'a', 'b']]) {
-        like dies { $ws->accept(headers => $bad)->get }, qr/name\/value pairs/;
+        like dies { $ws->accept(headers => $bad)->get },
+            qr/name\/value pairs at \Q${\ __FILE__}\E line/;
     }
     is $sent, [];
 };

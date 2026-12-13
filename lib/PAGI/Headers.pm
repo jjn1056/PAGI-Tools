@@ -6,6 +6,9 @@ use Carp ();
 use Scalar::Util ();
 use PAGI::Utils ();
 
+# Report malformed headers at the application's accept or start call.
+our @CARP_NOT = qw(PAGI::WebSocket PAGI::SSE);
+
 sub new {
     my ($class, $pairs) = @_;
     my @pairs = map { [($_->[0] =~ tr/A-Z/a-z/r), $_->[1]] } @{ $pairs // [] };

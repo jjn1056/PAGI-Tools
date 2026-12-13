@@ -60,8 +60,10 @@ subtest 'failed header conversion leaves the handshake unanswered' => sub {
     { package Local::BadHeader; use overload '""' => sub { die "cannot stringify\n" } }
     my @sent;
     my $sse = feed(sse_scope(), sub { push @sent, $_[0]; Future->done });
-    like dies { $sse->start(headers => ['x'])->get }, qr/name\/value pairs/;
-    like dies { $sse->start(headers => [['x']])->get }, qr/name\/value pairs/;
+    for my $bad (['x'], [['x']]) {
+        like dies { $sse->start(headers => $bad)->get },
+            qr/name\/value pairs at \Q${\ __FILE__}\E line/;
+    }
     like dies { $sse->start(headers => ['x' => bless({}, 'Local::BadHeader')])->get },
         qr/cannot stringify/;
     is \@sent, [];
