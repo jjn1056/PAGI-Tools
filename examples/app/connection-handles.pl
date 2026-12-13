@@ -13,7 +13,7 @@ use PAGI::Response::JSON;
 my $app = async sub ($scope, $receive, $send) {
     die "unsupported scope type: $scope->{type}\n" unless $scope->{type} eq 'http';
     my $conn = PAGI::HTTPConnection->new(scope => $scope);
-    return unless $conn->connection->is_connected;
+    return if $conn->is_closed;
     my $transport = $conn->transport;
     my $queued = defined $transport ? $transport->buffered_amount : undef;
     await PAGI::Response::JSON->new(content => { queued_bytes => $queued })->call($scope, $receive, $send);

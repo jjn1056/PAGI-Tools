@@ -5,6 +5,25 @@ use Future;
 use PAGI::Request;
 use PAGI::Test::ConnectionState;
 
+subtest 'reading terminal facts leaves the body alone' => sub {
+    for my $clean (0, 1) {
+        my $connection = PAGI::Test::ConnectionState->new;
+        my $reads = 0;
+        my $req = PAGI::Request->new(
+            scope => { type => 'http', 'pagi.connection' => $connection },
+            receive => sub { ++$reads; die 'unexpected read' },
+        );
+        ok !$req->is_closed;
+        is [$req->disconnect_reason, $req->disconnect_detail], [undef, undef];
+        if ($clean) { $connection->_mark_complete }
+        else { $connection->_mark_disconnected('client_closed', 'tab closed') }
+        ok $req->is_closed;
+        is [$req->disconnect_reason, $req->disconnect_detail],
+            $clean ? [undef, undef] : ['client_closed', 'tab closed'];
+        is $reads, 0;
+    }
+};
+
 my $bytes = "\x00\x85\xA0\xC3\xA0\xC9";
 {
     my $type = 'http';

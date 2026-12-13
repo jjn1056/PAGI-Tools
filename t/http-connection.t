@@ -2,6 +2,7 @@ use v5.24;
 use warnings;
 use Test2::V0;
 use PAGI::HTTPConnection;
+use PAGI::Test::ConnectionState;
 
 my $bytes = "\x85\xA0\xC3\xA0\xC9";
 for my $type (qw(http websocket sse)) {
@@ -36,6 +37,22 @@ subtest 'server handles' => sub {
     is $conn->transport, undef, 'transport is optional';
     $scope->{'pagi.transport'} = $transport;
     is $conn->transport, exact_ref($transport), 'reads the current transport from scope';
+};
+
+subtest 'terminal facts follow the current connection handle' => sub {
+    my $scope = { type => 'http', 'pagi.connection' => PAGI::Test::ConnectionState->new };
+    my $reader = PAGI::HTTPConnection->new(scope => $scope);
+    ok !$reader->is_closed;
+    is [$reader->disconnect_reason, $reader->disconnect_detail], [undef, undef];
+    $reader->connection->_mark_complete;
+    ok $reader->is_closed, 'normal completion ends this scope';
+    is [$reader->disconnect_reason, $reader->disconnect_detail], [undef, undef];
+
+    $scope->{'pagi.connection'} = PAGI::Test::ConnectionState->new;
+    ok !$reader->is_closed, 'a new handle supplies its own state';
+    $reader->connection->_mark_disconnected('client_closed', 'tab closed');
+    ok $reader->is_closed;
+    is [$reader->disconnect_reason, $reader->disconnect_detail], ['client_closed', 'tab closed'];
 };
 
 subtest 'connection handles example' => sub {

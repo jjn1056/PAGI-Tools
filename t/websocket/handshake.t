@@ -17,6 +17,7 @@ subtest 'start producers only after accept completes' => sub {
     my $ws = PAGI::WebSocket->new(scope => $scope, receive => sub { die 'unexpected read' },
         send => sub { $send->(@_); $_[0]{type} eq 'websocket.accept' ? $gate : Future->done });
     my $accept = $ws->accept;
+    ok !$ws->is_closed && !$ws->is_connected, 'awaiting acceptance';
     like dies { $ws->send_text('early')->get }, qr/accept/i;
     like dies { $ws->receive->get }, qr/accept/i;
     like dies { $ws->keepalive(10)->get }, qr/accept/i;
@@ -149,14 +150,16 @@ subtest 'two close callers after accept share one close' => sub {
         return $_[0]{type} eq 'websocket.accept' ? Future->done : $close_gate;
     });
     $ws->accept->get;
+    ok $ws->is_connected && !$ws->is_closed;
     my $one = $ws->close;
     my $two = $ws->close;
     $one->cancel;
-    ok !$ws->is_connected;
+    ok !$ws->is_connected && !$ws->is_closed, 'closing on a live scope';
     $close_gate->done;
     ok $two->is_done;
     is [map { $_->{type} } @$sent], [qw(websocket.accept websocket.close)];
     $ws->connection->_mark_complete;
+    ok $ws->is_closed && !$ws->is_connected;
 };
 
 {

@@ -22,6 +22,10 @@ sub transport    { return $_[0]->scope->{'pagi.transport'} }
 sub client       { return $_[0]->scope->{client} }
 sub http_version { return $_[0]->scope->{http_version} // '1.1' }
 
+sub is_closed         { return !$_[0]->connection->is_connected }
+sub disconnect_reason { return $_[0]->connection->disconnect_reason }
+sub disconnect_detail { return $_[0]->connection->disconnect_detail }
+
 sub cookie {
     my ($self, $name) = @_;
     return $self->cookies->{$name};
@@ -226,6 +230,24 @@ shared resources installed at lifespan startup.
 Returns the server's C<pagi.connection> object for this request. For
 example, C<< $conn->connection->is_connected >> reads its current state.
 See L<PAGI::Spec::Www/Connection State>.
+
+=head2 is_closed
+
+True once this scope has ended, whether the request completed normally
+or the client went away. The server may reuse the HTTP connection for
+another request. A WebSocket or SSE stream can still be waiting for its
+handshake, or already closing, while C<is_closed> is false.
+
+This method and the two below read the server's C<pagi.connection>
+handle without consuming any incoming events. If you build the scope
+yourself, include that handle to use these methods.
+
+=head2 disconnect_reason, disconnect_detail
+
+After an abnormal end, C<disconnect_reason> returns a token such as
+C<client_closed>. Use that token to decide what to do. The server may
+also supply C<disconnect_detail>, free text for your logs. Both return
+C<undef> while the scope is live and after normal completion.
 
 =head2 transport
 

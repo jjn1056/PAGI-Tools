@@ -53,6 +53,7 @@ subtest 'handshake in progress' => sub {
     ok !$sse->can('on'), 'use on_error directly';
     like dies { $sse->close->get }, qr/start/i;
     my $start = $sse->start(headers => ['x-job' => 'demo']);
+    ok !$sse->is_connected && !$sse->is_closed, 'awaiting start';
     ok $sse->start->is_failed;
     ok $sse->decline($response)->is_failed;
     $sse->connection->_mark_disconnected('client_closed');
@@ -128,13 +129,16 @@ subtest 'concurrent close callers await a single ordered send' => sub {
     $sse->connection->on_end(sub { push @callbacks, [@_] });
     $sse->start->get;
     ok $sse->decline($response)->is_failed;
+    ok $sse->is_connected && !$sse->is_closed;
     my $first = $sse->close(reason => 'job_complete');
     my $second = $sse->close;
     is $sse->connection_state, 'closing';
+    ok !$sse->is_connected && !$sse->is_closed, 'closing on a live scope';
     ok !$second->is_ready;
     $first->cancel;
     ok !$wire_close->is_cancelled;
     $sse->connection->_mark_complete;
+    ok $sse->is_closed && !$sse->is_connected;
     ok !$second->is_ready;
     $wire_close->done;
     ok $first->is_cancelled && $second->is_done;

@@ -172,20 +172,9 @@ sub is_connected {
     return $self->connection_state eq $self->_open_state;
 }
 
-# Disconnect reason - why the connection closed
-# Common values: 'client_closed', 'write_error', 'write_timeout', 'idle_timeout',
-# 'read_error', 'protocol_error', 'server_shutdown', 'server_error'
-sub disconnect_reason { return $_[0]->connection->disconnect_reason }
-sub disconnect_detail { return $_[0]->connection->disconnect_detail }
-
 sub connection_state {
     my ($self) = @_;
     return $self->connection->is_connected ? $self->{_connection_state} : 'closed';
-}
-
-sub is_closed {
-    my $self = shift;
-    return $self->connection_state eq 'closed';
 }
 
 sub on_error {
