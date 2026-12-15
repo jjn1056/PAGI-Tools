@@ -1650,13 +1650,12 @@ In callback style the client leaves when the code returns, or dies, unless
 the response is already over; C<stream> then returns nothing. How a stream
 ends is under L</SEMANTICS>.
 
-Once the client has left, a send does nothing and settles on a later turn of
-the event loop, as on a server. An application that runs its work in
-C<< $scope->{'pagi.connection'}->run_until_end >>, and sends its terminal
-event after it only if C<is_connected>, sends once more at most; one that
-keeps sending, on any scope, has not, and the test client warns once,
-at its third discarded send (L<PAGI::Spec::Www/"Example: Work That Stops When
-the Client Leaves">).
+Once the client leaves, the test client's bare send discards output
+and succeeds on a later turn. The third discarded send warns once per
+scope. Check C<is_connected> before sending again. Use C<cancel_on_end>
+for the next read or timer on HTTP, SSE and WebSocket connections.
+Await sends and cleanup separately. Middleware can still return a failure
+after disconnect. See L<PAGI::Test::ConnectionState/cancel_on_end>.
 
 =head1 SEMANTICS
 

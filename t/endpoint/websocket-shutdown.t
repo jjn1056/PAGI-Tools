@@ -1,7 +1,7 @@
 use v5.24;
 use warnings;
 use Test2::V0;
-use File::Temp qw(tempfile);
+use File::Temp qw(tempdir);
 use IO::Socket::INET;
 
 BEGIN {
@@ -19,18 +19,19 @@ use IO::Async::Loop;
 use IO::Async::Stream;
 use Protocol::WebSocket::Frame;
 use PAGI::App::Endpoint::WebSocket;
+use PAGI::Lifespan;
 
 {
     package Local::AuditedSocket;
     use parent 'PAGI::App::Endpoint::WebSocket';
-    use Class::Tiny qw(entered release audit trace);
+    use Class::Tiny qw(entered release trace);
 
     async sub on_receive { die "invalid command\n" }
     async sub on_disconnect {
         my ($self, $ws, $code) = @_;
         $self->entered->done($code);
         await $self->release;
-        print { $self->audit } "visit ended\n" or die "audit write: $!";
+        print { $ws->state->get('audit') } "visit ended\n" or die "audit write: $!";
         push @{$self->trace}, 'wrote audit';
     }
 }
@@ -47,23 +48,15 @@ sub wait_for {
 
 for my $mode (qw(handler_error peer_close)) {
     subtest $mode => sub {
-        my ($audit, $path) = tempfile(UNLINK => 1);
+        my $dir = tempdir(CLEANUP => 1);
+        my $path = "$dir/audit.log";
+        my $audit;
         my ($ended, $entered, $release) = map { Future->new } 1 .. 3;
         my (@trace, @errors, $application);
         my $endpoint = Local::AuditedSocket->new(
-            entered => $entered, release => $release, audit => $audit, trace => \@trace);
-        my $lifespan = async sub {
-            my ($receive, $send) = @_;
-            await $receive->();
-            await $send->({type => 'lifespan.startup.complete'});
-            await $receive->();
-            close $audit or die "audit close: $!";
-            push @trace, 'closed audit';
-            await $send->({type => 'lifespan.shutdown.complete'});
-        };
-        my $app = sub {
+            entered => $entered, release => $release, trace => \@trace);
+        my $dispatch = sub {
             my ($scope, $receive, $send) = @_;
-            return $lifespan->($receive, $send) if $scope->{type} eq 'lifespan';
             $scope->{'pagi.connection'}->on_end(sub { $ended->done(@_) });
             $application = $endpoint->call(@_);
             $application->on_ready(sub {
@@ -71,6 +64,18 @@ for my $mode (qw(handler_error peer_close)) {
             });
             return $application;
         };
+        my $app = PAGI::Lifespan->wrap($dispatch,
+            startup => sub {
+                my ($state) = @_;
+                open $audit, '>>', $path or die "open audit: $!";
+                $state->{audit} = $audit;
+            },
+            shutdown => sub {
+                my ($state) = @_;
+                close $state->{audit} or die "audit close: $!";
+                push @trace, 'closed audit';
+            },
+        );
         my $server = PAGI::Server->new(app => $app, host => '127.0.0.1', port => 0,
             shutdown_timeout => 10, access_log => undef, logger => sub {
                 my ($record) = @_;

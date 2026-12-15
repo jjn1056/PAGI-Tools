@@ -1,35 +1,52 @@
 use v5.24;
 use warnings;
 use Test2::V0;
+$SIG{ALRM} = sub { die "session test timed out\n" };
+alarm 30;
 use Future;
 use Future::AsyncAwait;
 use PAGI::WebSocket;
 use lib 't/lib';
 use PAGITest::Connected qw(ws_scope send_to receive_from);
 
-for my $method (qw(each_message each_text each_bytes each_json)) {
-    subtest "$method stops pending callback work at disconnect" => sub {
-        my $scope = ws_scope();
-        my ($reads, $calls) = (0, 0);
-        my (@sent, @errors);
-        my $work = Future->new;
-        my $ws = PAGI::WebSocket->new(scope => $scope, send => send_to($scope, \@sent),
-            receive => sub {
-                die 'extra read' if $reads++;
-                return Future->done({ type => 'websocket.receive',
-                    ($method eq 'each_bytes' ? (bytes => "\x00") : (text => '0')) });
-            });
-        $ws->accept->get;
-        $ws->on_error(sub { push @errors, @_ });
-        my $handler = sub { ++$calls; return $work };
-        my $loop = $ws->$method($handler);
-        is $calls, 1;
-        $ws->connection->_mark_disconnected('client_closed');
-        ok $work->is_cancelled, 'callback work cancelled';
-        ok $loop->is_done, 'loop settled normally';
-        is \@errors, [];
-    };
-}
+subtest 'the loop awaits a data send through middleware after peer close' => sub {
+    my $scope = ws_scope();
+    my $send = send_to($scope, []);
+    my $audit = Future->new;
+    my $ws = PAGI::WebSocket->new(scope => $scope,
+        receive => receive_from($scope, {type => 'websocket.receive', text => 'hello'}),
+        send => async sub {
+            my ($event) = @_;
+            await $send->($event);
+            await $audit if $event->{type} eq 'websocket.send';
+        });
+    $ws->accept->get;
+    my $loop = $ws->each_text(async sub { await $ws->send_text($_[0]) });
+    $ws->connection->_set_peer_close(1000, '');
+    $ws->connection->_mark_complete;
+    ok !$loop->is_ready, 'middleware is still working';
+    $audit->fail("audit failed\n") unless $audit->is_ready;
+    is scalar $loop->failure, "audit failed\n";
+};
+
+subtest 'a handler can cancel just its lookup when the client leaves' => sub {
+    my $scope = ws_scope();
+    my $lookup = Future->new;
+    my @sent;
+    my $ws = PAGI::WebSocket->new(scope => $scope, send => send_to($scope, \@sent),
+        receive => receive_from($scope, {type => 'websocket.receive', text => 'sku'}));
+    $ws->accept->get;
+    my $finished;
+    my $loop = $ws->each_text(async sub {
+        my $product = await $ws->connection->cancel_on_end(sub { $lookup });
+        await $ws->send_json($product) if $ws->is_connected && defined $product;
+        ++$finished;
+    });
+    $ws->connection->_mark_disconnected('client_closed');
+    ok $lookup->is_cancelled;
+    ok $finished, 'the handler resumes after the cancelled lookup';
+    ok $loop->is_done;
+};
 
 subtest 'a failed close handled by the callback stays handled' => sub {
     my $scope = ws_scope();
@@ -146,14 +163,13 @@ subtest 'each_json propagates a failed callback Future' => sub {
     my $ws = PAGI::WebSocket->new(scope => ws_scope(), send => sub { Future->done },
         receive => sub { Future->done(shift @queue) });
     $ws->accept->get;
-    my (@errors, @invalid);
-    $ws->on_error(sub { push @errors, $_[1] });
+    my @invalid;
     my $loop = $ws->each_json(sub { Future->fail("write failed\n") },
         on_invalid_json => sub { push @invalid, $_[0] });
     ok $loop->is_failed;
     is scalar $loop->failure, "write failed\n" if $loop->is_failed;
     is \@invalid, [];
-    is \@errors, [];
 };
 
+alarm 0;
 done_testing;

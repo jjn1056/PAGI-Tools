@@ -47,10 +47,19 @@ for my $type (qw(http websocket sse)) {
     };
 }
 
-# An application that keeps sending once its client has gone forgot to run
-# its work in run_until_end; the test client says so, once. The idiom (the
-# work in run_until_end, the terminal event only when it finished) sends at
-# most once after the end.
+subtest 'warning starts on discard three and does not repeat' => sub {
+    my $conn = PAGI::Test::ConnectionState->new;
+    $conn->_mark_disconnected('client_closed');
+    my @warnings;
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
+    $conn->_discarded_send for 1 .. 2;
+    is \@warnings, [];
+    $conn->_discarded_send;
+    is \@warnings, ["The application keeps sending after the scope ended. Check is_connected before sending again. Use cancel_on_end for the next read or timer.\n"];
+    $conn->_discarded_send;
+    is scalar @warnings, 1;
+};
+
 subtest 'a stream that keeps sending after the client left is warned about, once' => sub {
     my $naive = async sub {
         my ($scope, $receive, $send) = @_;
@@ -67,20 +76,19 @@ subtest 'a stream that keeps sending after the client left is warned about, once
         $stream->close;
     };
     is scalar @$warnings, 1, 'one warning';
-    like $warnings->[0], qr/kept sending after the scope ended.*run_until_end/s, 'naming the fix';
+    like $warnings->[0], qr/keeps sending after the scope ended.*is_connected.*cancel_on_end/s, 'naming the fix';
 };
 
-subtest 'the run_until_end idiom is not warned about' => sub {
+subtest 'a guarded timer is not warned about' => sub {
     my $raced = async sub {
         my ($scope, $receive, $send) = @_;
         await $send->({ type => 'http.response.start', status => 200, headers => [] });
         my $conn = $scope->{'pagi.connection'};
-        await $conn->run_until_end(async sub {
-            for my $n (1 .. 50) {
-                await $send->({ type => 'http.response.body', body => "x\n", more => 1 });
-                await Future::IO->sleep(0.001);
-            }
-        });
+        for my $n (1 .. 50) {
+            await $conn->cancel_on_end(sub { Future::IO->sleep(0.001) });
+            last unless $conn->is_connected;
+            await $send->({ type => 'http.response.body', body => "x\n", more => 1 });
+        }
         return unless $conn->is_connected;
         await $send->({ type => 'http.response.body', body => '', more => 0 });
     };

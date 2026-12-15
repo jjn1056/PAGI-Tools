@@ -4,6 +4,7 @@
 # lines as they come, rather than waiting for the whole response.
 #
 #   pagi-server --app examples/response/ndjson.pl --port 5000
+#   curl -N http://localhost:5000/array           # compare /bytes in ndjson-source.pl
 #   curl -N http://localhost:5000/people          # a record every half second
 #   curl -N http://localhost:5000/sorted          # the same, keys in order
 #   curl -N http://localhost:5000/broken          # a record JSON can't carry ends it
@@ -23,11 +24,13 @@ package PeopleExport {
     async sub produce ($self, $writer) {
         for my $row (@{ $self->{rows} }) {
             await $writer->write_item($row);
-            await Future::IO->sleep($self->{delay}) if $self->{delay};
+            await $writer->connection->cancel_on_end(sub { Future::IO->sleep($self->{delay}) })
+                if $self->{delay};
+            last unless $writer->is_connected;
         }
     }
 
-    sub close ($self, $outcome) { warn "$self->{name} ended: $outcome\n" }
+    async sub close ($self, $outcome) { warn "$self->{name} ended: $outcome\n" }
 }
 
 # A format of NDJSON's own: its keys sorted, by giving it an encoder.
@@ -52,6 +55,7 @@ my $app = async sub ($scope, $receive, $send) {
 
     my $response =
         $scope->{path} eq '/people' ? people_from('PAGI::Response::NDJSON')
+      : $scope->{path} eq '/array' ? PAGI::Response::NDJSON->new(items => [{id => 1}, {id => 2}])
       : $scope->{path} eq '/sorted' ? people_from('Sorted::NDJSON')
       : $scope->{path} eq '/broken' ? PAGI::Response::NDJSON->new(body => PeopleExport->new(
             name => 'broken', rows => [{ ok => 1 }, { handler => sub { 1 } }],   # JSON can't carry code

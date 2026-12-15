@@ -9,15 +9,8 @@ use PAGI::WebSocket;
 my $client = PAGI::Test::Client->new(app => async sub {
     my ($scope, $receive, $send) = @_;
     my $ws = PAGI::WebSocket->new(scope => $scope, receive => $receive, send => $send);
-    if ($scope->{path} eq '/default') {
-        await $ws->close_or_deny;
-    } else {
-        my $called;
-        like dies { $ws->deny(sub { ++$called })->get }, qr/application object/;
-        ok !$called;
-        await $ws->deny(PAGI::Response::Text->new(status => 401, content => 'sign in',
-            headers => [['x-login', 'needed']]));
-    }
+    await $ws->deny(PAGI::Response::Text->new(status => 401, content => 'sign in',
+        headers => [['x-login', 'needed']]));
     return;
 });
 my $peer = $client->websocket('/private');
@@ -26,7 +19,6 @@ my $res = $peer->response;
 is $res->status, 401;
 is $res->content, 'sign in';
 is $res->header('x-login'), 'needed';
-is $client->websocket('/default')->response->status, 403;
 {
     package Local::PendingDenial;
     sub to_app { my ($self) = @_; return sub { $self->{pending} } }

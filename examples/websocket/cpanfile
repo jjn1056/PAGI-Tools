@@ -1,0 +1,4 @@
+# For feed.pl, in addition to the Tools checkout's dependencies.
+requires 'perl', '5.040';
+requires 'Future::Selector', '0.05';
+requires 'PAGI::Server';

@@ -2,6 +2,8 @@ use v5.24;
 use warnings;
 use utf8;
 use Test2::V0;
+$SIG{ALRM} = sub { die "response test timed out\n" };
+alarm 30;
 use Future;
 use Scalar::Util ();
 use Future::AsyncAwait;
@@ -80,14 +82,13 @@ subtest 'json_encoder: a subclass picks its settings' => sub {
         $self->{calls}++;
         die "cursor lost\n" if $self->{dies_at} && $self->{calls} == $self->{dies_at};
         my $item = shift @{ $self->{items} };
-        return $item unless $self->{futures};
         return $self->{pending} = Future->new if $self->{gate} && $self->{calls} == $self->{gate};
         return Future->done($item);
     }
 
     package Local::ClosingItems;
     use parent -norequire, 'Local::Items';
-    sub close { my ($self, @given) = @_; $self->{closed}++; $self->{given} = [@given]; return }
+    sub close { my ($self, @given) = @_; $self->{closed}++; $self->{given} = [@given]; return Future->done }
 }
 
 subtest 'an item that is not plain data ends the stream failed' => sub {
@@ -177,6 +178,21 @@ subtest 'a tied array is fetched at the pace of the writes' => sub {
     is get($response)->content, qq({"id":0}\n{"id":1}\n), 'serving again starts at the first row';
 };
 
+subtest 'disconnect stops a lazy array before fetching another value' => sub {
+    my $rows = tie my @rows, 'Local::TiedRows';
+    my $conn = PAGI::Test::ConnectionState->new;
+    my $held = Future->new;
+    my $call = PAGI::Response::NDJSON->new(items => \@rows)->call(
+        {type => 'http', method => 'GET', 'pagi.connection' => $conn},
+        sub { die }, sub { $_[0]{more} ? $held : Future->done });
+    $conn->_mark_disconnected('client_closed');
+    ok !$held->is_ready && !$call->is_ready;
+    $held->done;
+    ok $call->is_done;
+    is $rows->{fetched}, [0];
+    is get(PAGI::Response::NDJSON->new(items => [undef, 0]))->content, "null\n0\n";
+};
+
 subtest 'items, a source: asked for each item until undef, each written as it comes' => sub {
     my $source = Local::Items->new(items => [{ id => 1 }, 'two', 0, '', [3]]);
     my $response = PAGI::Response::NDJSON->new(items => $source);
@@ -190,12 +206,12 @@ subtest 'items, a source: asked for each item until undef, each written as it co
     is get(PAGI::Response::NDJSON->new(items => $nulls))->content, "1\n", 'undef is the end, so a source cannot send a null line';
     is get(PAGI::Response::NDJSON->new(items => [1, undef, 3]))->content, "1\nnull\n3\n", 'an array can';
 
-    ($call, $sent) = recorded(PAGI::Response::NDJSON->new(items => Local::Items->new(items => [1, 2], futures => 1)));
-    is [map { $_->{body} // 'start' } @$sent], ['start', "1\n", "2\n", ''], 'next_item may return Futures: each is waited for, and one of undef ends it';
+    ($call, $sent) = recorded(PAGI::Response::NDJSON->new(items => Local::Items->new(items => [1, 2])));
+    is [map { $_->{body} // 'start' } @$sent], ['start', "1\n", "2\n", ''], 'next_item returns Futures: each is waited for, and one of undef ends it';
     is get(Local::Sorted->new(items => Local::Items->new(items => [{ b => 2, a => 1 }])))->content, qq({"a":1,"b":2}\n), "a subclass's encoder is used";
 
     my $connection = PAGI::Test::ConnectionState->new;
-    my $waiting = Local::Items->new(items => [1, 2, 3], futures => 1, gate => 2);
+    my $waiting = Local::Items->new(items => [1, 2, 3], gate => 2);
     ($call, $sent) = recorded(PAGI::Response::NDJSON->new(items => $waiting), $connection);
     is [map { $_->{body} // 'start' } @$sent], ['start', "1\n"], 'the start goes with the first item';
     $connection->_mark_disconnected('client_closed');
@@ -216,7 +232,7 @@ subtest 'items, a source with a close: closed once, however the stream ends' => 
     my ($call) = recorded(PAGI::Response::NDJSON->new(items => $finished));
     is [$call->is_done, $finished->{closed}, $finished->{given}], [1, 1, ['finished']], 'finished, and told so';
     my $connection = PAGI::Test::ConnectionState->new;
-    my $left = Local::ClosingItems->new(items => [1, 2, 3], futures => 1, gate => 2);
+    my $left = Local::ClosingItems->new(items => [1, 2, 3], gate => 2);
     ($call) = recorded(PAGI::Response::NDJSON->new(items => $left), $connection);
     is $left->{closed}, 0, 'not while it runs';
     $connection->_mark_disconnected('client_closed');
@@ -268,14 +284,14 @@ subtest 'items or body, one of them' => sub {
 {
     package Local::Lines;    # a source of chunks: bytes that are NDJSON already, as an upstream stream relayed
     sub new { my ($class, @chunks) = @_; return bless { chunks => [@chunks], closed => 0 }, $class }
-    sub next_chunk { return shift @{ $_[0]{chunks} } }
-    sub close { $_[0]{closed}++; return }
+    sub next_chunk { return Future->done(shift @{ $_[0]{chunks} }) }
+    sub close { $_[0]{closed}++; return Future->done }
 }
 
 {
     package Local::DualSource;
     use parent -norequire, 'Local::Items';
-    sub next_chunk { return shift @{ $_[0]{chunks} } }
+    sub next_chunk { return Future->done(shift @{ $_[0]{chunks} }) }
 }
 
 subtest 'items reads values and pipe_from reads bytes' => sub {
@@ -296,7 +312,7 @@ subtest "body can pipe preformatted NDJSON or write items" => sub {
     my ($call, $sent) = recorded($response);
     is [map { $_->{body} // 'start' } @$sent], ['start', qq({"a":1}\n{"b"), qq(:2}\n), ''],
         'a next_chunk source: its bytes as given, not encoded again, whatever the chunk boundaries';
-    is [$response->headers, $upstream->{closed}], [[['content-type', 'application/x-ndjson']], 1], 'typed as NDJSON, no length, and closed once';
+    is [$response->headers, $upstream->{closed}], [[['content-type', 'application/x-ndjson']], 0], 'typed as NDJSON, no length, source still borrowed';
     is get(PAGI::Response::NDJSON->new(body => writes({ a => 1 }, 'two')))->content, qq({"a":1}\n"two"\n), 'code writes items, as before';
     is get(PAGI::Response::NDJSON->new(items => Local::Items->new(items => [{ a => 1 }, 'two'])))->content, qq({"a":1}\n"two"\n),
         'and a source given as items gives items, each encoded';
@@ -330,7 +346,7 @@ subtest "format_item: the response's own, for every way the items come" => sub {
     undef $call;
     is $served, undef, 'is freed afterwards: what made its items into chunks held it only for the request';
     my $connection = PAGI::Test::ConnectionState->new;
-    my $waiting = Local::Items->new(items => ['a', 'b'], futures => 1, gate => 2);
+    my $waiting = Local::Items->new(items => ['a', 'b'], gate => 2);
     my $left = Local::Numbered->new(from => 1, items => $waiting);
     ($call) = recorded($left, $connection);
     $connection->_mark_disconnected('client_closed');
@@ -350,4 +366,5 @@ subtest 'the NDJSON example records the response outcome on encoding failure' =>
     is $warnings, ["broken ended: failed\n"], 'the export logs the outcome once';
 };
 
+alarm 0;
 done_testing;

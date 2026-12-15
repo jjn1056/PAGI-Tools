@@ -15,10 +15,8 @@ my @sent;
 my $ws = PAGI::WebSocket->new(scope => $scope, send => send_to($scope, \@sent),
     receive => receive_from($scope, map { +{type => 'websocket.receive', text => $literal} } 1..2));
 $ws->accept->get;
-for my $method (qw(send_json try_send_json)) {
-    $ws->$method({label => $label})->get;
-    is(JSON::PP->new->decode($sent[-1]{text}), {label => $label}, "$method produces JSON characters");
-}
+$ws->send_json({label => $label})->get;
+is(JSON::PP->new->decode($sent[-1]{text}), {label => $label}, 'send_json produces JSON characters');
 is $ws->receive_json->get, {label => $label}, 'receive_json parses incoming characters';
 my @items;
 $ws->each_json(sub { push @items, $_[0]; Future->done })->get;
@@ -44,8 +42,7 @@ subtest 'all JSON helpers use the socket codec' => sub {
             $literal, '{', 'null', '1'));
     $ws->accept->get;
     $ws->send_json($label)->get;
-    ok $ws->try_send_json($label)->get;
-    is $ws->json_codec->{encodes}, 2;
+    is $ws->json_codec->{encodes}, 1;
     is $ws->receive_json->get, {label => $label};
     ok $ws->receive_json->is_failed, 'direct receive propagates decode error';
     my @items;
@@ -54,11 +51,6 @@ subtest 'all JSON helpers use the socket codec' => sub {
     is $ws->json_codec->{decodes}, 4;
     my $bad = sub {};
     ok $ws->send_json($bad)->is_failed, 'ordinary send propagates encode error';
-    my @errors;
-    $ws->on_error(sub { push @errors, $_[1] });
-    ok !$ws->try_send_json($bad)->get, 'safe send reports failure';
-    is scalar @errors, 1;
-    ok defined $errors[0], 'handler receives the encoding error';
     $ws->close->get;
 };
 

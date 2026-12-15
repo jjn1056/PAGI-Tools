@@ -1,5 +1,22 @@
 # Revision history for PAGI-Tools
 
+Unreleased
+
+  - The test client implements WWW 0.7 cancel_on_end. Use it for one
+    pending read or timer. The third discarded send warns once per scope.
+  - HTTP Writer awaits the producer, its final sends and optional cleanup.
+    A new write after disconnect stops production. An issued send can
+    still fail. Use is_connected before starting the next operation.
+  - Stream bodies, produce, optional close, next_chunk and next_item
+    return Futures. NDJSON still accepts an array of items.
+  - Response skips empty fallback output and pending body events when
+    the connection ends during a lookup or a delayed start.
+  - Writer and SSE pipe_from borrow sources. Writer reads byte chunks
+    with next_chunk. SSE reads items with next_item and sends each as
+    event data. The producer or handler releases the source.
+  - WebSocket and SSE handlers await sends through disconnect. Admitted
+    endpoints await cleanup after the handler finishes.
+
 0.003000 - 2026-09-30
 
   Most of the 0.002002 API is replaced; there are no compatibility aliases.
@@ -337,7 +354,7 @@
     examples/internal-tool raises its board's errors and answers them in
     one place, beside the same board in Flask.
   - A streaming HTTP producer can implement close($outcome). The writer
-    awaits it, then closes each source it took through pipe_from once.
+    awaits it after the final send settles.
   - PAGI::Response cookie and the Cookie middleware jar's set take a
     partitioned option: the Partitioned attribute (CHIPS), which keeps a
     cookie set inside a cross-site embed per top-level site. It forces

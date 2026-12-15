@@ -43,12 +43,10 @@ my $raw = PAGI::HTTPConnection->new(scope => {
 });
 is $raw->uri->as_string, 'http://h/a%3F%23%E9?q=x?%23%E9', 'component delimiters and non-ASCII bytes stay in their components';
 is $raw->base_uri->as_string, 'http://h/', 'empty mount uses root slash';
-my $octet = "\xE9";
-utf8::upgrade($octet);
-my $upgraded = PAGI::HTTPConnection->new(scope => {
-    server => ['h', 80], raw_path => "/$octet", query_string => "q=$octet",
+my $escaped = PAGI::HTTPConnection->new(scope => {
+    server => ['h', 80], raw_path => '/%E9', query_string => 'q=%C3%A9',
 });
-is $upgraded->uri->as_string, 'http://h/%E9?q=%E9', 'Perl UTF-8 flag on raw bytes cannot change the URL';
+is $escaped->uri->as_string, 'http://h/%E9?q=%C3%A9', 'preserve the original escapes in both components';
 for my $scope ({}, {server => ['/tmp/app.sock', undef]}) {
     my $partial = PAGI::HTTPConnection->new(scope => {%$scope, path => '/'});
     like dies { $partial->uri }, qr/authority/i, 'a scope without a network authority still supports ordinary readers';

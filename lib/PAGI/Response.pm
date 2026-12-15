@@ -211,30 +211,36 @@ async sub call {
     my ($self, $scope, $receive, $send) = @_;
     my $head = PAGI::Response::Head->new(status => $self->status, headers => $self->headers);
     my $sender = $self->start($head, $scope);
-    my $started;
+    my $conn = $scope->{'pagi.connection'};
     if ($sender) {
+        my $started;
         # An event once the start has gone. Awaited, not chained with then:
         # a start that is cancelled must fail the send, not leave it waiting.
         my $after_start = async sub {
             my ($event) = @_;
             await $started;
+            return if $conn && !$conn->is_connected;
             await $send->($event);
             return;
         };
         await $sender->(sub {
             my ($event) = @_;
-            return $send->($event) if $started && $started->is_done;
+            return Future->done if !$started && $conn && !$conn->is_connected;
             $started //= $self->send_start($send, $head);
             # Speed, not behaviour: when the start's send is already done,
             # as it usually is, send this event directly rather than
             # through $after_start, saving an async call and a Future per
             # response. $after_start would send it at once anyway.
-            return $send->($event) if $started->is_done;
-            return $after_start->($event);
+            return $after_start->($event) unless $started->is_done;
+            return Future->done if $conn && !$conn->is_connected;
+            return $send->($event);
         });
         return if $started;
     }
+    # Any sender can leave without writing, for example during a lookup.
+    return if $conn && !$conn->is_connected;
     await $self->send_start($send, $head);
+    return if $conn && !$conn->is_connected;
     await $send->({ type => 'http.response.body', body => '', more => 0 });
     return;
 }
@@ -466,7 +472,10 @@ and a copy of C<headers>, and asks C<start> for what sends the body. The
 start is sent from the head (C<send_start>) just before the first body
 event, and the body follows once the start's send has succeeded: here as
 one event, the last. When there is nothing to send the
-body, or it sent no event, the start goes with an empty body. On a 204 or
+body, or it sent no event, a live response starts with an empty body.
+If the connection ended during the sender's work, C<call> skips the empty
+response. It also checks the connection after the start settles, before
+forwarding the body. On a 204 or
 304 the body is sent as it is, and the server discards it.
 
 Every class is served this way: none overrides C<call>.
@@ -521,7 +530,9 @@ A cache hit handled by the parent can still take the empty-body path.
         return undef unless defined $sender;
 
         return async sub ($send) {
-            my $version = await $self->report_version($scope);
+            my $conn = $scope->{'pagi.connection'};
+            my $version = await $conn->cancel_on_end(sub { $self->report_version($scope) });
+            return unless $conn->is_connected;
             $head->set('x-report-version', $version);
             await $sender->($send);
         };
@@ -736,8 +747,7 @@ values with L<PAGI::Response::Writer/set_trailers>:
     $writer->set_trailers([['x-total', $count]]);
 
 To count completed streams, observe the writer's C<finished> outcome.
-A client can disconnect before the producer starts and middleware can
-still see a start event. A framework can observe that disconnect by
+A stream interrupted before its first write sends no synthetic start. A framework can observe that disconnect by
 registering its callback before delegating to C<SUPER::run_body>. See
 L<PAGI::Response::Stream/Log disconnects for a stream subclass>.
 

@@ -2,6 +2,8 @@ use v5.24;
 use warnings;
 use utf8;
 use Test2::V0;
+$SIG{ALRM} = sub { die "response test timed out\n" };
+alarm 30;
 use Encode ();
 use Future;
 use Future::AsyncAwait;
@@ -160,11 +162,18 @@ subtest 'start: what it returns sends the body; the response sends the start' =>
     my (@sent, @futures);
     my $slow = sub { push @sent, $_[0]; push @futures, Future->new; $futures[-1] };
     $call = Local::Does->new(does => sub {
-        return sub { my ($send) = @_; Future->needs_all(map { $send->({ type => 'http.response.body', body => $_, more => $_ ne 'c' }) } qw(a b c)) };
+        return async sub {
+            my ($send) = @_;
+            my @writes = map { $send->({ type => 'http.response.body', body => $_, more => $_ ne 'c' }) } qw(a b c);
+            await Future->wait_all(@writes);
+            $_->get for @writes;
+        };
     })->call({ type => 'http', method => 'GET' }, sub { Future->new }, $slow);
     is [map { $_->{type} } @sent], ['http.response.start'], 'body events made while the start is being sent wait for it';
     $futures[0]->done;
     is [map { $_->{body} // 'start' } @sent], ['start', 'a', 'b', 'c'], 'then go out in the order made';
+    $_->done for @futures[1..3];
+    ok $call->is_done;
     (@sent, @futures) = ();
     $call = PAGI::Response::Text->new(content => 'hi')->call({ type => 'http', method => 'GET' }, sub { Future->new }, $slow);
     $futures[0]->cancel;
@@ -207,7 +216,9 @@ subtest 'a format that answers conditional requests needs no raw events' => sub 
         return undef unless defined $sender;
         return async sub {
             my ($send) = @_;
-            my $version = await $scope->{'example.version'};
+            my $conn = $scope->{'pagi.connection'};
+            my $version = await $conn->cancel_on_end(sub { $scope->{'example.version'} });
+            return unless $conn->is_connected;
             $head->set('x-report-version', $version);
             await $sender->($send);
         };
@@ -227,6 +238,13 @@ subtest 'a synchronous start can defer its parent sender until metadata arrives'
     is $headers{'x-report-version'}, 'v2', 'the start includes the lookup result';
     is $sent->[1]{body}, '{"a":1}', 'the parent sent its content';
 
+    my $conn = PAGI::Test::ConnectionState->new;
+    $version = Future->new;
+    ($call, $sent) = recorded($response, 'example.version' => $version, 'pagi.connection' => $conn);
+    $conn->_mark_disconnected('client_closed');
+    ok $version->is_cancelled && $call->is_done, 'disconnect interrupts the metadata lookup';
+    is $sent, [], 'no fabricated start or empty body with the original length';
+
     $version = Future->new;
     ($call, $sent) = recorded($response, 'example.version' => $version);
     $version->fail("lookup failed\n");
@@ -236,6 +254,26 @@ subtest 'a synchronous start can defer its parent sender until metadata arrives'
     ok $call->is_done, 'a cache hit completes without a lookup';
     is [$sent->[0]{status}, $sent->[1]{body}], [304, ''], 'preserves the empty response selected by the parent';
 };
+
+{
+    for my $failed (0, 1) {
+        subtest "a buffered response waits for a delayed start on disconnect (failure=$failed)" => sub {
+            my $conn = PAGI::Test::ConnectionState->new;
+            my $start = Future->new;
+            my @events;
+            my $call = PAGI::Response->new(content => 'abc')->call(
+                { type => 'http', method => 'GET', 'pagi.connection' => $conn },
+                sub { die 'unexpected receive' },
+                sub { push @events, $_[0]{type}; @events == 1 ? $start : Future->done });
+            $conn->_mark_disconnected('client_closed');
+            ok !$call->is_ready && !$start->is_ready;
+            $failed ? $start->fail("start failed\n") : $start->done;
+            if ($failed) { is scalar $call->failure, "start failed\n" }
+            else { ok $call->is_done }
+            is \@events, ['http.response.start'], 'no fresh body after the start';
+        };
+    }
+}
 
 {
     package Local::Latin1;
@@ -280,7 +318,7 @@ subtest 'filename and inline: any response is a download' => sub {
     is(PAGI::Response->new(content => 'x', inline => 1)->headers, [['content-length', 1], ['content-disposition', 'inline']], 'inline, without a name');
     is(PAGI::Response->new(content => 'x', filename => 'a.txt', headers => [['Content-Disposition', 'inline']])->headers,
         [['content-disposition', 'inline'], ['content-length', 1], ['content-type', 'text/plain']], 'a Content-Disposition you give is the one sent');
-    is(PAGI::Response::Stream->new(body => sub { }, content_type => 'text/plain', filename => 'log.txt')->headers,
+    is(PAGI::Response::Stream->new(body => async sub { }, content_type => 'text/plain', filename => 'log.txt')->headers,
         [['content-type', 'text/plain'], ['content-disposition', 'attachment; filename="log.txt"']], 'a stream');
     is(PAGI::Response->new(content => 'x')->headers, [['content-length', 1]], 'none unless asked for');
     is(PAGI::Response->new(filename => "a\nb")->headers,
@@ -346,14 +384,13 @@ subtest q{start returns what sends the body, on every class; there is no send_bo
         q{no class has a send_body};
 };
 
-subtest q{a stream to a client that has gone: the body never runs; the start and an empty body are sent to nobody} => sub {
+subtest q{a stream to a client that has gone: no production or synthetic response} => sub {
     my $connection = PAGI::Test::ConnectionState->new;
     $connection->_mark_disconnected(q{client_closed});
     my $ran = 0;
     my ($call, $sent) = recorded(PAGI::Response::Stream->new(body => async sub { $ran++ }), q{pagi.connection} => $connection);
     is [$call->is_done, $ran], [1, 0], q{the body never ran};
-    is [map { $_->{type} } @$sent], [qw(http.response.start http.response.body)],
-        q{the engine sends the start and an empty body: a send to a closed connection does nothing, by the spec};
+    is $sent, [], 'no synthetic start or end';
 };
 
 {
@@ -450,14 +487,13 @@ subtest q{headers for a subclass author: one value read plainly, and no field se
 {
     package Local::Rows;    # a producer that pipes its own chunks; subclasses can add close
     sub new { my ($class, %args) = @_; return bless { calls => 0, closed => 0, %args }, $class }
-    sub produce { my ($self, $writer) = @_; return $writer->write_chunks($self) }
+    sub produce { my ($self, $writer) = @_; return $writer->pipe_from($self) }
     sub next_chunk {
         my ($self) = @_;
         $self->{calls}++;
         die "no cursor\n" if $self->{dies_at} && $self->{calls} == $self->{dies_at};
         my $row   = shift @{ $self->{rows} };
         my $chunk = defined $row ? Encode::encode(q{UTF-8}, join(q{,}, @$row) . "\r\n") : undef;
-        return $chunk unless $self->{futures};
         return $self->{pending} = Future->new if $self->{gate} && $self->{calls} == $self->{gate};
         return Future->done($chunk);
     }
@@ -465,7 +501,7 @@ subtest q{headers for a subclass author: one value read plainly, and no field se
     package Local::Callable;    # a blessed code reference that is also a source
     my $asked = 0;
     sub new { return bless sub { die "called as code\n" }, shift }
-    sub next_chunk { return $asked++ ? undef : q{from next_chunk} }
+    sub next_chunk { return Future->done($asked++ ? undef : q{from next_chunk}) }
 }
 
 subtest q{a prepared body writes chunks through the writer} => sub {
@@ -477,13 +513,13 @@ subtest q{a prepared body writes chunks through the writer} => sub {
         q{its chunks, typed and named, with no length};
     is $rows->{calls}, 3, q{asked until it gave undef, and not again};
 
-    my ($call, $sent) = recorded(PAGI::Response::Stream->new(body => Local::Rows->new(rows => [[1], [2]], futures => 1)));
-    is [map { $_->{body} // q{start} } @$sent], [q{start}, "1\r\n", "2\r\n", q{}], q{next_chunk may return Futures: each is waited for, and one of undef ends it};
+    my ($call, $sent) = recorded(PAGI::Response::Stream->new(body => Local::Rows->new(rows => [[1], [2]])));
+    is [map { $_->{body} // q{start} } @$sent], [q{start}, "1\r\n", "2\r\n", q{}], q{next_chunk returns Futures: each is waited for, and one of undef ends it};
     like dies { PAGI::Response::Stream->new(body => Local::Callable->new) }, qr/producer callback or an object with a produce method/,
         'a blessed coderef with only next_chunk is refused at construction';
 
     my $connection = PAGI::Test::ConnectionState->new;
-    my $waiting = Local::Rows->new(rows => [[1], [2], [3]], futures => 1, gate => 2);
+    my $waiting = Local::Rows->new(rows => [[1], [2], [3]], gate => 2);
     ($call, $sent) = recorded(PAGI::Response::Stream->new(body => $waiting), q{pagi.connection} => $connection);
     is [map { $_->{body} // q{start} } @$sent], [q{start}, "1\r\n"], q{the start goes with the first chunk};
     $connection->_mark_disconnected(q{client_closed});
@@ -503,7 +539,7 @@ subtest q{a prepared body writes chunks through the writer} => sub {
 {
     package Local::Closing;    # rows with a close, counted
     use parent -norequire, q{Local::Rows};
-    sub close { my ($self, @given) = @_; $self->{closed}++; $self->{given} = [@given]; return $self->{close_future} // () }
+    sub close { my ($self, @given) = @_; $self->{closed}++; $self->{given} = [@given]; return $self->{close_future} // Future->done }
 }
 
 subtest q{close: a source that has one is closed once, however the stream ends} => sub {
@@ -512,7 +548,7 @@ subtest q{close: a source that has one is closed once, however the stream ends} 
     is [$call->is_done, $finished->{closed}, $sent->[-1]{more}], [1, 1, 0], q{finished: closed once, after the end was sent};
 
     my $connection = PAGI::Test::ConnectionState->new;
-    my $left = Local::Closing->new(rows => [[1], [2], [3]], futures => 1, gate => 2);
+    my $left = Local::Closing->new(rows => [[1], [2], [3]], gate => 2);
     ($call) = recorded(PAGI::Response::Stream->new(body => $left), q{pagi.connection} => $connection);
     is $left->{closed}, 0, q{not while the stream runs};
     $connection->_mark_disconnected(q{client_closed});
@@ -558,13 +594,13 @@ subtest q{close: a source that has one is closed once, however the stream ends} 
         $closed_when_piped = $piped->{closed};
     }));
     is $closed_when_piped, 0, q{pipe_from: not closed when its last chunk is written};
-    is [$piped->{closed}, $piped->{given}], [1, [q{finished}]], q{closed once the final send completes};
+    is [$piped->{closed}, $piped->{given}], [0, undef], q{borrowed after the final send too};
 };
 
 {
     package Local::CloseProbe;
     use parent -norequire, q{Local::Closing};
-    sub next_item { return shift @{ $_[0]{rows} } }
+    sub next_item { return Future->done(shift @{ $_[0]{rows} }) }
     sub can {
         my ($self, $method) = @_;
         $self->{close_lookups}++ if $method eq 'close';
@@ -625,7 +661,7 @@ subtest q{close is told how the stream ended} => sub {
     is $finished->{given}, [q{finished}], q{finished: the one argument};
 
     my $connection = PAGI::Test::ConnectionState->new;
-    my $left = Local::Closing->new(rows => [[1], [2], [3]], futures => 1, gate => 2);
+    my $left = Local::Closing->new(rows => [[1], [2], [3]], gate => 2);
     my ($call) = recorded(PAGI::Response::Stream->new(body => $left), q{pagi.connection} => $connection);
     $connection->_mark_disconnected(q{client_closed});
     is [$call->is_done, $left->{given}], [1, [q{disconnected}]], q{the client left: disconnected};
@@ -645,8 +681,7 @@ subtest q{close is told how the stream ended} => sub {
     my ($piped, $broken) = (Local::Closing->new(rows => [[1]]), Local::Closing->new(rows => [[1]]));
     recorded(PAGI::Response::Stream->new(body => async sub { await $_[0]->pipe_from($piped) }));
     recorded(PAGI::Response::Stream->new(body => async sub { await $_[0]->pipe_from($broken); die "after the source\n" }));
-    is [$piped->{given}, $broken->{given}], [[q{finished}], [q{failed}]],
-        q{pipe_from: the same, and the outcome is the stream's, not the source's: a body that dies after it is failed};
+    is [$piped->{closed}, $broken->{closed}], [0, 0], 'borrowed on success and failure';
 };
 
 subtest q{body: a producer object or callback} => sub {
@@ -703,13 +738,13 @@ subtest q{trailers are this request's: the writer ends by what the head declared
 
     package Local::Orders;     # a source of items: next_item gives a row, undef at the end; close is counted and told why
     sub new { my ($class, %args) = @_; return bless { closed => 0, calls => 0, %args }, $class }
-    sub next_item { my ($self) = @_; $self->{calls}++; my $row = shift @{ $self->{rows} }; return $self->{futures} ? Future->done($row) : $row }
-    sub close { my ($self, @given) = @_; $self->{closed}++; $self->{given} = [@given]; return }
+    sub next_item { my ($self) = @_; $self->{calls}++; my $row = shift @{ $self->{rows} }; return Future->done($row) }
+    sub close { my ($self, @given) = @_; $self->{closed}++; $self->{given} = [@given]; return Future->done }
 
     package Local::Both;       # an object that is a source of items and of chunks
     sub new { my ($class) = @_; return bless { items => [[q{an item}]], chunks => [q{a chunk}] }, $class }
-    sub next_item  { return shift @{ $_[0]{items} } }
-    sub next_chunk { return shift @{ $_[0]{chunks} } }
+    sub next_item  { return Future->done(shift @{ $_[0]{items} }) }
+    sub next_chunk { return Future->done(shift @{ $_[0]{chunks} }) }
 }
 
 subtest q{a format prepares its own source argument as a stream body} => sub {
@@ -726,8 +761,8 @@ subtest q{a format prepares its own source argument as a stream body} => sub {
     Scalar::Util::weaken($response);
     undef $call;
     is $response, undef, q{the prepared callback allows the response to be freed};
-    ($call, $sent) = recorded(Local::CSVRows->new(rows => Local::Orders->new(rows => [[7]], futures => 1)));
-    is [map { $_->{body} // q{start} } @$sent], [q{start}, "7\r\n", q{}], q{its next_item may return Futures};
+    ($call, $sent) = recorded(Local::CSVRows->new(rows => Local::Orders->new(rows => [[7]])));
+    is [map { $_->{body} // q{start} } @$sent], [q{start}, "7\r\n", q{}], q{its next_item returns Futures};
 
     is get_content(Local::CSVSemicolon->new(rows => Local::Orders->new(rows => [[1, q{a}]]))), "1;a\n",
         q{a subclass that overrides format_item changes what rows => a source sends};
@@ -760,7 +795,7 @@ subtest q{a format prepares its own source argument as a stream body} => sub {
         ++$self->{produced};
         return $writer->write('prepared');
     }
-    sub close { my ($self, $outcome) = @_; push @{$self->{outcomes}}, $outcome; return $self->{closing} }
+    sub close { my ($self, $outcome) = @_; push @{$self->{outcomes}}, $outcome; return $self->{closing} // Future->done }
 }
 
 subtest 'an application body owns its producer and asynchronous close' => sub {
@@ -783,4 +818,5 @@ subtest 'an application body owns its producer and asynchronous close' => sub {
 
 sub get_content { return PAGI::Test::Client->new(app => $_[0])->get(q{/})->content }
 
+alarm 0;
 done_testing;

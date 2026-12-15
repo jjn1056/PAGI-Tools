@@ -50,7 +50,12 @@ sub sent_kinds {
 {
     package Local::TrackedBody;
     use parent -norequire, 'PAGI::Response::Stream::Producer';
-    sub close { ${ $_[0]{outcome_ref} } = $_[1]; return }
+    sub close {
+        my ($self, $outcome) = @_;
+        ++$self->{closes};
+        ${ $self->{outcome_ref} } = $outcome;
+        return $self->{closing} // Future->done;
+    }
 }
 
 sub tracked {
@@ -60,10 +65,97 @@ sub tracked {
     return $body;
 }
 
+$SIG{ALRM} = sub { die "stream test timed out\n" };
+alarm 30;
+
+{
+    package Local::WaitingSource;
+    sub next_chunk { $_[0]{read} }
+}
+
+for my $case (qw(disconnect_future end_future clean)) {
+    subtest "a dying $case observer cannot prevent producer cleanup" => sub {
+        my ($outcome, @warnings);
+        local $SIG{__WARN__} = sub { push @warnings, @_ };
+        my $source = bless { read => Future->new }, 'Local::WaitingSource';
+        my $body = tracked(\$outcome, sub { $_[0]->pipe_from($source) });
+        my ($call, $sent, $conn) = call_recorded(PAGI::Response::Stream->new(body => $body));
+        my $method = $case eq 'clean' ? 'end_future' : $case;
+        my $observer = $conn->$method->on_done(sub { die "observer exploded\n" });
+        my $sibling = $conn->$method;
+        my $ended = 0;
+        $conn->on_end(sub { ++$ended });
+        is dies {
+            $case eq 'clean' ? $conn->_mark_complete : $conn->_mark_disconnected('client_closed');
+        }, undef, 'observer exception contained';
+        ok $source->{read}->is_cancelled, 'idle read cancelled';
+        ok $call->is_done, 'application resumed';
+        ok $sibling->is_done, 'another observer of the same signal also resumes';
+        is $ended, 1, 'other observers still run';
+        is $body->{closes}, 1;
+        is $outcome, $case eq 'clean' ? 'finished' : 'disconnected';
+        is $sent, [];
+        is \@warnings, [match qr/observer exploded/];
+    };
+}
+
+for my $failed (0, 1) {
+    subtest "the middleware audit outlives the client (failure=$failed)" => sub {
+        my $outcome;
+        my $body = tracked(\$outcome, sub { $_[0]->write('first') });
+        $body->{closing} = Future->new;
+        my ($call, $sent, $connection) = call_recorded(PAGI::Response::Stream->new(body => $body));
+        $sent->[0]{future}->done;
+        my $audit = $sent->[1]{future};
+        $connection->_mark_disconnected('client_closed');
+        ok !$call->is_ready && !$audit->is_ready && !defined $outcome, 'still owns the send';
+        my $error = bless {}, 'Local::AuditError';
+        $failed ? $audit->fail($error) : $audit->done;
+        is $outcome, $failed ? 'failed' : 'disconnected';
+        ok !$call->is_ready, 'waiting for cleanup';
+        $body->{closing}->done;
+        if ($failed) { is scalar $call->failure, exact_ref($error) }
+        else { ok $call->is_done }
+        is $body->{closes}, 1;
+        is sent_kinds($sent), ['start', 'body first'];
+    };
+}
+
+{
+    package Local::PlainResult;
+    sub produce { return 1 }
+    sub close { return }
+    package Local::PlainRead;
+    sub next_chunk { return 'bytes' }
+    sub next_item { return 'item' }
+}
+
+subtest 'each producer operation must return a Future' => sub {
+    my $bad = bless {}, 'Local::PlainResult';
+    my $conn = PAGI::Test::ConnectionState->new;
+    my $call;
+    my $warnings = warnings {
+        $call = PAGI::Response::Stream->new(body => $bad)->call(
+            {type => 'http', 'pagi.connection' => $conn},
+            sub { die 'unexpected receive' }, sub { Future->done });
+    };
+    ok $call->is_failed, 'a plain result cannot complete production';
+    like $warnings, [qr/close failed/], 'a plain close result is reported';
+    my $source = bless {}, 'Local::PlainRead';
+    for my $response (
+        PAGI::Response::Stream->new(body => sub { $_[0]->pipe_from($source) }),
+        PAGI::Response::Stream->new(body => PAGI::Response::Stream::Producer->from_items($source)),
+    ) {
+        my ($work, $events) = call_recorded($response);
+        ok $work->is_failed, 'a plain read result fails before sending';
+        is $events, [];
+    }
+};
+
 subtest 'body: code, required' => sub {
     like dies { PAGI::Response::Stream->new }, qr/\Abody must be a producer callback or an object with a produce method/, 'none: says what to give';
     like dies { PAGI::Response::Stream->new(body => 'abc') }, qr/\Abody must be a producer callback or an object with a produce method/, 'not code: the same';
-    ok !PAGI::Response::Writer->can('on_close'), 'writer cleanup belongs to producers and sources';
+    ok !PAGI::Response::Writer->can('on_close'), 'cleanup belongs to producers';
     my $body = async sub { };
     my $prepared = PAGI::Response::Stream->new(body => $body)->body;
     can_ok $prepared, 'produce';
@@ -149,13 +241,114 @@ subtest 'a producer sets headers on the head for this request' => sub {
 subtest 'writes not awaited go out in the order made, after one start' => sub {
     my ($call, $sent) = call_recorded(PAGI::Response::Stream->new(body => async sub {
         my ($writer) = @_;
-        await Future->needs_all(map { $writer->write($_) } qw(a b c));
+        my @writes = map { $writer->write($_) } qw(a b c);
+        await Future->wait_all(@writes);
+        $_->get for @writes;
     }));
     $sent->[0]{future}->done;
     is sent_kinds($sent), ['start', 'body a', 'body b', 'body c'], 'one start, then each in call order';
     $_->{future}->done for @$sent[1 .. 3];
     $sent->[4]{future}->done;
     ok $call->is_done, 'then the end, and call is done';
+};
+
+subtest 'one failed write does not cancel a sibling audit or start cleanup' => sub {
+    my $outcome;
+    my $body = tracked(\$outcome, async sub {
+        my ($writer) = @_;
+        my @writes = map { $writer->write($_) } qw(first second);
+        await Future->wait_all(@writes);
+        $_->get for @writes;
+    });
+    my ($call, $sent) = call_recorded(PAGI::Response::Stream->new(body => $body));
+    $sent->[0]{future}->done;
+    is sent_kinds($sent), ['start', 'body first', 'body second'];
+    $sent->[1]{future}->fail("first failed\n");
+    ok !$sent->[2]{future}->is_ready && !$call->is_ready && !defined $outcome;
+    $sent->[2]{future}->done;
+    is [$outcome, $body->{closes}], ['failed', 1];
+    is scalar $call->failure, "first failed\n";
+};
+
+subtest 'a pipe send fails before the next read, and a failing close only warns' => sub {
+    my $source = bless {chunks => [Future->done('one'), 'never']}, 'Local::Chunks';
+    my $outcome;
+    my $body = tracked(\$outcome, sub { $_[0]->pipe_from($source) });
+    $body->{closing} = Future->new;
+    my ($call, $sent, $conn) = call_recorded(PAGI::Response::Stream->new(body => $body));
+    $sent->[0]{future}->done;
+    $conn->_mark_disconnected('client_closed');
+    $sent->[1]{future}->fail("send failed\n");
+    is $source->{chunks}, ['never'];
+    is $outcome, 'failed';
+    ok !$call->is_ready;
+    is warnings { $body->{closing}->fail("close failed\n") },
+        ["Local::TrackedBody close failed: close failed\n"];
+    is scalar $call->failure, "send failed\n";
+};
+
+subtest 'a required operation is still owned after disconnect' => sub {
+    for my $fail (0, 1) {
+        my $required = Future->new;
+        my $outcome;
+        my ($call, $sent, $conn) = call_recorded(PAGI::Response::Stream->new(
+            body => tracked(\$outcome, sub { $required })));
+        $conn->_mark_disconnected('client_closed');
+        ok !$required->is_ready && !$call->is_ready && !defined $outcome;
+        $fail ? $required->fail("required\n") : $required->done;
+        is $outcome, $fail ? 'failed' : 'disconnected';
+        if ($fail) { is scalar $call->failure, "required\n" }
+        else { ok $call->is_done }
+        is $sent, [], 'no fallback response';
+    }
+};
+
+subtest 'pipe pulls only after a write and stops idle before or after a chunk' => sub {
+    for my $started (0, 1) {
+        my $read = Future->new;
+        my @chunks = ($started ? (Future->done(''), Future->done('0')) : (), $read, 'never');
+        my $source = bless {chunks => \@chunks}, 'Local::Chunks';
+        my $outcome;
+        my ($call, $sent, $conn) = call_recorded(PAGI::Response::Stream->new(
+            body => tracked(\$outcome, sub { $_[0]->pipe_from($source) })));
+        if ($started) {
+            $sent->[0]{future}->done;
+            is sent_kinds($sent), ['start', 'body 0'];
+            is scalar @chunks, 2, 'no read ahead';
+            $sent->[1]{future}->done;
+        }
+        is scalar @chunks, 1, 'the pending read has started';
+        $conn->_mark_disconnected('client_closed');
+        ok $read->is_cancelled && $call->is_done;
+        is $outcome, 'disconnected';
+        is sent_kinds($sent), $started ? ['start', 'body 0'] : [];
+        is \@chunks, ['never'];
+    }
+};
+{
+    package Local::Chunks;
+    sub next_chunk { shift @{$_[0]{chunks}} }
+}
+
+subtest 'finish checks the connection after the terminal body and awaits trailers' => sub {
+    for my $left (0, 1) {
+        my $outcome;
+        my ($call, $sent, $conn) = call_recorded(PAGI::Response::Stream->new(
+            has_trailers => 1, body => tracked(\$outcome, async sub { return })));
+        $sent->[0]{future}->done;
+        $conn->_mark_disconnected('client_closed') if $left;
+        $sent->[1]{future}->done;
+        if ($left) {
+            ok $call->is_done;
+            is $outcome, 'disconnected';
+            is sent_kinds($sent), ['start', 'end'];
+        } else {
+            ok !$call->is_ready && !defined $outcome;
+            $sent->[2]{future}->fail("trailer broke\n");
+            is $outcome, 'failed';
+            is scalar $call->failure, "trailer broke\n";
+        }
+    }
 };
 
 subtest 'write_text: characters as UTF-8' => sub {
@@ -231,10 +424,10 @@ subtest 'pipe_from: every chunk of a source until undef, waiting on each' => sub
     {
         package Local::Source;
         sub new { my ($class, @chunks) = @_; return bless [@chunks], $class }
-        sub next_chunk { my ($self) = @_; return shift @$self }
+        sub next_chunk { my ($self) = @_; return shift(@$self) // Future->done(undef) }
     }
     my $late = Future->new;
-    my $source = Local::Source->new('a', Future->done('b'), '', $late, undef, 'never');
+    my $source = Local::Source->new(Future->done('a'), Future->done('b'), Future->done(''), $late, Future->done(undef), 'never');
     my $stream = PAGI::Test::Client->new(app => PAGI::Response::Stream->new(body => async sub {
         my ($writer) = @_;
         await $writer->pipe_from($source);
@@ -246,15 +439,15 @@ subtest 'pipe_from: every chunk of a source until undef, waiting on each' => sub
     is $source, ['never'], 'nothing pulled after the undef';
 };
 
-subtest 'write_chunks leaves cleanup to the source owner' => sub {
+subtest 'pipe_from leaves cleanup to the source owner' => sub {
     {
         package Local::ClosableSource;
         use parent -norequire, 'Local::Source';
-        sub close { push @{$_[0]}, 'closed' }
+        sub close { push @{$_[0]}, 'closed'; return Future->done }
     }
-    my $source = Local::ClosableSource->new('a', Future->done('b'));
+    my $source = Local::ClosableSource->new(Future->done('a'), Future->done('b'));
     my $res = get(PAGI::Response::Stream->new(body => async sub {
-        await $_[0]->write_chunks($source);
+        await $_[0]->pipe_from($source);
     }));
     is $res->content, 'ab', 'all chunks were written';
     is [@$source], [], 'the writer left the source open';
@@ -266,15 +459,15 @@ subtest 'write_chunks leaves cleanup to the source owner' => sub {
         my ($self, $writer) = @_;
         return $writer->pipe_from($self);
     }
-    sub next_chunk { return $_[0]{read} }
+    sub next_chunk { return $_[0]{read} // Future->done(undef) }
     sub close {
         my ($self, $outcome) = @_;
         push @{ $self->{closed} }, $outcome;
-        return $self->{closing};
+        return $self->{closing} // Future->done;
     }
 }
 
-subtest 'self-piping registers one close for every stream outcome' => sub {
+subtest 'self-piping receives one close for every stream outcome' => sub {
     for my $outcome (qw(finished failed disconnected)) {
         my $producer = bless { read => Future->new, closing => Future->new,
             closed => [] }, 'Local::SelfPipe';
@@ -306,23 +499,23 @@ subtest 'self-piping registers one close for every stream outcome' => sub {
 
 {
     package Local::CursorOwner;
-    sub produce { my ($self, $writer) = @_; return $writer->write_chunks($self->{cursor}) }
-    sub close { my ($self, $outcome) = @_; $self->{cursor}->close($outcome); return }
+    sub produce { my ($self, $writer) = @_; return $writer->pipe_from($self->{cursor}) }
+    sub close { my ($self, $outcome) = @_; return $self->{cursor}->close($outcome) }
 }
 
 subtest 'a separate cursor is closed once by its owner' => sub {
-    my $piped = Local::ClosableSource->new('a');
+    my $piped = Local::ClosableSource->new(Future->done('a'));
     my $res = get(PAGI::Response::Stream->new(body => async sub {
         my ($writer) = @_;
         await $writer->pipe_from($piped);
         await $writer->pipe_from($piped);
     }));
     is $res->content, 'a', 'the cursor is drained';
-    is [@$piped], ['closed'], 'piping it twice registers one close';
+    is [@$piped], [], 'piping twice never closes a borrowed source';
 
-    my $owned = Local::ClosableSource->new('b');
+    my $owned = Local::ClosableSource->new(Future->done('b'));
     $res = get(PAGI::Response::Stream->new(body => bless({ cursor => $owned }, 'Local::CursorOwner')));
-    is $res->content, 'b', 'the producer drains its cursor with write_chunks';
+    is $res->content, 'b', 'the producer drains its cursor with pipe_from';
     is [@$owned], ['closed'], 'only the producer closes it';
 };
 
@@ -381,14 +574,14 @@ subtest 'a 204 with trailers: the body runs, and the end and the trailers go' =>
     is $warnings, [], 'complete: the end and the trailers went';
 };
 
-subtest 'the client leaves while the body waits: the body is cancelled' => sub {
+subtest 'disconnect interrupts only a disposable wait' => sub {
     my $waiting = Future->new;
     my $outcome;
     my $stream = PAGI::Test::Client->new(app => PAGI::Response::Stream->new(body => tracked(\$outcome, async sub {
         my ($writer) = @_;
         await $writer->write('a');
-        await $waiting;
-        await $writer->write('never');
+        await $writer->connection->cancel_on_end(sub { $waiting });
+        await $writer->write('never') if $writer->is_connected;
     })))->stream('/');
     is $stream->receive_chunk, 'a', 'a chunk';
     $stream->close;
@@ -397,36 +590,62 @@ subtest 'the client leaves while the body waits: the body is cancelled' => sub {
     is $outcome, 'disconnected', 'outcome: disconnected';
 };
 
-subtest 'the client left, but the news comes later: the writes stop at once' => sub {
-    # As a server keeping PAGI::Spec 0.6 does it: once the client has gone, a
-    # send does nothing and settles on a later turn of the event loop, after
-    # the news of the leave, which is delivered on the loop too.
-    my $connection = PAGI::Test::ConnectionState->new;
-    my ($sends, $writes, $outcome) = (0, 0);
-    my @later;    # sends made once the client had gone, settled on the next turn
-    my $send = sub {
-        if (++$sends == 3) {
-            local $connection->{_defer_notifications} = 1;
-            $connection->_mark_disconnected('client_closed');
+for my $method (qw(write write_text write_item)) {
+    for my $guard (0, 1) {
+        for my $suspend (0, 1) {
+            subtest "$method stops after one chunk (guard=$guard suspend=$suspend)" => sub {
+                my $conn = PAGI::Test::ConnectionState->new;
+                my $gate = Future->new;
+                my ($attempts, $outcome, @sent) = (0);
+                my $body = tracked(\$outcome, async sub {
+                    my ($writer) = @_;
+                    while ($attempts < 1000) {
+                        last if $guard && !$writer->is_connected;
+                        ++$attempts;
+                        await $writer->$method('x');
+                    }
+                });
+                my $call = PAGI::Response::Stream->new(body => $body)->call(
+                    {type => 'http', method => 'GET', 'pagi.connection' => $conn},
+                    sub { die }, sub {
+                        push @sent, $_[0]{type};
+                        if (@sent == 2) {
+                            local $conn->{_defer_notifications} = 1;
+                            $conn->_mark_disconnected('client_closed');
+                            return $gate if $suspend;
+                        }
+                        return Future->done;
+                    });
+                if ($suspend) {
+                    ok !$call->is_ready && !$gate->is_ready;
+                    $gate->done;
+                }
+                $conn->_deliver_notifications;
+                ok $call->is_done;
+                is $attempts, $guard ? 1 : 2;
+                is \@sent, [qw(http.response.start http.response.body)];
+                is [$outcome, $body->{closes}], ['disconnected', 1];
+            };
         }
-        return Future->done unless defined $connection->disconnect_reason;
-        push @later, Future->new;
-        return $later[-1];
-    };
-    my $call = PAGI::Response::Stream->new(body => tracked(\$outcome, async sub {
+    }
+}
+
+subtest 'a different exception of the private class is still a failure' => sub {
+    my ($outcome, $other);
+    my $body = tracked(\$outcome, async sub {
         my ($writer) = @_;
-        while ($writes < 1000) { $writes++; await $writer->write('x') }    # awaits only writes
-    }))->call({ type => 'http', method => 'GET', 'pagi.connection' => $connection }, sub { Future->new }, $send);
-    ok $writes < 10, "the body stopped writing once the client had gone ($writes writes)";
-    ok !$call->is_ready, 'and waits for the news';
-    # The next turn of the event loop: the news, then the sends it holds. The
-    # leave came inside the body's first run, so run_until_end resolves on a
-    # turn of its own (PAGI::Spec::Www 0.7): run one.
-    $connection->_deliver_notifications;
-    $_->done for grep { !$_->is_ready } @later;
-    PAGI::Test::_Drive::next_turn()->get;
-    is $outcome, 'disconnected', 'which cancels the body: disconnected';
-    ok $call->is_done, 'and call is done';
+        await $writer->write('hello');
+        my $stop = $writer->write('never');
+        $other = bless {}, ref($stop->failure);
+        die $other;
+    });
+    my ($call, $sent, $conn) = call_recorded(PAGI::Response::Stream->new(body => $body));
+    $sent->[0]{future}->done;
+    $conn->_mark_disconnected('client_closed');
+    $sent->[1]{future}->done;
+    is $outcome, 'failed';
+    is scalar $call->failure, exact_ref($other);
+    is sent_kinds($sent), ['start', 'body hello'];
 };
 
 subtest 'a body that returns once the client has gone, before the news: disconnected, no end' => sub {
@@ -474,24 +693,27 @@ subtest 'a body cancelled from outside: the call fails, outcome failed' => sub {
     ok !$call->is_ready, 'the body is running';
     $held->cancel;                       # something other than the client cancels it
     ok $call->is_failed, 'the call fails at once, not at the end of the scope';
-    like scalar $call->failure, qr/\Athe work given to run_until_end was cancelled while the scope was still open/,
+    like scalar $call->failure, qr/cancelled/,
         'naming the cancellation';
     is $outcome, 'failed', 'outcome: failed';
     ok $connection->is_connected, 'and the scope is still open';
 };
 
-subtest 'the client leaves while the start is still being sent: disconnected, no end' => sub {
-    my $outcome;
-    my ($call, $sent, $connection) = call_recorded(PAGI::Response::Stream->new(body => tracked(\$outcome, async sub {
-        my ($writer) = @_;
-        await $writer->write('a');
-    })));
-    is sent_kinds($sent), ['start'], 'the start, still pending';
-    $connection->_mark_disconnected('client_closed');
-    ok $call->is_done, 'call is done, not failed';
-    is $outcome, 'disconnected', 'disconnected';
-    is sent_kinds($sent), ['start'], 'and nothing more is sent: no end for a client that left';
-};
+for my $fail (0, 1) {
+    subtest "a held lazy start settles before cleanup (failure=$fail)" => sub {
+        my $outcome;
+        my ($call, $sent, $conn) = call_recorded(PAGI::Response::Stream->new(
+            body => tracked(\$outcome, sub { $_[0]->write('a') })));
+        $conn->_mark_disconnected('client_closed');
+        my $start = $sent->[0]{future};
+        ok !$call->is_ready && !$start->is_ready && !defined $outcome;
+        $fail ? $start->fail("start failed\n") : $start->done;
+        if ($fail) { is scalar $call->failure, "start failed\n" }
+        else { ok $call->is_done }
+        is $outcome, $fail ? 'failed' : 'disconnected';
+        is sent_kinds($sent), ['start'];
+    };
+}
 
 # The body completes on an open scope; the response does not: the outcome
 # reports the response, not the body.
@@ -564,15 +786,15 @@ subtest 'the body dies: call fails with its error, no end' => sub {
 
 {
     package Local::CloseableChunks;
-    sub next_chunk { return $_[0]{read} }
+    sub next_chunk { return $_[0]{read} // Future->done(undef) }
     sub close {
         my ($self, $outcome) = @_;
         push @{ $self->{calls} }, [$self->{name}, $outcome];
-        return $self->{gate};
+        return $self->{gate} // Future->done;
     }
 }
 
-subtest 'an inline body transfers its source before the first read' => sub {
+subtest 'an inline body borrows its source without transferring cleanup' => sub {
     my @calls;
     my $source = bless {
         name => 'cursor', read => Future->new, gate => Future->new, calls => \@calls,
@@ -588,12 +810,10 @@ subtest 'an inline body transfers its source before the first read' => sub {
     is $writer->outcome, undef, 'the writer has no outcome during production';
     $connection->_mark_disconnected('client_closed');
     ok $source->{read}->is_cancelled, 'disconnect cancels the pending read';
-    is \@calls, [['cursor', 'disconnected']], 'close begins with the disconnect outcome';
-    is $writer->outcome, 'disconnected', 'the writer already exposes the outcome during close';
-    ok !$call->is_ready, 'the application still owns the pending close';
-    $source->{gate}->done;
-    ok $call->is_done, 'the response finishes after close';
-    is scalar @calls, 1, 'the cursor closed once';
+    is \@calls, [], 'no automatic source cleanup';
+    is \@sent, [], 'no empty response';
+    is $writer->outcome, 'disconnected';
+    ok $call->is_done;
 };
 
 {
@@ -602,13 +822,18 @@ subtest 'an inline body transfers its source before the first read' => sub {
     async sub produce {
         my ($self, $writer) = @_;
         for my $source (@{ $self->{sources} }) {
+            push @{$self->{acquired}}, $source;
             await $writer->pipe_from($source);
+            last unless $writer->is_connected;
         }
     }
-    sub close {
+    async sub close {
         my ($self, $outcome) = @_;
         push @{ $self->{calls} }, ['producer', $outcome];
-        return $self->{gate};
+        await $self->{gate} if $self->{gate};
+        for my $source (@{ $self->{acquired} || [] }) {
+            eval { await $source->close($outcome); 1 } or warn $@;
+        }
     }
 }
 
@@ -635,14 +860,31 @@ subtest 'a failed final send closes the producer first, then each source in orde
     is scalar $call->failure, "final send broke\n", 'the original send error propagates after cleanup';
 };
 
+subtest 'a producer releases just the sources acquired through the failure' => sub {
+    for my $index (0, 1) {
+        my @calls;
+        my @sources = map { bless {name => $_, calls => \@calls}, 'Local::CloseableChunks' } qw(first second);
+        $sources[$index]{read} = Future->fail("cursor lost\n");
+        my $body = bless {sources => \@sources, calls => \@calls}, 'Local::MultiSourceProducer';
+        my ($call, $sent) = call_recorded(PAGI::Response::Stream->new(body => $body));
+        is scalar $call->failure, "cursor lost\n";
+        is \@calls, [[producer => 'failed'], [first => 'failed'], ($index ? ([second => 'failed']) : ())];
+        is $sent, [];
+    }
+};
+
 subtest 'two clients follow one feed; one leaves, the other keeps receiving' => sub {
     my @waiting;                       # each follower's own wait for the next message
     my $feed = PAGI::Response::Stream->new(body => async sub {
         my ($writer) = @_;
         await $writer->write("hello\n");
-        while (1) {
-            push @waiting, my $next = Future->new;
-            await $writer->write(await($next) . "\n");
+        while ($writer->is_connected) {
+            my $item = await $writer->connection->cancel_on_end(sub {
+                push @waiting, my $next = Future->new;
+                return $next;
+            });
+            last unless $writer->is_connected;
+            await $writer->write("$item\n");
         }
     });
     my $client = PAGI::Test::Client->new(app => $feed);
@@ -661,20 +903,28 @@ subtest 'the streaming example owns the subscription while its greeting is pendi
     plan skip_all => 'example requires Perl 5.40' if $] < 5.040;
     my $app = do './examples/response/stream.pl' or die $@ || $!;
     my $client = PAGI::Test::Client->new(app => $app);
-    my $connection = PAGI::Test::ConnectionState->new;
-    my ($send, $sent) = recording_send();
-    my $call = $app->(
-        { type => 'http', method => 'GET', path => '/feed', 'pagi.connection' => $connection },
-        sub { Future->new }, $send,
-    );
-    $sent->[0]{future}->done;
     my $greeting = "Following the feed; publish with /publish?your-message\n";
-    is $sent->[1]{event}{body}, $greeting, 'the first chunk is the greeting';
-    like $client->get('/publish?hi')->content, qr/to 1 follower/, 'a publication during the greeting has a subscriber';
-    my $warnings = warnings { $connection->_mark_disconnected('client_closed') };
-    is $warnings, ["feed ended: disconnected\n"], 'the subscription closes once';
-    ok $call->is_done, 'a disconnect during the greeting finishes the request';
-    like $client->get('/publish?hi')->content, qr/to 0 follower/, 'the cancelled greeting leaves no subscriber';
+    for my $fail (0, 1) {
+        my $connection = PAGI::Test::ConnectionState->new;
+        my ($send, $sent) = recording_send();
+        my $call = $app->(
+            { type => 'http', method => 'GET', path => '/feed', 'pagi.connection' => $connection },
+            sub { Future->new }, $send,
+        );
+        $sent->[0]{future}->done;
+        is $sent->[1]{event}{body}, $greeting;
+        my $held = $sent->[1]{future};
+        is warnings { $connection->_mark_disconnected('client_closed') }, [];
+        ok !$held->is_ready && !$call->is_ready, 'middleware still holds the greeting';
+        like $client->get('/publish?hi')->content, qr/to 1 follower/;
+        my $error = bless {}, 'Local::Greeting';
+        my $warnings = warnings { $fail ? $held->fail($error) : $held->done };
+        is $warnings, [$fail ? "feed ended: failed\n" : "feed ended: disconnected\n"];
+        if ($fail) { is scalar $call->failure, exact_ref($error) }
+        else { ok $call->is_done }
+        is scalar @$sent, 2;
+        like $client->get('/publish?hi')->content, qr/to 0 follower/;
+    }
 
     my $live = $client->stream('/feed');
     is $live->receive_chunk, $greeting, 'a new follower starts with the same greeting';
@@ -683,4 +933,5 @@ subtest 'the streaming example owns the subscription while its greeting is pendi
     is warnings { $live->close }, ["feed ended: disconnected\n"], 'the waiting subscription closes too';
 };
 
+alarm 0;
 done_testing;

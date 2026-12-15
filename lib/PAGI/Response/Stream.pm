@@ -92,7 +92,8 @@ application. The server gets the callable through C<to_app>.
         body         => async sub ($writer) {
             for my $n (1 .. 3) {
                 await $writer->write_text("Line $n of 3 ✔\n");
-                await Future::IO->sleep(1);
+                await $writer->connection->cancel_on_end(sub { Future::IO->sleep(1) });
+                last unless $writer->is_connected;
             }
         },
     );
@@ -117,13 +118,15 @@ the client disconnects before C<produce> starts.
         }
 
         async sub produce ($self, $writer) {
-            while (defined(my $message = await $self->{subscription}->next)) {
+            while ($writer->is_connected) {
+                my $message = await $writer->connection->cancel_on_end(sub { $self->{subscription}->next });
+                last unless $writer->is_connected && defined $message;
                 await $writer->write_text("$message\n");
             }
         }
 
-        sub close ($self, $outcome) {
-            return $self->{feed}->unsubscribe($self->{subscription});
+        async sub close ($self, $outcome) {
+            $self->{feed}->unsubscribe($self->{subscription});
         }
     }
 
@@ -148,14 +151,12 @@ last body event goes, then the trailers if you declared them. The start goes
 with the first write, so a body that dies before writing anything leaves the
 server free to answer with its 500.
 
-A client that leaves cancels the body, at the C<await> it's waiting on: the
-Future it was waiting for is cancelled too, and code after that C<await>
-never runs. A loop with no C<await> in it isn't stopped until it awaits. A
-write is an C<await> too: once the client has gone, the server sends
-nothing and settles the write on a later turn of the event loop, after the
-news, so a loop whose only waits are writes stops as well. That takes a
-server implementing PAGI core 0.6 or later (L<PAGI::Spec>, "Send Completion
-Contract"); on an older one, such a loop runs to its end.
+Check C<< $writer->is_connected >> before doing more work. Use
+C<cancel_on_end> only for an owned read or timer that can be abandoned.
+Await required work directly and give it a timeout. A pending write
+still belongs to the producer after disconnect. Its middleware can fail
+even after the client received the chunk. A fresh write on a known
+disconnect stops production without issuing a new send.
 
 F<examples/response/stream.pl> serves each of these: lines as they're made,
 a file relayed with its digest and length as trailers, NDJSON, and a feed
@@ -170,6 +171,11 @@ Any Perl object can serve as a producer if it implements the required
 C<produce($writer)> method to write the body. It can also implement
 the optional C<close($outcome)> method to clean up when the stream ends.
 
+C<produce>, C<close>, C<next_chunk> and C<next_item> each return a Future.
+Use C<async sub> or return another asynchronous operation's Future directly.
+The same rule applies to a C<body> callback. C<format_item> and the
+C<prepare_*> methods run synchronously.
+
 =head2 produce($writer) (required)
 
 The stream gives the producer a fresh L<PAGI::Response::Writer> for
@@ -179,7 +185,9 @@ C<async sub produce>, which returns the Future for you. Here a log
 reader supplies lines as they arrive and gives C<undef> at end of input.
 
     async sub produce ($self, $writer) {
-        while (defined(my $line = await $self->{log}->next_line)) {
+        while ($writer->is_connected) {
+            my $line = await $writer->connection->cancel_on_end(sub { $self->{log}->next_line });
+            last unless $writer->is_connected && defined $line;
             await $writer->write_text($line);
         }
         return;
@@ -188,18 +196,20 @@ reader supplies lines as they arrive and gives C<undef> at end of input.
 Awaiting each write lets the server set the pace. To finish early, return
 from the async method. The writer sends the final body event and any
 declared trailers when the Future succeeds and the connection is still
-open. A failed Future or an exception fails the request. If the client
-disconnects while C<produce> is running, the connection cancels its Future.
+open. A failed Future or an exception fails the request. A producer must
+join every write it starts, including after a sibling failure. For a
+bounded batch see L<PAGI::Response::Writer/DESCRIPTION>.
 
 =head2 close($outcome) (optional)
 
 Use C<close> to release a resource the producer owns. The writer calls
-it once per stream, before closing any sources passed to C<pipe_from>, even if the
+it once per stream, even if the
 client disconnected before C<produce> could start. C<$outcome> is
 C<finished>, C<disconnected>, or C<failed> (see L</HOW A STREAM ENDS>).
-Cleanup can return immediately or return a Future that the writer awaits.
-A cleanup error produces a warning. The writer continues closing piped sources
-in registration order and propagates any original producer or send failure.
+Return a Future even for immediate cleanup. An C<async sub close> does this for you.
+A cleanup error produces a warning and preserves the original failure.
+The producer owns the sources it pipes. Release each acquired source
+once even when an earlier release fails. Tolerate a call before acquisition.
 For cancellation of the request Future itself, see L</TIMING OUT A STREAM>.
 
 =head2 When cleanup starts
@@ -215,17 +225,10 @@ open the cursor inside C<produce> so a cache hit opens nothing. If a
 framework opens a cursor before choosing the response, it owns cleanup
 on any path that bypasses the writer.
 
-=for maintainers
-Deferred ownership question (2026-12-05). A conditional NDJSON response
-with an already-open cursor reproduced this boundary: zero reads and zero
-closes on a 304, including when sending the 304 failed. Revisit request-wide
-cleanup if a framework has a concrete use case for resources acquired before
-response selection. The frequency of this pattern in applications is unknown.
-
 A producer that already holds an open cursor or subscription belongs to
-one request. For a reusable response, open the resource inside C<produce>
-and pass a byte source directly to L<PAGI::Response::Writer/pipe_from>.
-The writer takes the source before its first read.
+one request. To reuse a response, keep each request's resources
+local to its callback and release them there. A producer storing a
+subscription on itself should be created afresh for each request.
 
 =head1 CONSTRUCTOR ARGUMENTS
 
@@ -266,11 +269,14 @@ field of your own, because Content-Length can't be a trailer (RFC 9110,
         has_trailers => 1,
         body         => async sub ($writer) {
             my ($sha, $length) = (Digest::SHA->new(256), 0);
-            while (defined(my $chunk = await $source->next_chunk)) {
+            while ($writer->is_connected) {
+                my $chunk = await $writer->connection->cancel_on_end(sub { $source->next_chunk });
+                last unless $writer->is_connected && defined $chunk;
                 $sha->add($chunk);
                 $length += length $chunk;
                 await $writer->write($chunk);
             }
+            return unless $writer->is_connected;
             $writer->set_trailers([
                 ['content-digest', 'sha-256=:' . $sha->b64digest . '=:'],
                 ['x-body-length',  $length],
@@ -298,10 +304,10 @@ L<PAGI::Response/start>, for a stream; C<call> is L<PAGI::Response>'s. What
 it returns runs the body with a new writer, then sends the end. The start
 goes with the first write, or with the end. If the client has already left,
 the writer skips C<produce> and runs cleanup with C<disconnected>. The
-client receives nothing. Middleware wrapping C<$send> can still see the
-start and empty body events generated by L<PAGI::Response/call>.
-If the producer dies, C<call> propagates its error. In both cases,
-the writer awaits the producer's and piped sources' C<close> methods before
+client receives nothing. No fallback start or empty body goes through middleware
+after an interrupted read. Once the start has been issued, the writer
+awaits it and skips the data event if the client has gone. If a send or
+the producer fails, the writer awaits the producer's optional close before
 C<call> returns or dies. Explicitly cancelling C<call>'s Future can interrupt
 cleanup. See
 L</TIMING OUT A STREAM>.
@@ -351,7 +357,7 @@ For a byte source opened per request, see L</Pipe a byte source>.
 
 If a framework hands you an already-open cursor, put it in a producer
 object. Here each row is formatted by L<Text::CSV> and written as UTF-8.
-The writer can close the cursor even when C<produce> is skipped:
+The producer can close the cursor even when C<produce> is skipped:
 
     package ReportRows {
         use v5.40;
@@ -363,14 +369,16 @@ The writer can close the cursor even when C<produce> is skipped:
 
         async sub produce ($self, $writer) {
             my $csv = Text::CSV->new({ binary => 1, auto_diag => 2, eol => "\r\n" });
-            while (defined(my $row = await $self->{cursor}->next_row)) {
+            while ($writer->is_connected) {
+                my $row = await $writer->connection->cancel_on_end(sub { $self->{cursor}->next_row });
+                last unless $writer->is_connected && defined $row;
                 $csv->combine(@$row);
                 await $writer->write(Encode::encode('UTF-8', $csv->string));
             }
             return;
         }
 
-        sub close ($self, $outcome) { return $self->{cursor}->finish }
+        async sub close ($self, $outcome) { $self->{cursor}->finish }
     }
 
     PAGI::Response::Stream->new(
@@ -379,23 +387,24 @@ The writer can close the cursor even when C<produce> is skipped:
         body         => ReportRows->new(cursor => $cursor),
     );
 
-C<close> receives C<finished>, C<disconnected>, or C<failed>. If it
-returns a Future, the writer waits for cleanup. A response holding an
+C<close> receives C<finished>, C<disconnected>, or C<failed>. The writer
+awaits its Future. Here the cursor finishes synchronously. If C<finish>
+itself returns a Future, await it inside C<close>. A response holding an
 open cursor belongs to one request.
 
 =head1 HOW A STREAM ENDS
 
-The writer sets C<outcome> before calling the producer's or a piped source's C<close>.
+The writer sets C<outcome> before calling the producer's C<close>.
 
     How it ended                        outcome       call
     ----------------------------------  ------------  ------------------------------
-    the body returned                   finished      returns; the end was sent
-    the client left                     disconnected  returns; the body was cancelled
+    the body returned                   finished      returns after the last send
+    the client left                     disconnected  returns after outstanding sends settle
     the body or a send failed           failed        dies with the error
 
 After a client leaves, nothing more is sent: no end, and no trailers. A
 body that returned is still C<disconnected> when the client leaves while the
-end is being sent: the outcome reports the response, not the body.
+end is being sent: a failure still wins over disconnect, including a late audit failure.
 
 =head1 UTF-8
 
@@ -467,19 +476,51 @@ unknown, omit the header and let the records stream as they arrive.
 
 =head2 Pipe a byte source
 
-Open the source inside the producer. If the client has already left when
-the request is handled, the report cursor is never opened.
+For a report already encoded as CSV, let the producer open the source
+only if the request needs a body. Each export owns its own source.
 
-    PAGI::Response::Stream->new(body => async sub ($writer) {
-        my $source = $reports->open_csv_source;
-        await $writer->pipe_from($source);
-    });
+    package CSVExport {
+        use v5.40;
+        use Future;
+        sub new ($class, $reports) { bless { reports => $reports }, $class }
+        sub produce ($self, $writer) {
+            $self->{source} = $self->{reports}->open_csv_source;
+            return $writer->pipe_from($self->{source});
+        }
+        sub close ($self, $outcome) {
+            return Future->done unless my $source = delete $self->{source};
+            return $source->close($outcome);
+        }
+    }
 
-The writer calls C<next_chunk> on the source until it returns C<undef>.
-It waits for each write before reading again and calls the source's
-optional C<close> when the stream ends. See L<PAGI::Response::Writer/pipe_from>
-for the source interface. The C</download> route in F<examples/response/stream.pl>
-pipes a file source.
+    PAGI::Response::Stream->new(body => CSVExport->new($reports));
+
+C<pipe_from> borrows the source. It calls C<next_chunk> until EOF and
+awaits each write before reading more. It leaves the stream open so a
+producer can set trailers. See the C</download> route in
+F<examples/response/stream.pl> and L<PAGI::Response::Writer/pipe_from>.
+
+=head2 One source or several
+
+In F<examples/response/stream.pl> compare C</feed> and C</manual>. Both
+subscribe in C<produce> and unsubscribe in C<close>. Use C<pipe_from>
+when every byte goes straight to the client. Use the manual loop to
+inspect a chunk or decide which chunks to send. Only the next read is
+disposable.
+
+The C</combined> producer records each part as soon as it opens. If
+opening the second fails, C<close> still has the first. Each pipe stops
+at EOF and leaves the writer ready for the next part. For a bounded
+batch of writes see C</batch> and L<PAGI::Response::Writer/DESCRIPTION>.
+
+=head2 Stream a child process
+
+F<examples/response/process-report.pl> makes one producer per request.
+It starts the child in C<produce> and returns
+C<< $writer->pipe_from($self) >>. Its C<next_chunk> reads the child's
+stdout without blocking. If the client leaves before EOF, C<close>
+stops the child. It awaits C<< Future::IO->waitpid($pid) >> on both
+paths. The example loads C<Future::IO::Impl::IOAsync> for that operation.
 
 =head2 Set a header from an export cursor
 
@@ -496,9 +537,10 @@ including when the count is zero.
 
         async sub produce ($self, $writer) {
             my $cursor = $self->{cursor};
-            my $count = await $cursor->total_count;
+            my $count = await $writer->connection->cancel_on_end(sub { $cursor->total_count });
+            return unless $writer->is_connected;
             $writer->head->set('x-total-count', $count);
-            await $writer->write_chunks($cursor);
+            await $writer->pipe_from($cursor);
         }
 
         sub close ($self, $outcome) {
@@ -558,7 +600,7 @@ If the client leaves before production starts, the writer still closes it.
             }
         }
 
-        sub close ($self, $outcome) {
+        async sub close ($self, $outcome) {
             --$self->{counts}{active};
             ++$self->{counts}{completed} if $outcome eq 'finished';
         }
@@ -596,18 +638,20 @@ client that left before the producer could start.
 
 A body callback can register the same observer through C<< $writer->connection >>.
 The connection invokes it when the scope ends. Put asynchronous cleanup in a
-producer's or piped source's C<close>, where the writer can await it.
+producer's C<close>, where the writer can await it.
 
 =head1 TIMING OUT A STREAM
 
-To time out a stream, abort the connection. The writer cancels the body
-and closes its producer and piped sources with C<disconnected>.
+A connection deadline can wake an idle read. It leaves required work,
+pending sends and cleanup alone. Give those operations their own deadlines.
 
     my $timer = Future::IO->sleep(30)->on_done(sub {
         $scope->{'pagi.connection'}->abort('timed out');
     });
-    await $response->call($scope, $receive, $send);
-    $timer->cancel;
+    my $ok = eval { await $response->call($scope, $receive, $send); 1 };
+    my $error = $@;
+    $timer->cancel unless $timer->is_ready;
+    die $error unless $ok;
 
 Explicitly cancelling C<call>'s Future stops the request at its current
 C<await>. That can prevent cleanup from starting or interrupt a pending close.
@@ -616,16 +660,21 @@ C<await>. That can prevent cleanup from starting or interrupt a pending close.
 
 Give each client its own subscription. In F<examples/response/stream.pl>,
 C<next_chunk> yields the greeting first, then the published messages as
-UTF-8 lines. C<close($outcome)> unsubscribes. Hand the subscription to
-the writer immediately so even a disconnect during the greeting releases it.
+UTF-8 lines. C<close($outcome)> unsubscribes. The per-request producer
+acquires the subscription before the greeting and releases it in C<close>.
 
-    body => async sub ($writer) {
-        my $subscription = $feed->subscribe;
-        await $writer->pipe_from($subscription);
-    },
+    sub produce ($self, $writer) {
+        $self->{subscription} = $self->{feed}->subscribe;
+        return $writer->pipe_from($self->{subscription});
+    }
 
-When the client leaves, its pending read is cancelled and the writer
-awaits the subscription's C<close>. Other clients keep their own
+    async sub close ($self, $outcome) {
+        return unless my $subscription = delete $self->{subscription};
+        await $subscription->close($outcome);
+    }
+
+A disconnect cancels a pending read. An issued greeting settles before
+cleanup, including when middleware reports a failure. Other clients keep their own
 subscriptions. Give cleanup a timeout if it could hang, since the response
 waits for it to finish.
 
@@ -651,7 +700,9 @@ checks the transport from the scope before writing each reading.
         return PAGI::Response::Stream->new(
             content_type => 'text/plain; charset=utf-8',
             body         => async sub ($writer) {
-                while (defined(my $reading = await $sensor->next)) {
+                while ($writer->is_connected) {
+                    my $reading = await $writer->connection->cancel_on_end(sub { $sensor->next });
+                    last unless $writer->is_connected && defined $reading;
                     # Skip a reading while the client is behind.
                     next if $transport && $transport->buffered_amount > 32_768;
                     await $writer->write_text("$reading\n");
@@ -672,7 +723,9 @@ can pause and resume delivery, use this C<body> in C<sensor_response>:
         $transport->on_high_water(sub { $sensor->pause });
         $transport->on_drain(sub { $sensor->resume });
 
-        while (defined(my $reading = await $sensor->next)) {
+        while ($writer->is_connected) {
+            my $reading = await $writer->connection->cancel_on_end(sub { $sensor->next });
+            last unless $writer->is_connected && defined $reading;
             await $writer->write_text("$reading\n");
         }
     },
@@ -732,14 +785,13 @@ L</PULL OR PUSH>. L<PAGI::Response::NDJSON> uses C<from_items> for its
 C<items> argument.
 
 To change how the body writes, name a writer of your own with
-C<writer_class>. Say you want the body to learn the client has gone from
-C<write> itself, rather than be cancelled at its next C<await>:
+C<writer_class>. This subclass uses a boolean return to stop a loop.
 
     package Polite::Writer {
         use v5.40;
         use parent 'PAGI::Response::Writer';
 
-        # False once the client has gone, rather than waiting to be cancelled.
+        # Check before starting another write.
         async sub write ($self, $bytes) {
             return 0 if defined $self->connection->disconnect_reason;
             await $self->SUPER::write($bytes);

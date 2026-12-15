@@ -68,21 +68,15 @@ async sub echo_socket ($self, $ws, $room) {
 }
 
 async sub serve_visit ($self, $ws, $room, $visit, $kind) {
-    my @close;
-    await $ws->connection->run_until_end(async sub {
-        await $ws->keepalive(15, 10);
-        return unless $ws->is_connected;
-        await $ws->send_json({ type => 'welcome', room => $room->id, visit => $visit,
-            kind => $kind, history => $room->history });
-        while ($ws->is_connected && defined(my $text = await $ws->receive_text)) {
-            if (length($text) > 500) {
-                @close = (1009, 'Message too long');
-                return;
-            }
-            await $ws->send_json({ type => 'echo', entry => $room->echo($text) });
-        }
+    await $ws->keepalive(15, 10);
+    return unless $ws->is_connected;
+    await $ws->send_json({ type => 'welcome', room => $room->id, visit => $visit,
+        kind => $kind, history => $room->history });
+    await $ws->each_text(async sub ($text) {
+        return await $ws->close(1009, 'Message too long') if length($text) > 500;
+        await $ws->send_json({ type => 'echo', entry => $room->echo($text) });
     });
-    await $ws->close(@close) if $ws->is_connected;
+    await $ws->close if $ws->is_connected;
 }
 
 async sub http ($self, $scope, $receive, $send) {

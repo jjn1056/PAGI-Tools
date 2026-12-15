@@ -1,16 +1,18 @@
 package PAGI::WebSocket;
-use strict;
+use v5.24;
 use warnings;
-use namespace::autoclean;
-use parent 'PAGI::HTTPConnection::_Protocol';
+use parent 'PAGI::HTTPConnection';
 use Carp qw(croak);
-use Future::AsyncAwait;
 use Future;
+use Future::AsyncAwait;
+use JSON::MaybeXS ();
 use PAGI::Headers ();
 use PAGI::Utils ();
 
-sub _initial_state { 'connecting' }
-sub _open_state { 'connected' }
+# Class::Tiny fills both slots. receive reads a message from the channel.
+sub receive;
+use Class::Tiny qw(receive send);
+use namespace::autoclean -also => ['send'];
 
 sub prepare {
     my ($self, $args) = @_;
@@ -21,242 +23,150 @@ sub prepare {
     return;
 }
 
-sub subprotocols { return $_[0]->scope->{subprotocols} // [] }
-sub close_code   { return $_[0]->connection->close_code }
-sub close_reason { return $_[0]->connection->close_reason }
+sub subprotocols { $_[0]->scope->{subprotocols} // [] }
+sub close_code   { $_[0]->connection->close_code }
+sub close_reason { $_[0]->connection->close_reason }
 
-sub _byte_string {
-    my ($bytes) = @_;
-    return utf8::downgrade($bytes, 1) ? $bytes : undef;
+sub connection_state {
+    my ($self) = @_;
+    return 'closed' if $self->is_closed;
+    return 'closing' if $self->{close_send};
+    return $self->{accepted} ? 'connected' : 'connecting';
 }
 
-# Accept the WebSocket connection
+sub is_connected  { $_[0]->connection_state eq 'connected' }
+sub _was_accepted { $_[0]{accepted} }
+
 async sub accept {
     my ($self, %opts) = @_;
-    return $self if $self->connection_state eq 'closing';
-
     return $self if $self->is_closed;
-    croak 'WebSocket is refusing the connection' if $self->{_refusing};
-    croak 'WebSocket accept already attempted' if $self->{_accept_attempted};
-    croak 'WebSocket accept requires an unanswered request' if $self->connection->response_started;
+    croak 'WebSocket accept requires an unanswered request'
+        if $self->connection->response_started;
 
-    my $event = {
-        type => 'websocket.accept',
-    };
+    my $event = {type => 'websocket.accept'};
     $event->{subprotocol} = $opts{subprotocol} if exists $opts{subprotocol};
-    if (exists $opts{headers}) {
-        $event->{headers} = PAGI::Headers->as_pairs($opts{headers});
-    }
+    $event->{headers} = PAGI::Headers->as_pairs($opts{headers}) if exists $opts{headers};
+    await $self->{send}->($event);
 
-    await $self->_send_handshake($event);
+    # An ended scope can report success for a discarded send.
+    $self->{accepted} = 1 if !$self->is_closed || $self->connection->response_started;
     return $self;
 }
 
-# Close the WebSocket connection
-sub close {
-    my ($self, @args) = @_;
-    # A refusal is already this helper's answer.
-    return Future->done($self) if $self->{_refusing};
-    return $self->_close_result if $self->{_close_send};
-    return Future->done if $self->is_closed;
-    # Before accept the scope is an HTTP exchange: refusing it is deny's job.
-    croak 'WebSocket close is only valid after accept; use deny'
-        unless $self->is_connected;
-    my ($code, $reason) = @args;
-    if (defined $reason) {
-        defined($reason = PAGI::Utils::_string_value($reason))
-            or croak 'close reason must be a string or an object that overloads stringification';
-    }
-    return $self->_send_close({
-        type => 'websocket.close', code => $code // 1000, reason => $reason // '',
-    });
-}
-
-# Delegate the handshake refusal to a public PAGI application. Valid only
-# before accept.
 async sub deny {
-    my ($self, @targets) = @_;
-    await $self->_refuse('WebSocket deny', @targets);
+    my ($self, $response) = @_;
+    croak 'WebSocket deny requires a live connection with no response started'
+        if $self->is_closed || $self->connection->response_started;
+    my $app = $response->to_app;
+    await $app->($self->scope, $self->{receive}, $self->{send});
     return $self;
 }
 
-# Choose the HTTP refusal or WebSocket close appropriate to this handshake.
-async sub close_or_deny {
-    my ($self, $code, $reason, $response) = @_;
-    return $self if $self->is_closed || $self->{_refusing};
-    if ($self->connection_state eq 'connecting') {
-        croak 'Wait for WebSocket accept to finish' if $self->{_reply};
-        return $self if $self->connection->response_started;
-        require PAGI::Response::Text;
-        await $self->deny($response // PAGI::Response::Text->new(
-            content => (defined($reason) && length($reason) ? $reason : 'Forbidden'), status => 403,
-        ));
-        return $self;
+async sub close {
+    my ($self, $code, $reason) = @_;
+    unless ($self->{close_send}) {
+        return $self if $self->is_closed;
+        croak 'WebSocket close requires accept; use deny before accept' unless $self->is_connected;
+        $self->{close_send} = Future->call($self->{send}, {
+            type => 'websocket.close', code => $code // 1000,
+            reason => PAGI::Utils::stringified($reason, 'close reason') // '',
+        });
     }
-    await $self->close($code, $reason);
+    await $self->{close_send}->without_cancel;
     return $self;
 }
 
-sub _require_accepted {
-    my ($self) = @_;
-    croak "Cannot send on closed WebSocket" if $self->is_closed || $self->connection_state eq 'closing';
-    croak 'WebSocket requires a completed accept' unless $self->is_connected;
+async sub _emit {
+    my ($self, $event) = @_;
+    my $state = $self->connection_state;
+    croak 'WebSocket requires a completed accept' if $state eq 'connecting';
+    croak 'Cannot send on closed WebSocket' unless $state eq 'connected';
+    await $self->{send}->($event);
+    return $self;
 }
 
-# Send text message
 async sub send_text {
     my ($self, $text) = @_;
-
-    $self->_require_accepted;
-    defined($text = PAGI::Utils::_string_value($text))
-        or croak 'send_text requires a string or an object that overloads stringification';
-
-    await $self->_forward_send({
-        type => 'websocket.send',
-        text => $text,
-    });
-
-    return $self;
+    return await $self->_emit({type => 'websocket.send', text => PAGI::Utils::stringified($text, 'text')});
 }
 
-# Send binary message
 async sub send_bytes {
     my ($self, $bytes) = @_;
-
-    $self->_require_accepted;
-    defined($bytes = PAGI::Utils::_string_value($bytes))
-        or croak 'send_bytes requires a string or an object that overloads stringification';
-    defined($bytes = _byte_string($bytes))
-        or croak 'send_bytes must be encoded bytes: it contains a character above 0xFF; encode text first, or use send_text';
-
-    await $self->_forward_send({
-        type  => 'websocket.send',
-        bytes => $bytes,
-    });
-
-    return $self;
+    $bytes = PAGI::Utils::stringified($bytes, 'bytes');
+    utf8::downgrade($bytes, 1) or croak 'send_bytes requires encoded bytes';
+    return await $self->_emit({type => 'websocket.send', bytes => $bytes});
 }
 
-# Send JSON-encoded message
-async sub send_json {
-    my ($self, $data) = @_;
-
-    $self->_require_accepted;
-
-    my $json = $self->json_codec->encode($data);
-
-    await $self->_forward_send({
-        type => 'websocket.send',
-        text => $json,
-    });
-
-    return $self;
-}
-
-sub try_send_text  { my $self = shift; return $self->_try_send('send_text', @_) }
-sub try_send_bytes { my $self = shift; return $self->_try_send('send_bytes', @_) }
-
-# Receive methods
-
-async sub _receive_event {
+sub json_codec {
     my ($self) = @_;
-    my $event = await $self->{receive}->();
-    return undef unless defined $event;
-    return undef if $event->{type} eq 'websocket.disconnect' || $event->{type} eq 'http.disconnect';
-    return $event;
+    return $self->{json_codec} //= JSON::MaybeXS->new(utf8 => 0, allow_nonref => 1);
+}
+
+async sub send_json {
+    my ($self, $value) = @_;
+    return await $self->send_text($self->json_codec->encode($value));
+}
+
+sub keepalive {
+    my ($self, $interval, $timeout) = @_;
+    my $event = {type => 'websocket.keepalive', interval => $interval // 0};
+    $event->{timeout} = $timeout if defined $timeout;
+    return $self->_emit($event);
 }
 
 async sub receive {
     my ($self) = @_;
     return undef if $self->is_closed;
-    $self->_require_accepted unless $self->connection_state eq 'closing';
-
-    # The handshake event may still be queued after accept.
-    while (my $event = await $self->_receive_event) {
-        return $event unless $event->{type} eq 'websocket.connect';
+    croak 'WebSocket requires a completed accept' unless $self->{accepted};
+    while (my $event = await $self->{receive}->()) {
+        # The initial connect may still be queued when the app accepts.
+        next if $event->{type} eq 'websocket.connect' && $self->is_connected;
+        return $event if $event->{type} eq 'websocket.receive';
+        return undef;
     }
     return undef;
 }
 
-async sub receive_text {
-    my ($self) = @_;
-
-    while (1) {
-        my $event = await $self->receive;
-        return undef unless $event;
-
-        # Skip non-receive events and binary frames
-        next unless $event->{type} eq 'websocket.receive';
-        next unless defined $event->{text};
-
-        return $event->{text};
+async sub _payload {
+    my ($self, $kind) = @_;
+    while (my $event = await $self->receive) {
+        return $event->{$kind} if defined $event->{$kind};
     }
+    return undef;
 }
 
-async sub receive_bytes {
-    my ($self) = @_;
-
-    while (1) {
-        my $event = await $self->receive;
-        return undef unless $event;
-
-        # Skip non-receive events and text frames
-        next unless $event->{type} eq 'websocket.receive';
-        next unless defined $event->{bytes};
-
-        return $event->{bytes};
-    }
-}
+sub receive_text  { $_[0]->_payload('text') }
+sub receive_bytes { $_[0]->_payload('bytes') }
 
 async sub receive_json {
     my ($self) = @_;
-
     my $text = await $self->receive_text;
     return undef unless defined $text;
-
     return $self->json_codec->decode($text);
 }
 
-async sub _each_message {
+async sub each_message {
     my ($self, $callback) = @_;
-    my $in_loop;
-    await $self->connection->run_until_end(async sub {
-        $in_loop = 1;
-        $self->_require_accepted if $self->connection_state eq 'connecting';
-        while ($self->is_connected) {
-            my $event = await $self->_receive_event;
-            last unless $event && $self->is_connected;
-            next unless $event->{type} eq 'websocket.receive';
-            await Future->wrap(scalar $callback->($event));
-        }
-        $in_loop = 0;
-        return;
-    });
-    # The peer can finish the handshake while send middleware is still
-    # working. Only an interrupted loop needs to rejoin the close.
-    await $self->_close_result if $in_loop && $self->{_close_send};
+    croak 'WebSocket requires a completed accept' if $self->connection_state eq 'connecting';
+    while ($self->is_connected) {
+        my $event = await $self->receive;
+        last unless $event && $self->is_connected;
+        await Future->wrap(scalar $callback->($event));
+    }
     return;
 }
 
-sub each_message { shift->_each_message(@_) }
-
-sub each_text {
-    my ($self, $callback) = @_;
-    return $self->_each_message(sub {
+sub _each_payload {
+    my ($self, $kind, $callback) = @_;
+    return $self->each_message(sub {
         my ($event) = @_;
-        return unless defined $event->{text};
-        return $callback->($event->{text});
+        return unless defined $event->{$kind};
+        return $callback->($event->{$kind});
     });
 }
 
-sub each_bytes {
-    my ($self, $callback) = @_;
-    return $self->_each_message(sub {
-        my ($event) = @_;
-        return unless defined $event->{bytes};
-        return $callback->($event->{bytes});
-    });
-}
+sub each_text  { $_[0]->_each_payload(text => $_[1]) }
+sub each_bytes { $_[0]->_each_payload(bytes => $_[1]) }
 
 sub each_json {
     my ($self, $callback, %opts) = @_;
@@ -279,26 +189,6 @@ async sub handle_invalid_json {
     my ($self, $text, $error) = @_;
     await $self->close(1007, 'invalid JSON');
     return;
-}
-
-# Keepalive support using WebSocket protocol-level ping/pong (RFC 6455)
-# Sends websocket.keepalive event to server - loop-agnostic, server handles timers
-async sub keepalive {
-    my ($self, $interval, $timeout) = @_;
-    return $self if $self->is_closed || $self->{_refusing} || $self->connection_state eq 'closing';
-    $self->_require_accepted;
-
-    $interval //= 0;
-
-    my $event = {
-        type     => 'websocket.keepalive',
-        interval => $interval,
-    };
-    $event->{timeout} = $timeout if defined $timeout;
-
-    await $self->_forward_send($event);
-
-    return $self;
 }
 
 1;
@@ -341,7 +231,9 @@ The handler can inspect any of them before answering the handshake.
 Give C<scope>, C<receive> and C<send> by name. Each call returns a new
 object bound to those channels. The scope must have type C<websocket> and
 a C<pagi.connection> implementing the PAGI 0.7 connection contract.
-Use one WebSocket object per scope. Pass it to handlers and broadcasters.
+One handler owns the handshake. Choose C<accept> or C<deny> and await
+it before sharing the socket. Do not race the two answers or cancel a
+handshake in progress. Pass the same socket to handlers and broadcasters.
 Middleware that needs request metadata can use L<PAGI::HTTPConnection>.
 
 =head2 subprotocols, accept
@@ -355,19 +247,14 @@ use C<< accept(subprotocol => $chosen) >>. Optional C<headers> takes
 pairs, a flat arrayref or a header object. See L<PAGI::Headers/as_pairs>.
 C<receive> skips a queued C<websocket.connect>.
 
-=head2 deny, close_or_deny
+=head2 deny
 
-Before acceptance, send an HTTP response to the client:
+Before acceptance, send an HTTP response to the client.
 
     await $ws->deny(PAGI::Response::Text->new(status => 403, content => 'Members only'));
 
 Supply a response or an application object with C<to_app>. The refusal
-runs on the original scope, receive and send. A bare handler sub is rejected.
-C<close_or_deny($code, $reason, $response)> chooses the action allowed by
-the handshake. Its default refusal is a 403; after accept it closes with
-the supplied code and reason. Await a pending accept before calling it.
-If accept failed after the response started, or if the peer has gone,
-it returns without sending another event.
+runs on the original scope, receive and send.
 
 =head2 close
 
@@ -431,13 +318,15 @@ A subclass that needs stable key ordering can configure its own codec:
         }
     }
 
-=head2 try_send_text, try_send_bytes, try_send_json
+=head2 Send failures
 
-Each returns a Future resolving to true on a successful send, false if the
-helper cannot send or the send fails. A send failure goes to C<on_error>.
-Await that Future, or return it to a caller that will await it. Multiple
-producers can issue sends in call order. Cancelling a waiter leaves a send
-already handed to the server in progress.
+Await each send. A failure propagates to the caller. A successful send
+means the server finished handling the event. The peer may already have
+left. If a notification is optional, handle the error where you send it.
+
+    return unless $ws->is_connected;
+    eval { await $ws->send_json($notice); 1 }
+        or warn "Notification failed: $@";
 
 =head2 receive, receive_text, receive_bytes, receive_json
 
@@ -453,23 +342,20 @@ C<undef>. Use C<each_json> when the application needs to distinguish them.
         await $ws->send_json({ received => $order });
     });
 
-Each loop runs its receives and callbacks under one
-C<< $ws->connection->run_until_end >>. Scope end cancels pending session
-work, including a Future the message callback is awaiting. The loops
-leave ordinary close to the caller. Give C<each_message> a callback that
+The loop awaits the current callback even if the peer leaves. It checks
+the connection before dispatching the next message. Bound long waits in
+your handler or let the connection cancel the work that can be dropped.
+See L</Stop waiting for application work when the peer leaves>.
+
+Give C<each_message> a callback that
 takes an event, or use a typed loop for a payload. A plain callback can
 return any ordinary Perl value. If it returns a Future, the loop waits
 for it before reading again. A callback failure fails the loop.
 See F<examples/websocket/echo.pl> for an C<each_message> callback that
 echoes text and binary messages and closes on the text command C<bye>.
 
-When a callback calls C<close>, the loop stops reading. If the peer
-answers while send middleware is still working, the loop waits for
-that send and reports any failure. A close error the callback has
-already handled stays handled.
-
-If another task calls C<close> while a read is pending, the loop
-discards the result when the read settles.
+When a callback awaits C<close>, the loop stops reading. If another
+task closes the socket during a read, the loop discards that result.
 
 =head2 handle_invalid_json
 
@@ -477,20 +363,6 @@ C<each_json> calls this method with the text and decoder error when a message
 is malformed. The default closes with 1007. Override it in a subclass or
 pass C<< on_invalid_json => sub { ... } >> after the message callback to
 handle one loop differently. Reading continues if the socket is still open.
-
-=head2 on_error
-
-    $ws->on_error(sub ($socket, $error) {
-        warn "Notification on " . $socket->path . " failed: $error";
-    });
-
-A failed C<try_send_text>, C<try_send_bytes> or C<try_send_json> calls
-each handler with C<($ws, $error)> and waits for it before calling the
-next. If a handler fails, the helper warns and continues. The send returns
-false. A socket that can no longer send returns false quietly.
-
-C<on_error> returns the socket. You can register a handler before
-C<accept>. The socket releases its handlers at scope end.
 
 =head2 keepalive and flow control
 
@@ -509,54 +381,69 @@ update. Without a transport the count is unknown, so this example just
 awaits each send.
 
     my $transport = $ws->transport;
-    await $ws->connection->run_until_end(async sub {
-        while (defined(my $reading = await $sensor->next)) {
-            next if $transport && $transport->buffered_amount > 32_768;
-            await $ws->send_json($reading);
-        }
-    });
+    while ($ws->is_connected) {
+        my $reading = await $ws->connection->cancel_on_end(sub { $sensor->next });
+        last unless $ws->is_connected && defined $reading;
+        next if $transport && $transport->buffered_amount > 32_768;
+        await $ws->send_json($reading);
+    }
+    await $ws->close if $ws->is_connected;
 
-If your server supports both watermark callbacks and the sensor can
-pause, stop the source instead of dropping readings.
+If your server supports watermark callbacks and the sensor can pause,
+register these before the loop and omit the line that skips readings.
 
-    my $transport = $ws->transport;
     $transport->on_high_water(sub { $sensor->pause });
     $transport->on_drain(sub { $sensor->resume });
 
-    await $ws->connection->run_until_end(async sub {
-        while (defined(my $reading = await $sensor->next)) {
-            await $ws->send_json($reading);
-        }
-    });
-
-In both examples C<run_until_end> stops a pending sensor read when
-the connection ends. After the loop, C<< await $ws->close if $ws->is_connected >>.
-
-Wait for C<on_drain> to resume the sensor. The buffer can fall below
-the high watermark while the server is still waiting for it to reach
-the low watermark. See L<PAGI::Spec::Www/Transport Flow Control>.
-
 =head2 Stop waiting for application work when the peer leaves
 
-A message can start work that has nothing to do with the network. Here
-C<$catalog> is the application's async product lookup service:
+A product lookup is useful only to the tab that requested it. Ask the
+connection to cancel that wait on disconnect. Whether cancellation stops
+the underlying query depends on the lookup Future.
 
     await $ws->each_text(async sub ($sku) {
-        my $product = await $catalog->lookup($sku);
+        my $product = await $ws->connection->cancel_on_end(sub { $catalog->lookup($sku) });
+        return unless $ws->is_connected;
         await $ws->send_json($product);
     });
 
-If the connection ends during the lookup, the loop cancels the callback.
-Whether cancellation stops the actual query depends on the lookup Future.
-Await cleanup in the application after the loop, including when a handler
-throws. L<PAGI::App::Endpoint::WebSocket> provides an awaited
-C<on_disconnect> hook for applications using endpoint classes.
+Check the socket before replying. Await the send separately so
+middleware can finish and report errors even after the tab closes.
+For outgoing feeds, choose C<send_text>, C<send_bytes> or C<send_json>
+explicitly. Keep one owner of local Close. A local Close can leave the
+handshake active, so stop an idle feed read explicitly when choosing to
+close. A peer Close needs no second application Close.
 
-For a session that reads individual messages or awaits another source,
-wrap the whole operation in C<< $ws->connection->run_until_end(async sub { ... }) >>.
-That call resolves without a value. After it returns successfully, send
-one close if C<< $ws->is_connected >>. F<examples/websocket/echo.pl>
-demonstrates text, binary, and a client command to finish the session.
+For work that must finish, such as recording the order, await it directly.
+Give it an appropriate timeout. Cleanup waits for the handler to return.
+L<PAGI::App::Endpoint::WebSocket> provides an awaited C<on_disconnect>
+hook for applications using endpoint classes.
+
+=head2 Stop a feed with a text command
+
+In F<examples/websocket/feed.pl> one reader waits for C<bye> for the
+whole session. Register its Future once with L<Future::Selector>.
+Register each new feed pull separately with C<f>. A tick leaves the
+command pending, even when middleware already has the frame.
+
+    my $command = wait_for_bye($ws);
+    $selector->add(data => 'command', f => $command);
+    while ($ws->is_connected && !$command->is_ready) {
+        $tick = $ws->connection->cancel_on_end(sub { $feed->next_item });
+        $selector->add(data => 'tick', f => $tick);
+        my %ready = await $selector->select;
+        last if $command->is_ready || !$ws->is_connected;
+        my $item = $ready{tick}->get;
+        last unless defined $item;
+        await $ws->send_json($item);
+    }
+    $command->get if $command->is_ready;
+
+The command takes priority when both results are ready. If it arrives
+during a send, C<get> propagates a receive failure after the send settles.
+The loop's C<on_ready> callback cancels leftover waits before local Close.
+The handler awaits unsubscribe on success and failure. An ordinary echo
+needs just one receive loop.
 
 =head2 One reader, several senders
 
@@ -577,8 +464,9 @@ Other producers can send through the same socket. Here the room's
 C<publish> method awaits the Futures returned by its subscribers, and
 C<subscribe> returns an asynchronous unsubscribe callback.
 
-    my $unsubscribe = $room->subscribe(sub ($notice) {
-        return $ws->try_send_json($notice);
+    my $unsubscribe = $room->subscribe(async sub ($notice) {
+        return unless $ws->is_connected;
+        await $ws->send_json($notice);
     });
     my $ok = eval {
         await $ws->each_text(async sub ($notice) {

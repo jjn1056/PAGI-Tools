@@ -1,9 +1,9 @@
 #!/usr/bin/env perl
-# ndjson.pl again, with sources in place of code: the same routes and the
-# same responses, each written by handing PAGI::Response::NDJSON an object
-# it asks for the next item. Compare the two files side by side.
+# Compare /people, /sorted and /broken with the callbacks in ndjson.pl.
+# Compare /bytes with /array in that app to see which path encodes JSON.
 #
 #   pagi-server --app examples/response/ndjson-source.pl --port 5000
+#   curl -N http://localhost:5000/bytes           # compare /array in ndjson.pl
 #   curl -N http://localhost:5000/people          # a record every half second
 #   curl -N http://localhost:5000/sorted          # the same, keys in order
 #   curl -N http://localhost:5000/broken          # a record JSON can't carry ends it
@@ -33,18 +33,43 @@ package People {
 
     async sub next_item ($self) {
         my $person = shift @{ $self->{rows} };    # undef at the end
+        # The cursor adapter already guards this read against disconnect.
         await Future::IO->sleep(0.5);
         return $person;                           # one line of JSON
     }
 
-    sub close ($self, $outcome) { warn "people ended: $outcome\n" }
+    async sub close ($self, $outcome) { warn "people ended: $outcome\n" }
 }
 
 # A source that reports when the stream ends.
 package Each {
+    use Future::AsyncAwait;
     sub new ($class, @items) { return bless { items => [@items] }, $class }
-    sub next_item ($self) { return shift @{ $self->{items} } }
-    sub close ($self, $outcome) { warn "items ended: $outcome\n" }
+    async sub next_item ($self) { return shift @{ $self->{items} } }
+    async sub close ($self, $outcome) { warn "items ended: $outcome\n" }
+}
+
+# These lines are already JSON bytes. Passing one to write_item would
+# encode it a second time as a quoted string.
+package SavedLines {
+    use Future::AsyncAwait;
+
+    sub new ($class) { bless {}, $class }
+
+    sub produce ($self, $writer) {
+        my $bytes = qq({"id":1}\n{"id":2}\n);
+        open my $fh, '<', \$bytes or die "open saved lines: $!";
+        $self->{fh} = $fh;
+        return $writer->pipe_from($self);
+    }
+
+    async sub next_chunk ($self) { return scalar readline $self->{fh} }
+
+    async sub close ($self, $outcome) {
+        return unless my $fh = delete $self->{fh};
+        close $fh or die "close saved lines: $!";
+        warn "bytes ended: $outcome\n";
+    }
 }
 
 # A format of NDJSON's own: its keys sorted, by giving it an encoder.
@@ -59,6 +84,7 @@ my $app = async sub ($scope, $receive, $send) {
 
     my $response =
         $scope->{path} eq '/people' ? PAGI::Response::NDJSON->new(items => People->new)
+      : $scope->{path} eq '/bytes' ? PAGI::Response::NDJSON->new(body => SavedLines->new)
       : $scope->{path} eq '/sorted' ? Sorted::NDJSON->new(items => People->new)
       : $scope->{path} eq '/broken' ? PAGI::Response::NDJSON->new(
             items => Each->new({ ok => 1 }, { handler => sub { 1 } }),    # JSON can't carry code: the stream fails

@@ -1,4 +1,4 @@
-use strict;
+use v5.24;
 use warnings;
 use Test2::V0;
 use Future;
@@ -23,14 +23,11 @@ subtest 'start producers only after accept completes' => sub {
     like dies { $ws->receive->get }, qr/accept/i;
     like dies { $ws->keepalive(10)->get }, qr/accept/i;
     like dies { $ws->close->get }, qr/accept/i;
-    like dies { $ws->close_or_deny->get }, qr/accept/i;
-    is $ws->try_send_bytes('early')->get, 0;
     is [map { $_->{type} } @sent], ['websocket.accept'];
     $gate->done;
     $accept->get;
     $ws->send_text('reply')->get;
-    is $ws->try_send_text('broadcast')->get, 1;
-    is [map { $_->{text} } @sent[1,2]], ['reply', 'broadcast'];
+    is $sent[1]{text}, 'reply';
     $ws->close->get;
 };
 
@@ -51,14 +48,11 @@ for my $started (0, 1) {
         is dies { $ws->accept->get }, "upgrade failed\n";
         ok !$ws->is_connected;
         like dies { $ws->send_text('hello')->get }, qr/accept/i;
-        is $ws->try_send_json({})->get, 0;
-        like dies { $ws->accept->get }, qr/accept/i;
         if ($started) {
             like dies { $ws->deny(PAGI::Response::Text->new(content => 'no'))->get }, qr/response started/;
-            $ws->close_or_deny->get;
             is \@sent, [], 'no second response or WebSocket close';
         } else {
-            $ws->close_or_deny->get;
+            $ws->deny(PAGI::Response::Text->new(status => 403, content => 'no'))->get;
             is [map { $_->{type} } @sent], [qw(http.response.start http.response.body)];
             is $sent[0]{status}, 403;
         }
@@ -77,21 +71,25 @@ subtest 'a response started elsewhere cannot become admission by this helper' =>
     ok !$ws->_was_accepted;
 };
 
-subtest 'refusal can be in middleware before response_started' => sub {
+subtest 'a refusal waits for its HTTP response to finish' => sub {
     my $scope = ws_scope();
     my $gate = Future->new;
     my @sent;
-    my $ws = PAGI::WebSocket->new(scope => $scope, receive => sub { die 'unexpected read' },
-        send => sub { push @sent, $_[0]{type}; $gate });
+    my $send = send_to($scope, \@sent);
+    my $ws = PAGI::WebSocket->new(scope => $scope, receive => sub { die }, send => async sub {
+        my ($event) = @_;
+        await $send->($event);
+        await $gate if $event->{type} eq 'http.response.start';
+    });
     my $response = PAGI::Response::Text->new(status => 403, content => 'no');
     my $denial = $ws->deny($response);
-    like dies { $ws->accept->get }, qr/refus/i;
-    like dies { $ws->deny($response)->get }, qr/refus/i;
-    is $ws->try_send_text('early')->get, 0;
-    $ws->close_or_deny->get;
-    is \@sent, ['http.response.start'];
+    ok !$denial->is_ready;
+    ok $ws->accept->is_failed, 'the server has already started the HTTP answer';
+    is [map { $_->{type} } @sent], ['http.response.start'];
     $gate->done;
     $denial->get;
+    is [map { $_->{type} } @sent], [qw(http.response.start http.response.body)];
+    ok !$ws->is_connected;
 };
 
 sub helper_with_send {
@@ -109,25 +107,6 @@ sub helper_with_send {
     };
     return (PAGI::WebSocket->new(scope => $scope, receive => sub { Future->new }, send => $send), \@sent);
 }
-
-subtest 'a cancelled accept observer cannot abandon the handshake' => sub {
-    my $gate = Future->new;
-    my ($ws) = helper_with_send(sub { $_[0]{type} eq 'websocket.accept' ? $gate : Future->done });
-    my $observer = $ws->accept;
-    $observer->cancel;
-    ok !$gate->is_cancelled;
-    undef $observer;
-    ok !$ws->_was_accepted, 'still awaiting handshake outcome';
-    $gate->done;
-    ok $ws->is_connected, 'the server accepted the socket';
-    ok $ws->_was_accepted;
-    $ws->connection->_mark_complete;
-    ok $ws->_was_accepted, 'admission survives terminal end';
-    require Scalar::Util;
-    Scalar::Util::weaken(my $weak = $ws);
-    undef $ws;
-    ok !defined($weak), 'the ended helper can be released';
-};
 
 for my $admitted (0, 1) {
     subtest "accept settles after scope end with admission=$admitted" => sub {
@@ -207,7 +186,7 @@ subtest 'the sender validates header names and bytes' => sub {
             my $ws = PAGI::WebSocket->new(scope => $scope, receive => $receive, send => $send);
             eval { await $ws->accept(headers => [$name, $value]) };
             $error = $@;
-            await $ws->close_or_deny;
+            await $ws->deny(PAGI::Response::Text->new(status => 403, content => 'no'));
         });
         ok $client->websocket('/')->refused;
         like $error, $problem;

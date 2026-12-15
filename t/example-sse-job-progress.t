@@ -20,6 +20,22 @@ for my $case ([undef, [1,2,3]], ['2',[3]], ['unknown',[1,2,3]]) {
 }
 is $client->sse('/jobs', headers => [['last-event-id', '3']])->status, 204;
 
+subtest 'a disconnect during a progress update leaves that send with the application' => sub {
+    my $scope = sse_scope();
+    my $audit = Future->new;
+    my @events;
+    my $work = $app->($scope, sub { die 'no read expected' }, sub {
+        my ($event) = @_;
+        push @events, $event->{type};
+        return $event->{type} eq 'sse.send' ? $audit : Future->done;
+    });
+    $scope->{'pagi.connection'}->_mark_disconnected('client_closed');
+    ok !$work->is_ready;
+    $audit->done unless $audit->is_ready;
+    ok $work->is_done;
+    is \@events, [qw(sse.start sse.send)], 'no second update or local close';
+};
+
 my $post = do './examples/sse/post-topic.pl' or die $@ || $!;
 for my $case (
     [[{type => 'sse.request', body => 'bu', more => 1},

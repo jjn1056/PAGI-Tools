@@ -19,8 +19,7 @@ async sub ($scope, $receive, $send) {
         unless $topic eq 'builds';
 
     await $sse->start;
-    await $sse->connection->run_until_end(async sub {
-        await $sse->send_event(event => 'subscribed', data => $topic);
-    });
+    return unless $sse->is_started;
+    await $sse->send_event(event => 'subscribed', data => $topic);
     await $sse->close if $sse->is_started;
 };

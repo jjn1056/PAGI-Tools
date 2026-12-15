@@ -6,6 +6,9 @@
 #               length as trailers
 #   /events     NDJSON, one JSON object a line, with PAGI::Response::NDJSON
 #   /feed       messages as they're published, until the client leaves
+#   /manual     the same subscription, with the read loop written out
+#   /batch      three concurrent writes, joined before returning
+#   /combined   two reports, each released by their common producer
 #   /feed-10s   the same, given up after ten seconds
 #   /publish    sends the query string, as text, to everyone following the feed
 #
@@ -33,6 +36,7 @@ use PAGI::Response::NDJSON;
 # A file read a chunk at a time, keeping a SHA-256 and a count of what it
 # has given: pipe_from relays it, and its trailers say what was sent.
 package FileSource {
+    use Future::AsyncAwait;
     use Digest::SHA ();
 
     sub new ($class, $path) {
@@ -40,7 +44,7 @@ package FileSource {
         return bless { fh => $fh, sha => Digest::SHA->new(256), length => 0 }, $class;
     }
 
-    sub next_chunk ($self) {
+    async sub next_chunk ($self) {
         my $read = sysread $self->{fh}, my $chunk, 4096;
         die "can't read: $!\n" unless defined $read;
         return undef unless $read;    # the end of the file
@@ -97,7 +101,7 @@ package Feed::Subscription {
         return Encode::encode('UTF-8', "$message\n", Encode::FB_CROAK);
     }
 
-    sub close ($self, $outcome) {
+    async sub close ($self, $outcome) {
         $self->{feed}->unsubscribe($self);
         warn "feed ended: $outcome\n";
     }
@@ -111,15 +115,81 @@ package Feed::Subscription {
 
 my $feed = Feed->new;
 
-# The writer takes the subscription before reading or sending the greeting.
-sub follow_feed () {
+# The producer owns one subscription, including during the greeting.
+package Feed::Producer {
+    use Future::AsyncAwait;
+
+    sub new ($class, $feed, $manual) { bless { feed => $feed, manual => $manual }, $class }
+
+    sub produce ($self, $writer) {
+        my $source = $self->{subscription} = $self->{feed}->subscribe;
+        return $self->manual($writer, $source) if $self->{manual};
+        return $writer->pipe_from($source);
+    }
+
+    # /manual spells out what /feed asks pipe_from to do.
+    async sub manual ($self, $writer, $source) {
+        while ($writer->is_connected) {
+            my $bytes = await $writer->connection->cancel_on_end(sub { $source->next_chunk });
+            last unless $writer->is_connected && defined $bytes;
+            await $writer->write($bytes) if length $bytes;
+        }
+    }
+
+    async sub close ($self, $outcome) {
+        return unless my $subscription = delete $self->{subscription};
+        await $subscription->close($outcome);
+    }
+}
+
+sub follow_feed ($manual = 0) {
     return PAGI::Response::Stream->new(
         content_type => 'text/plain; charset=utf-8',
-        body         => async sub ($writer) {
-            my $subscription = $feed->subscribe;
-            await $writer->pipe_from($subscription);
-        },
+        body         => Feed::Producer->new($feed, $manual),
     );
+}
+
+# Two small in-memory files stand in for separate report exports.
+package ReportPart {
+    use Future::AsyncAwait;
+
+    sub open ($class, $name) {
+        my $data = "$name\n";
+        open my $fh, '<', \$data or die "$name: $!";
+        return bless { name => $name, fh => $fh }, $class;
+    }
+
+    async sub next_chunk ($self) {
+        return scalar readline $self->{fh};
+    }
+
+    async sub close ($self, $outcome) {
+        close $self->{fh} or die "$self->{name}: $!";
+        warn "$self->{name} ended: $outcome\n";
+    }
+}
+
+package CombinedReport {
+    use Future::AsyncAwait;
+
+    sub new ($class) { bless { parts => [] }, $class }
+
+    async sub produce ($self, $writer) {
+        # Record each acquisition before opening the next part.
+        for my $name (qw(first second)) {
+            push @{$self->{parts}}, ReportPart->open($name);
+        }
+        for my $part (@{$self->{parts}}) {
+            last unless $writer->is_connected;
+            await $writer->pipe_from($part);
+        }
+    }
+
+    async sub close ($self, $outcome) {
+        for my $part (@{$self->{parts}}) {
+            eval { await $part->close($outcome); 1 } or warn $@;
+        }
+    }
 }
 
 # The query string is bytes, percent-escaped: unescape it, then decode the
@@ -135,13 +205,14 @@ my $app = async sub ($scope, $receive, $send) {
     my $path = $scope->{path};
 
     if ($path eq '/feed-10s') {
-        # To give up on a stream, end the connection: the body is cancelled
-        # and the writer closes its subscription, as when the client leaves.
+        # Abort wakes an idle read. A pending send still belongs to the producer.
         my $timer = Future::IO->sleep(10)->on_done(sub {
             $scope->{'pagi.connection'}->abort('ten seconds are up');
         });
-        await follow_feed()->call($scope, $receive, $send);
-        $timer->cancel;
+        my $ok = eval { await follow_feed()->call($scope, $receive, $send); 1 };
+        my $error = $@;
+        $timer->cancel unless $timer->is_ready;
+        die $error unless $ok;
         return;
     }
 
@@ -152,7 +223,8 @@ my $app = async sub ($scope, $receive, $send) {
             body         => async sub ($writer) {
                 for my $n (1 .. 3) {
                     await $writer->write_text("Line $n of 3 ✔\n");
-                    await Future::IO->sleep(1);
+                    await $writer->connection->cancel_on_end(sub { Future::IO->sleep(1) });
+                    last unless $writer->is_connected;
                 }
             },    # returning ends the stream
         );
@@ -164,7 +236,7 @@ my $app = async sub ($scope, $receive, $send) {
             body         => async sub ($writer) {
                 my $file = FileSource->new(__FILE__);    # the request's own source
                 await $writer->pipe_from($file);
-                $writer->set_trailers($file->trailers);
+                $writer->set_trailers($file->trailers) if $writer->is_connected;
             },
         );
     }
@@ -174,12 +246,28 @@ my $app = async sub ($scope, $receive, $send) {
             my $id = 0;
             for my $city ('Zürich', 'Kraków', 'São Paulo') {    # characters; NDJSON encodes
                 await $writer->write_item({ id => ++$id, city => $city });
-                await Future::IO->sleep(0.5);
+                await $writer->connection->cancel_on_end(sub { Future::IO->sleep(0.5) });
+                last unless $writer->is_connected;
             }
         });
     }
-    elsif ($path eq '/feed') {
-        $response = follow_feed();
+    elsif ($path eq '/feed' || $path eq '/manual') {
+        $response = follow_feed($path eq '/manual');
+    }
+    elsif ($path eq '/batch') {
+        $response = PAGI::Response::Stream->new(
+            content_type => 'text/plain',
+            body => async sub ($writer) {
+                my @writes = map { $writer->write("$_\n") } qw(one two three);
+                await Future->wait_all(@writes);
+                $_->get for @writes;     # report the first failure in issue order
+            },
+        );
+    }
+    elsif ($path eq '/combined') {
+        $response = PAGI::Response::Stream->new(
+            content_type => 'text/plain', body => CombinedReport->new,
+        );
     }
     elsif ($path eq '/publish') {
         my $message = message_from($scope->{query_string} // '');

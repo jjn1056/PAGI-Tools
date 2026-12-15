@@ -1,6 +1,8 @@
 use v5.24;
 use warnings;
 use Test2::V0;
+$SIG{ALRM} = sub { die "session test timed out\n" };
+alarm 30;
 use Future;
 use Future::AsyncAwait;
 use PAGI::App::Endpoint::WebSocket;
@@ -106,7 +108,7 @@ subtest 'a shared passive endpoint keeps each visit until its own disconnect' =>
     is \%active, {};
 };
 
-subtest 'disconnect cancels pending on_connect or on_receive and awaits cleanup' => sub {
+subtest 'disconnect lets the current hook finish before cleanup' => sub {
     for my $hook (qw(connect receive)) {
         my $blocked = Future->new;
         my $cleanup = Future->new;
@@ -116,7 +118,7 @@ subtest 'disconnect cancels pending on_connect or on_receive and awaits cleanup'
                 my ($ws) = @_;
                 await $ws->accept if $hook eq 'connect';
                 await $blocked;
-                die "hook resumed after peer end\n";
+                return;
             },
             disconnect => async sub {
                 push @codes, $_[1];
@@ -129,7 +131,8 @@ subtest 'disconnect cancels pending on_connect or on_receive and awaits cleanup'
         my $peer = $client->websocket('/');
         $peer->send_text('work') if $hook eq 'receive';
         $peer->close(1001, 'leaving');
-        ok $blocked->is_cancelled, "$hook work stopped";
+        is \@codes, [], "$hook still owns its work";
+        $blocked->done unless $blocked->is_ready;
         is \@codes, [1001];
         ok !$call->is_ready, 'disconnect hook can still work';
         $cleanup->done;
@@ -164,12 +167,16 @@ subtest 'no session to release before accept succeeds' => sub {
     }
 };
 
-subtest 'a disconnect interrupts authentication before any handshake' => sub {
+subtest 'a connect hook can interrupt authentication on disconnect' => sub {
     my $auth = Future->new;
     my $scope = ws_scope();
     my @codes;
     my $app = Local::Socket->new(
-        connect => async sub { await $auth; die "authentication resumed\n" },
+        connect => async sub {
+            my ($ws) = @_;
+            my $admitted = await $ws->connection->cancel_on_end(sub { $auth });
+            await $ws->accept if $admitted && !$ws->is_closed;
+        },
         disconnect => async sub { push @codes, $_[1] },
     )->to_app;
     my $call = $app->($scope, $unused, $unused);
@@ -201,7 +208,7 @@ subtest 'independently cancelled admission fails while the peer is open' => sub 
         );
         my $call = $endpoint->to_app->($scope, $unused, send_to($scope, \@sent));
         $endpoint->{admission}->cancel;
-        like dies { $call->get }, qr/on_connect was cancelled/;
+        like dies { $call->get }, qr/cancelled/;
         is \@codes, $accepted ? [1011] : [];
     }
 };
@@ -417,4 +424,5 @@ subtest 'a standalone cleanup failure propagates' => sub {
     is dies { $peer->close }, "unsubscribe failed\n";
 };
 
+alarm 0;
 done_testing;

@@ -32,29 +32,4 @@ subtest 'connection reports peer close to a synchronous end observer' => sub {
     ok $ws->is_closed;
 };
 
-subtest 'WebSocket GCd after close when callback captured object' => sub {
-    use Scalar::Util qw(weaken);
-    my @events = (
-        { type => 'websocket.connect' },
-        { type => 'websocket.disconnect', code => 1000 },
-    );
-    my $send    = sub { Future->done };
-    my $scope   = ws_scope();
-    my $receive = receive_from($scope, @events);
-
-    my $weak;
-    {
-        my $ws = PAGI::WebSocket->new(scope => $scope, receive => $receive, send => $send);
-        weaken($weak = $ws);
-        $ws->accept->get;
-
-        # Callback captures $ws — would leak without clearing
-        $ws->on_error(sub { my $x = $ws });
-        $ws->receive->get;
-        $ws->on_error(sub { my $x = $ws });  # late registration must not recreate the cycle
-    }   # lexical $ws drops here
-
-    is $weak, undef, 'WebSocket GCd after close cleared callback cycle';
-};
-
 done_testing;

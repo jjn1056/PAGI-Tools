@@ -112,11 +112,12 @@ An endpoint without this hook waits for its accepted connection to end.
 =head2 on_disconnect($ws, $code)
 
 After successful acceptance, dispatch calls this async hook once and awaits
-it before returning. The default completes immediately. When the scope ends,
-dispatch awaits an in-flight handshake, refusal response or local close, including the
-response producer's cleanup. It interrupts other pending connect and receive
-work. The disconnect hook runs outside that work, so an asynchronous
-unsubscribe can finish after the peer leaves.
+it before returning. The default completes immediately. Dispatch lets
+C<on_connect> and the current C<on_receive> finish before cleanup, even
+if the peer leaves. Bound long waits in your hooks. To cancel a lookup
+on disconnect, see
+L<PAGI::WebSocket/Stop waiting for application work when the peer leaves>.
+
 The server can wait for the application during graceful shutdown up to its
 shutdown deadline. Explicit cancellation of the application Future can
 interrupt cleanup.

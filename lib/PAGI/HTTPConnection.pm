@@ -100,16 +100,12 @@ sub prepare {
     my ($self) = @_;
     my $scope = $self->scope;
     $self->{query_string} = $scope->{query_string} // '';
-    utf8::downgrade($self->{query_string}, 1) or Carp::croak('query_string must contain bytes');
     my ($path, $root_path, $raw_path) = @{$scope}{qw(path root_path raw_path)};
     $self->{root_path} = $root_path // '';
     $self->{scheme} = $scope->{scheme} // (($scope->{type} // '') eq 'websocket' ? 'ws' : 'http');
     $self->{server} = defined $scope->{server} ? [@{ $scope->{server} }] : undef;
     $self->{path} = $path;
     $self->{raw_path} = $self->prepare_raw_path($path, $self->root_path, $raw_path);
-    if (defined $self->{raw_path}) {
-        utf8::downgrade($self->{raw_path}, 1) or Carp::croak('raw_path must contain bytes');
-    }
     $self->{request_uri} = $self->prepare_request_uri($self->{raw_path}, $self->query_string);
     $self->{headers} = $self->prepare_headers($scope->{headers} // []);
     $self->{cookies} = $self->prepare_cookies($self->headers);
@@ -390,8 +386,9 @@ or C<undef> when the name is absent.
 Returns the query bytes captured at construction, or the empty string
 when the request has no query string. In a hand-built scope, supply the
 query as it would appear on the wire. For example, C<q=caf%C3%A9> gives
-C<query_param('q')> the decoded value C<"caf\x{e9}">. A character above
-U+00FF in C<query_string> or C<raw_path> raises an error at construction.
+C<query_param('q')> the decoded value C<"caf\x{e9}">. As required by
+L<PAGI::Spec/Strings and Unicode>, supply C<query_string> and C<raw_path>
+as bytes with Perl's UTF-8 flag off.
 
 =head2 query_params
 

@@ -15,6 +15,7 @@ is $conn->request_uri, '/shop/orders/a%2Fb?tag=a+b&tag=%2f', 'original target in
 
 $conn = PAGI::HTTPConnection->new(scope => { root_path => '/shop/', path => "/caf\x{e9}/a b" });
 is $conn->raw_path, '/shop/caf%C3%A9/a%20b', 'UTF-8 fallback joins the mount once';
+ok !utf8::is_utf8($conn->raw_path), 'the fallback produces wire bytes';
 is $conn->request_uri, $conn->raw_path, 'empty query adds no delimiter';
 
 my $raw = "//a?%2F\\\r\n#\x85\xA0\xC3\xA0\xC9";
@@ -31,15 +32,11 @@ for my $reader (qw(path raw_path request_uri)) {
         "$reader reports the missing path to its caller";
 }
 
-my $query = q{a=1&b=x:y/z?w;v=(1)!*'+,$@~%2F};
-for my $field (qw(raw_path query_string)) {
-    like dies { PAGI::HTTPConnection->new(scope => { $field => "\xE9\x{263A}" }) },
-        qr/$field.*bytes/, "wide character in $field is rejected";
-}
 my $wire = PAGI::HTTPConnection->new(scope => { raw_path => "/caf\xC3\xA9", query_string => 'q=%E2%98%BA' });
 is $wire->request_uri, '/caf%C3%A9?q=%E2%98%BA', 'raw path bytes and percent-encoded query escape once';
 is $wire->query_param('q'), "\x{263A}", 'decoded reader agrees';
 is $wire->query_param('q', raw => 1), "\xE2\x98\xBA", 'raw reader gets UTF-8 bytes';
+my $query = q{a=1&b=x:y/z?w;v=(1)!*'+,$@~%2F};
 for my $type (qw(http websocket sse)) {
     my $mounted = PAGI::HTTPConnection->new(scope => {
         type => $type, root_path => "/caf\x{e9}", path => '/users', query_string => $query,

@@ -75,13 +75,14 @@ package Feed::Follower {
 
     async sub produce ($self, $writer) {
         await $writer->write("Following the feed; publish with /publish?your-message\n");
-        while (1) {
-            my $message = await $self->{subscription}->next;
+        while ($writer->is_connected) {
+            my $message = await $writer->connection->cancel_on_end(sub { $self->{subscription}->next });
+            last unless $writer->is_connected && defined $message;
             await $writer->write_text("$message\n");
         }
     }
 
-    sub close ($self, $outcome) {
+    async sub close ($self, $outcome) {
         $self->{feed}->unsubscribe($self->{subscription});
         warn "feed ended: $outcome\n";
     }
@@ -114,8 +115,10 @@ my $app = async sub ($scope, $receive, $send) {
         my $timer = Future::IO->sleep(10)->on_done(sub {
             $scope->{'pagi.connection'}->abort('ten seconds are up');
         });
-        await follow_feed()->call($scope, $receive, $send);
-        $timer->cancel;
+        my $ok = eval { await follow_feed()->call($scope, $receive, $send); 1 };
+        my $error = $@;
+        $timer->cancel unless $timer->is_ready;
+        die $error unless $ok;
         return;
     }
 

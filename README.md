@@ -47,7 +47,7 @@ from the scope alone, in middleware or across HTTP, WebSocket and SSE
 - [PAGI::Routing](https://metacpan.org/pod/PAGI%3A%3ARouting) and [PAGI::Routing::URL](https://metacpan.org/pod/PAGI%3A%3ARouting%3A%3AURL)
 - [PAGI::Routing::OpenAPI](https://metacpan.org/pod/PAGI%3A%3ARouting%3A%3AOpenAPI) for an OpenAPI document from an application's routes
 (early beta: its interface may still change)
-- [PAGI::Compose](https://metacpan.org/pod/PAGI%3A%3ACompose) and [PAGI::Lifespan](https://metacpan.org/pod/PAGI%3A%3ALifespan)
+- [PAGI::Compose](https://metacpan.org/pod/PAGI%3A%3ACompose) and [PAGI::Lifespan](lib/PAGI/Lifespan.pm)
 - [PAGI::Middleware](https://metacpan.org/pod/PAGI%3A%3AMiddleware) and the `PAGI::Middleware::*` suite
 - [PAGI::App::File](https://metacpan.org/pod/PAGI%3A%3AApp%3A%3AFile), proxies, health checks, and other ready-made applications
 - [PAGI::Pages](https://metacpan.org/pod/PAGI%3A%3APages) for conventional negotiated HTTP applications
@@ -293,14 +293,27 @@ call it directly from the module that owns the asset directory:
 Do not hide that caller-sensitive lookup behind an inherited base-class
 wrapper. Construct the serving application separately with the returned path.
 
+# Streaming and disconnects
+
+[Run the streaming examples](examples/README.md) to compare manual loops
+with pipes, follow a subscription and watch a report child exit.
+
+[HTTP Writer](lib/PAGI/Response/Writer.pm) borrows a source of bytes with
+`await $writer->pipe_from($source)`. [SSE](lib/PAGI/SSE.pm) borrows a source
+of complete items with `await $sse->pipe_from($feed)`. Both wait for the
+current send before asking for more. The producer or handler releases its
+source. EOF leaves room for trailers or a final event.
+
+Use `cancel_on_end` for one disposable read or timer. Check the connection
+before sending again. Await sends, required writes and cleanup directly.
+[WebSocket](lib/PAGI/WebSocket.pm) callers choose text, binary or JSON.
+
 # REQUIREMENTS
 
-PAGI-Tools needs the newest PAGI and PAGI-Server: it targets
-[PAGI::Spec::Www](https://metacpan.org/pod/PAGI%3A%3ASpec%3A%3AWww) **0.7**, whose
-`pagi.connection` object, in every `http`, `websocket` and `sse` scope, runs
-work with `run_until_end`, and whose server keeps a scope's sends in the
-order they were called (Tools' helpers send without waiting for an earlier
-send to resolve). [PAGI::Server](https://metacpan.org/pod/PAGI%3A%3AServer), the
+PAGI-Tools targets
+[PAGI::Spec::Www](https://metacpan.org/pod/PAGI%3A%3ASpec%3A%3AWww) **0.7**.
+The server supplies `cancel_on_end` on HTTP, WebSocket and SSE connections
+and processes each scope's sends in call order. [PAGI::Server](https://metacpan.org/pod/PAGI%3A%3AServer), the
 reference implementation, reports `$scope->{pagi}{spec_version}` as `0.7`. Tools
 checks no versions: until 1.0, use the newest of each.
 

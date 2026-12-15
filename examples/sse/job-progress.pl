@@ -16,10 +16,9 @@ async sub ($scope, $receive, $send) {
     return await $sse->decline(PAGI::Response->new(status => 204)) if $from == @steps;
 
     await $sse->start;
-    await $sse->connection->run_until_end(async sub {
-        for my $i ($from .. $#steps) {
-            await $sse->send_event(event => 'progress', id => $i + 1, data => $steps[$i]);
-        }
-    });
+    for my $i ($from .. $#steps) {
+        last unless $sse->is_started;
+        await $sse->send_event(event => 'progress', id => $i + 1, data => $steps[$i]);
+    }
     await $sse->close if $sse->is_started;
 };

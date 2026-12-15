@@ -1,5 +1,5 @@
 #!/usr/bin/env perl
-use strict;
+use v5.24;
 use warnings;
 use Test2::V0;
 use Future::AsyncAwait;
@@ -114,6 +114,27 @@ subtest 'send methods fail when closed' => sub {
         qr/closed/i,
         'send_json dies when closed'
     );
+};
+
+subtest 'the send Future reports a failure while the socket stays open' => sub {
+    my $error = bless {}, 'Local::SendError';
+    my ($ws) = create_ws(sub {
+        $_[0]{type} eq 'websocket.send' ? Future->fail($error) : Future->done
+    });
+    is scalar $ws->send_text('hello')->failure, exact_ref($error);
+    ok $ws->is_connected;
+    $ws->close->get;
+};
+
+subtest 'byte messages are octets, including high bytes' => sub {
+    my ($ws, $sent) = create_ws();
+    my $bytes = "\x85\xA0\xC3\xA0\xC9";
+    utf8::upgrade($bytes);
+    $ws->send_bytes($bytes)->get;
+    is $sent->[-1]{bytes}, "\x85\xA0\xC3\xA0\xC9";
+    ok !utf8::is_utf8($sent->[-1]{bytes});
+    ok $ws->send_bytes("\x{2600}")->is_failed;
+    $ws->close->get;
 };
 
 done_testing;

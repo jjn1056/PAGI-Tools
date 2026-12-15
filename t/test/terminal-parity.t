@@ -167,4 +167,43 @@ subtest 'is_closed is true once the stream is over; sent events stay readable' =
     is($ws->receive_text, 'hello', 'WebSocket: the message is readable');
 };
 
+for my $protocol (qw(sse websocket stream)) {
+    subtest "$protocol can interrupt a read without losing a later failure" => sub {
+        my ($app, $conn, $values, $held);
+        my $read = Future->new;
+        my $gate = Future->new;
+        my $handler = async sub {
+            my ($scope, $receive, $send) = @_;
+            $conn = $scope->{'pagi.connection'};
+            my $discard = $conn->cancel_on_end(sub { Future->new });
+            $discard->cancel;
+            my $opening = await $receive->();
+            is $opening->{type}, $protocol eq 'stream' ? 'http.request'
+                : $protocol eq 'sse' ? 'sse.request' : 'websocket.connect';
+            $values = [await $conn->cancel_on_end(sub { Future->done(7, 'seven') })];
+            await $send->($protocol eq 'stream' ? {type => 'http.response.start', status => 200, headers => []}
+                : $protocol eq 'sse' ? {type => 'sse.start', status => 200} : {type => 'websocket.accept'});
+            await $conn->cancel_on_end(sub { $read });
+            $held = !$gate->is_ready && !$app->is_ready && !$conn->is_connected;
+            await $gate;
+        };
+        my $client = PAGI::Test::Client->new(app => sub { $app = $handler->(@_) });
+        my $peer = $client->$protocol('/');
+        is $values, [7, 'seven'];
+        if ($protocol eq 'stream') {
+            # HTTP close drives the handler to its bounded deadline.
+            require Future::IO;
+            my $release = Future::IO->sleep(0)->on_done(sub { $gate->fail("late\n") });
+            $peer->close;
+            is $peer->response->exception, "late\n";
+        } else {
+            $peer->close;
+            ok !$app->is_ready && !$gate->is_ready;
+            $gate->fail("late\n");
+            like dies { $peer->close }, qr/late/;
+        }
+        ok $held && $read->is_cancelled;
+        is scalar $app->failure, "late\n";
+    };
+}
 done_testing;

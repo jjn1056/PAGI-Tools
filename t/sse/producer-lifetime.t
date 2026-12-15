@@ -1,61 +1,23 @@
-use strict;
+use v5.24;
 use warnings;
 use Test2::V0;
+$SIG{ALRM} = sub { die "session test timed out\n" };
+alarm 30;
 use Future::AsyncAwait;
 use lib 't/lib';
 use PAGITest::SSE qw(sse_scope);
 
-subtest 'best effort send returns its pending wire result' => sub {
-    my ($gate, @wire, @errors);
-    my $sse = PAGI::SSE->new(scope => sse_scope(), receive => sub { die 'unexpected read' },
-        send => sub { push @wire, $_[0]; return $gate // Future->done });
-    $sse->on_error(sub { push @errors, [@_] });
-    ok !$sse->try_send('before start')->get;
-    $sse->start->get;
-    ok $sse->try_send('hello')->get;
-    ok $sse->try_send_comment('tick')->get;
-    ok $sse->try_send_json(undef)->get;
-    ok $sse->try_send_event(data => 'job', id => '2')->get;
-    is [@wire[1..4]], [
-        {type => 'sse.send', data => 'hello'}, {type => 'sse.comment', comment => 'tick'},
-        {type => 'sse.send', data => 'null'}, {type => 'sse.send', data => 'job', id => '2'},
-    ];
-    my $error = bless {}, 'Local::SendError';
-    $gate = Future->fail($error);
-    ok !$sse->try_send('failed')->get;
-    is \@errors, [[exact_ref($sse), exact_ref($error)]];
-    $gate = Future->new;
-    my $send = $sse->try_send('pending');
-    $sse->connection->_mark_disconnected('client_closed');
-    ok !$send->is_ready;
-    $gate->done;
-    is $send->get, 1;
-    ok !$sse->try_send('too late')->get;
-    is $wire[-1]{data}, 'pending';
-};
-
-subtest 'ordinary and best effort sends remain ordered across waiter cancellation' => sub {
-    my (@data, @gates, @completed);
+subtest 'the caller observes the pending send and its failure' => sub {
+    my $gate = Future->new;
     my $sse = PAGI::SSE->new(scope => sse_scope(), receive => sub { die },
-        send => async sub {
-            my ($event) = @_;
-            return unless $event->{type} eq 'sse.send';
-            push @data, $event->{data};
-            push @gates, Future->new;
-            await $gates[-1];
-            push @completed, $event->{data};
-        });
+        send => sub { $_[0]{type} eq 'sse.send' ? $gate : Future->done });
     $sse->start->get;
-    my $first = $sse->send('first');
-    my $second = $sse->try_send('second');
-    is \@data, [qw(first second)], 'both sends reached the server in order';
-    $first->cancel;
-    $second->cancel;
-    ok !$gates[0]->is_cancelled;
-    ok !$gates[1]->is_cancelled;
-    $_->done for @gates;
-    is \@completed, [qw(first second)], 'both suspended wire sends finished';
-    $sse->connection->_mark_complete;
+    my $pending = $sse->send('hello');
+    ok !$pending->is_ready;
+    my $error = bless {}, 'Local::SendError';
+    $gate->fail($error);
+    is scalar $pending->failure, exact_ref($error);
+    ok $sse->is_started, 'a send error does not fabricate a disconnect';
 };
 
 subtest 'disconnect stops the subscription read and the application awaits unsubscribe' => sub {
@@ -66,10 +28,8 @@ subtest 'disconnect stops the subscription read and the application awaits unsub
     my $app = (async sub {
         await $sse->start;
         $sse->connection->on_end(sub { push @closed, [@_] });
-        await $sse->connection->run_until_end(async sub {
-            my $item = await $next;
-            await $sse->send($item);
-        });
+        my $item = await $sse->connection->cancel_on_end(sub { $next });
+        await $sse->send($item) if $sse->is_started;
         await $cleanup;
     })->();
     $sse->connection->_mark_disconnected('client_closed');
@@ -98,14 +58,18 @@ subtest 'the cookbook publisher waits for every watcher' => sub {
             my ($event) = @_;
             return Future->done unless $event->{type} eq 'sse.send';
             push @updates, [$i, $event->{id}];
+            return Future->fail("tab failed\n") if $i && $event->{id} eq '42.1';
             return $i ? Future->done : $gate;
         });
     }
+    my @warnings;
+    local $SIG{__WARN__} = sub { push @warnings, @_ };
     my $published = $publish->('42.1', 'running');
     is [sort { $a->[0] <=> $b->[0] } @updates], [[0, '42.1'], [1, '42.1']];
     ok !$published->is_ready, 'one pending send holds the publisher';
     $gate->done;
     ok $published->is_done;
+    like $warnings[0], qr/tab failed/, 'reports a failed tab without cancelling the others';
 
     $scopes[0]{'pagi.connection'}->_mark_disconnected('client_closed');
     ok $apps[0]->is_done;
@@ -117,4 +81,5 @@ subtest 'the cookbook publisher waits for every watcher' => sub {
     ok $apps[1]->is_done;
 };
 
+alarm 0;
 done_testing;

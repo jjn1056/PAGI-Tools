@@ -1,16 +1,18 @@
 package PAGI::SSE;
 use v5.24;
 use warnings;
-use namespace::autoclean;
-use parent 'PAGI::HTTPConnection::_Protocol';
+use parent 'PAGI::HTTPConnection';
 use Carp qw(croak);
 use Future;
 use Future::AsyncAwait;
+use JSON::MaybeXS ();
 use PAGI::Headers ();
 use PAGI::Utils ();
 
-sub _initial_state { 'pending' }
-sub _open_state { 'started' }
+# send writes an event. The raw channels stay private.
+sub send;
+use Class::Tiny qw(receive send), { keepalive_interval => 0 };
+use namespace::autoclean -also => ['receive'];
 
 sub prepare {
     my ($self, $args) = @_;
@@ -18,47 +20,71 @@ sub prepare {
     croak "PAGI::SSE requires scope type 'sse', got '$type'"
         unless $type eq 'sse';
     $self->SUPER::prepare($args);
-    $self->{keepalive_interval} = $args->{keepalive_interval} // 0;
     return;
 }
 
 sub method        { $_[0]->scope->{method} }
 sub last_event_id { $_[0]->headers->get_single('last-event-id') }
-sub is_started    { $_[0]->is_connected }
+
+sub connection_state {
+    my ($self) = @_;
+    return 'closed' if $self->is_closed;
+    return 'closing' if $self->{close_send};
+    return $self->{started} ? 'started' : 'pending';
+}
+
+sub is_started    { $_[0]->connection_state eq 'started' }
+sub is_connected  { $_[0]->is_started }
+sub _was_accepted { $_[0]{started} }
 
 async sub start {
     my ($self, %opts) = @_;
     return $self if $self->is_closed;
     croak 'SSE start requires an unanswered request'
-        if $self->{_accept_attempted} || $self->{_refusing} || $self->connection->response_started;
+        if $self->connection->response_started;
+
     my $event = {type => 'sse.start', status => $opts{status} // 200};
     $event->{headers} = PAGI::Headers->as_pairs($opts{headers}) if exists $opts{headers};
-    await $self->_send_handshake($event);
-    my $interval = $self->{keepalive_interval};
+    await $self->{send}->($event);
+
+    # An ended scope can report success for a discarded send.
+    $self->{started} = 1 if !$self->is_closed || $self->connection->response_started;
+    my $interval = $self->keepalive_interval;
     await $self->keepalive($interval) if $interval > 0 && $self->is_started;
     return $self;
 }
 
 async sub decline {
-    my ($self, @target) = @_;
-    await $self->_refuse('SSE decline', @target);
+    my ($self, $response) = @_;
+    croak 'SSE decline requires a live connection with no response started'
+        if $self->is_closed || $self->connection->response_started;
+    my $app = $response->to_app;
+    await $app->($self->scope, $self->{receive}, $self->{send});
     return $self;
 }
 
-sub close {
+async sub close {
     my ($self, %opts) = @_;
-    return $self->_close_result if $self->{_close_send};
-    return Future->done($self) if $self->is_closed || $self->{_refusing};
-    croak 'SSE close requires a started stream; use decline before start' unless $self->is_started;
-    my $event = {type => 'sse.close'};
-    $event->{reason} = $opts{reason} if defined $opts{reason};
-    return $self->_send_close($event);
+    unless ($self->{close_send}) {
+        return $self if $self->is_closed;
+        croak 'SSE close requires a started stream; use decline before start' unless $self->is_started;
+        my $event = {type => 'sse.close'};
+        $event->{reason} = $opts{reason} if defined $opts{reason};
+        $self->{close_send} = Future->call($self->{send}, $event);
+    }
+    await $self->{close_send}->without_cancel;
+    return $self;
+}
+
+sub json_codec {
+    my ($self) = @_;
+    return $self->{json_codec} //= JSON::MaybeXS->new(utf8 => 0, allow_nonref => 1);
 }
 
 async sub _emit {
     my ($self, $event) = @_;
     croak 'SSE requires a completed start' unless $self->is_started;
-    await $self->_forward_send($event);
+    await $self->{send}->($event);
     return $self;
 }
 
@@ -85,6 +111,18 @@ async sub send_event {
     return await $self->_emit($event);
 }
 
+async sub pipe_from {
+    my ($self, $feed) = @_;
+    while ($self->is_started) {
+        my $item = await $self->connection->cancel_on_end(sub {
+            $feed->next_item
+        });
+        last unless $self->is_started && defined $item;
+        await $self->send_event(data => $item);
+    }
+    return;
+}
+
 async sub send_comment {
     my ($self, $text) = @_;
     return await $self->_emit({type => 'sse.comment', comment => PAGI::Utils::_string_value($text)});
@@ -94,10 +132,6 @@ sub keepalive {
     my ($self, $interval, $comment) = @_;
     return $self->_emit({type => 'sse.keepalive', interval => $interval // 0, comment => $comment // ''});
 }
-
-sub try_send         { my $self = shift; return $self->_try_send('send', @_) }
-sub try_send_comment { my $self = shift; return $self->_try_send('send_comment', @_) }
-sub try_send_event   { my $self = shift; return $self->_try_send('send_event', @_) }
 
 1;
 
@@ -126,11 +160,10 @@ PAGI::SSE - Answer a PAGI server-sent events request and send events
             if $from == @steps;
 
         await $sse->start;
-        await $sse->connection->run_until_end(async sub {
-            for my $i ($from .. $#steps) {
-                await $sse->send_event(event => 'progress', id => $i + 1, data => $steps[$i]);
-            }
-        });
+        for my $i ($from .. $#steps) {
+            last unless $sse->is_started;
+            await $sse->send_event(event => 'progress', id => $i + 1, data => $steps[$i]);
+        }
         await $sse->close if $sse->is_started;
         return;
     };
@@ -161,7 +194,9 @@ header returns C<undef>. The application chooses IDs and replay policy.
 C<< await $sse->start >> starts a 200 response. Optional C<status> and
 C<headers> pass response metadata. Headers may be pairs, a flat arrayref
 or a header object. See L<PAGI::Headers/as_pairs>. The server supplies
-default event-stream headers. Only one handshake can answer the request.
+default event-stream headers. One handler owns the handshake. Choose
+C<start> or C<decline> and await it before handing the stream to another
+task. Do not race the two answers or cancel a handshake in progress.
 
 C<< await $sse->decline($response) >> delegates to a response or an
 application object with C<to_app> using the original scope and channels.
@@ -186,6 +221,23 @@ Override C<json_codec> to supply a codec whose C<encode> returns characters.
 Both JSON send paths use it. The default is a lazy per-stream L<JSON::MaybeXS>
 codec with C<utf8> off and C<allow_nonref> on.
 
+=head2 pipe_from
+
+    await $sse->pipe_from($subscription);
+
+After C<start>, borrow a feed whose C<next_item> returns a Future for
+one complete item or C<undef> at EOF. Each defined item goes to C<send_event> as
+C<data>. Text stays text, including C<"0">, an empty string and multiple
+lines. A hashref becomes JSON data. Its keys never become SSE fields.
+Use C<send_json> explicitly for JSON scalars. Byte chunks, which may
+split characters or records, belong to L<PAGI::Response::Writer/pipe_from>.
+
+Wait for each send before pulling again. Disconnect interrupts only an
+owned pending read. A send in progress can still fail. Read and send
+failures reach the caller. C<undef> means EOF and leaves a live stream
+open. The caller owns the ending and unsubscribe. Use an explicit loop
+for metadata, acknowledgement, shared reads or work that must finish.
+
 =head2 send_comment, keepalive
 
 C<send_comment($text)> sends a comment. C<keepalive($seconds, $comment)>
@@ -197,26 +249,12 @@ Pass C<< keepalive_interval => 20 >> to C<new> to enable periodic comments
 as part of C<start>. The default is zero. A declined request sends no
 keepalive. L<PAGI::App::Endpoint::SSE> uses this option for its streams.
 
-=head2 try_send, try_send_event, try_send_json, try_send_comment
+=head2 Send failures
 
-These take the same arguments as their ordinary sends. Each returns a
-Future resolving to true on success or false if the stream cannot send.
-A failed send while started invokes C<on_error>. Await the Future, or
-return it to a caller that will await it. Sends reach the server in call
-order. Cancelling a waiter leaves a send already handed to the server in
-progress.
-
-=head2 on_error
-
-    $sse->on_error(sub ($stream, $error) {
-        warn "Update on " . $stream->path . " failed: $error";
-    });
-
-C<< $sse->on_error($callback) >> registers a handler for failed
-best-effort sends. Each handler receives C<($sse, $error)>. The helper
-awaits them in order, warns if one fails and continues with the next.
-It releases the handlers at scope end. C<on_error> returns the stream.
-You can register a handler before C<start>.
+Await each send. A failure reaches the caller. A successful send means
+the server finished handling the event, even if the subscriber left.
+For a publisher with several subscribers, see
+L</Broadcast one job's progress to several tabs>.
 
 =head1 CONNECTION LIFETIME
 
@@ -248,6 +286,12 @@ request can return directly.
 
 =head2 Follow a live feed
 
+Compare C</piped>, C</manual> and C</json> in F<examples/sse/feed.pl>.
+The first sends the report as data. The second uses the feed sequence
+as the event ID. The third uses C<send_json> even for scalars, so the
+string C<ready> appears on the wire as C<data: "ready">. For cleanup in
+an endpoint, see C</feed> in F<examples/endpoint/sse.pl>.
+
 Here the feed subscription provides an awaitable C<next_item> and
 C<unsubscribe>. Acquire the subscription after starting the stream.
 Disconnect cancels a pending read. The application awaits unsubscribe
@@ -255,20 +299,38 @@ after a disconnect, a send failure, or the final item.
 
     await $sse->start;
     return unless $sse->is_started;
-    await $sse->keepalive(20);
     my $sub = $feed->subscribe;
     my $ok = eval {
-        await $sse->connection->run_until_end(async sub {
-            while (defined(my $item = await $sub->next_item)) {
-                await $sse->send_json($item);
-            }
-        });
+        await $sse->pipe_from($sub);
+        await $sse->send_event(event => 'done', data => 'complete') if $sse->is_started;
         await $sse->close if $sse->is_started;
         1;
     };
     my $error = $@;
-    await $sub->unsubscribe;
-    die $error unless $ok;
+    my $released = eval { await $sub->unsubscribe; 1 };
+    my $cleanup_error = $@;
+    if (!$ok) {
+        warn $cleanup_error unless $released;
+        die $error;
+    }
+    die $cleanup_error unless $released;
+
+For updates to report 7, the report ID can stay the same for thousands
+of events. A browser resuming after update 4200 needs that sequence
+number as its last event ID. To set metadata, replace the pipe above
+with an explicit loop. Keep the report ID in the data.
+
+    while ($sse->is_started) {
+        my $item = await $sse->connection->cancel_on_end(sub {
+            $sub->next_item
+        });
+        last unless $sse->is_started && defined $item;
+        await $sse->send_event(event => 'progress', id => $item->{sequence}, data => $item);
+    }
+
+Keep sends, required writes and cleanup outside the disposable read.
+Give each required operation a timeout. Cancelling a Future alone cannot
+tell you whether a database write committed.
 
 A push feed may ignore the return value of its callback. To deliver its
 next update, let the callback resolve a Future. The request handler owns
@@ -283,16 +345,20 @@ callback.
         return;
     });
     my $ok = eval {
-        await $sse->connection->run_until_end(async sub {
-            my $item = await $next;
-            await $sse->send_event(event => 'update', data => $item);
-        });
+        my $item = await $sse->connection->cancel_on_end(sub { $next });
+        await $sse->send_event(event => 'update', data => $item)
+            if $sse->is_started && defined $item;
         await $sse->close if $sse->is_started;
         1;
     };
     my $error = $@;
-    await $unsubscribe->();
-    die $error unless $ok;
+    my $released = eval { await $unsubscribe->(); 1 };
+    my $cleanup_error = $@;
+    if (!$ok) {
+        warn $cleanup_error unless $released;
+        die $error;
+    }
+    die $cleanup_error unless $released;
 
 =head2 Broadcast one job's progress to several tabs
 
@@ -322,10 +388,16 @@ closing that tab removes just its stream.
     async sub publish_progress {
         my ($id, $status) = @_;
         my @sends = map {
-            $_->try_send_event(event => 'progress', id => $id, data => $status)
+            $_->send_event(event => 'progress', id => $id, data => $status)
         } values %watching;
-        await Future->needs_all(@sends);
+        await Future->wait_all(@sends);
+        for my $send (@sends) {
+            warn "Progress update failed: " . $send->failure if $send->is_failed;
+        }
     }
+
+C<wait_all> lets every send finish. Here one failed tab gets a warning
+and the others still receive their updates.
 
 When the job records an update, use C<< await publish_progress('42.1', 'running') >>.
 The job assigns the ID once so every tab receives the same ID for that

@@ -22,8 +22,9 @@ sub from_items {
     if (ref $items eq 'ARRAY') {
         return $class->from_code(async sub {
             my ($writer) = @_;
-            for my $item (@$items) {
-                await $writer->write_item($item);
+            my $index = 0;
+            while ($writer->is_connected && $index < @$items) {
+                await $writer->write_item($items->[$index++]);
             }
             return;
         });
@@ -35,7 +36,11 @@ sub from_items {
     }
     my $code = async sub {
         my ($writer) = @_;
-        while (defined(my $item = await Future->wrap($items->next_item))) {
+        while ($writer->is_connected) {
+            my $item = await $writer->connection->cancel_on_end(sub {
+                $items->next_item
+            });
+            last unless $writer->is_connected && defined $item;
             await $writer->write_item($item);
         }
         return;
@@ -47,7 +52,7 @@ sub from_items {
 
 sub close {
     my ($self, $outcome) = @_;
-    return unless exists $self->{cursor};
+    return Future->done unless exists $self->{cursor};
     return $self->{cursor}->close($outcome);
 }
 
@@ -86,7 +91,7 @@ it from a response subclass's L<PAGI::Response::Stream/prepare_body>.
 The producer interface is duck typed. When writing a producer of your
 own, implement C<produce($writer)> in an ordinary Perl class and add
 C<close($outcome)> if it owns a resource or records the result of the final
-send. No inheritance is required.
+send. Both methods return Futures. No inheritance is required.
 See L<PAGI::Response::Stream/PRODUCER INTERFACE> for the full contract,
 including when the writer calls each method and how cancellation works.
 
@@ -108,7 +113,7 @@ before reading another. The response supplies the format through C<format_item>.
 
 Each request starts an array at the beginning, including a tied array.
 An C<undef> element is passed to the writer like any other value.
-A cursor can return an item directly or through a Future. For a cursor,
+A cursor returns a Future from C<next_item>. The result
 C<undef> marks the end. If it has a C<close> method, the producer forwards
 the outcome even when the client disconnects before the first read.
 
@@ -117,7 +122,9 @@ of an already-open cursor. See L<PAGI::Response::Stream/When cleanup starts>.
 
 A producer holding an open cursor belongs to one request. To reuse a
 response with a byte source, open a fresh source inside the producer
-callback and pass it immediately to L<PAGI::Response::Writer/pipe_from>.
+and pass it to L<PAGI::Response::Writer/pipe_from>. The producer owns
+the borrowed source and must release it. A pending cursor read can be
+cancelled on disconnect. Give each request its own operation.
 
 =head1 WRITING YOUR OWN PRODUCER
 
@@ -136,13 +143,15 @@ can read the cursor directly and let the NDJSON response encode each order.
         }
 
         async sub produce ($self, $writer) {
-            while (defined(my $order = await $self->{cursor}->next_order)) {
+            while ($writer->is_connected) {
+                my $order = await $writer->connection->cancel_on_end(sub { $self->{cursor}->next_order });
+                last unless $writer->is_connected && defined $order;
                 await $writer->write_item($order);
             }
         }
 
-        sub close ($self, $outcome) {
-            return $self->{cursor}->finish;
+        async sub close ($self, $outcome) {
+            $self->{cursor}->finish;
         }
     }
 
@@ -152,8 +161,8 @@ can read the cursor directly and let the NDJSON response encode each order.
 
 C<produce> returns a Future that completes after the last write.
 C<close> releases this request's cursor even if the client disconnects
-before the first read. If C<finish> returns a Future, the writer awaits it
-before closing any piped sources. Explicit cancellation of the response
+before the first read. This cursor finishes synchronously. For an asynchronous cursor, use
+C<< await $self->{cursor}->finish >> in C<close>. Explicit cancellation of the response
 Future can interrupt cleanup. See L<PAGI::Response::Stream/TIMING OUT A STREAM>.
 
 =cut

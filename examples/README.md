@@ -1,0 +1,162 @@
+# Streaming examples
+
+Run one app at a time from the Tools root with Perl 5.40 or later. The commands
+below use the sibling PAGI and PAGI-Server checkouts. In each terminal set up
+the client commands with `base=http://127.0.0.1:5000`. In the server terminal
+define this function once.
+
+```sh
+run_example() {
+    PERL_FUTURE_NO_XS=1 perl -Ilib -I../PAGI/lib -I../PAGI-Server/lib \
+        -Iexamples/websocket/echo-room/lib ../PAGI-Server/bin/pagi-server \
+        --host 127.0.0.1 --port 5000 --workers 1 --app "examples/$1"
+}
+```
+
+The examples use one worker so two tabs share the same feed. Stop the server
+with Ctrl-C before changing apps. Each table links to the file to run.
+
+| When you have | Start with | Who releases the resource |
+|---|---|---|
+| Raw send and receive channels | [PAGI examples](../../PAGI/examples/README.md) | The application |
+| Encoded bytes | [HTTP feed](response/stream.pl) | The producer in `close` |
+| A child writing to stdout | [Process report](response/process-report.pl) | The producer stops and reaps the child |
+| Records or saved JSON lines | [NDJSON](response/ndjson-source.pl) | The cursor or byte producer |
+| Complete SSE items | [Report feed](sse/feed.pl) | The handler or [endpoint](endpoint/sse.pl) |
+| A two-way session | [WebSocket feed](websocket/feed.pl) | The session handler |
+
+A producer, its optional `close`, and each `next_chunk` or `next_item` return a
+Future. Use `async sub` or return a Future directly. A client leaving can
+interrupt the next read. Await each send and cleanup outside that wait.
+
+## 1. Raw PAGI
+
+The [raw example index](../../PAGI/examples/README.md) has separate launch
+instructions for HTTP streaming and upload, WebSocket echo and ticks, and SSE
+broadcasts and endings. These six apps use only the PAGI channels.
+
+## 2. HTTP bytes
+
+Run `run_example response/stream.pl`. In [stream.pl](response/stream.pl)
+`Feed::Producer` subscribes inside `produce` and releases the subscription
+in `close`. Compare the two branches of `produce`. Use `pipe_from` to forward
+bytes unchanged. Write the loop when you need to inspect or transform them.
+
+Open two terminals and run one command in each.
+
+```sh
+curl -N "$base/feed"
+curl -N "$base/manual"
+```
+
+Both get the same greeting. In a third terminal run
+`curl "$base/publish?hello"`. Both print `hello`. Stop one with Ctrl-C and
+publish again. The response reports one follower and only that terminal
+receives the line. The server logs `feed ended: disconnected` once per departure.
+
+| Try in another terminal | What to look for |
+|---|---|
+| `curl -N "$base/feed-10s"` | The server aborts the idle stream after ten seconds. The same cleanup runs. |
+| `curl -N "$base/count"` | Three UTF-8 lines, one per second |
+| `curl --raw -i "$base/download"` | The source file, then `content-digest` and `x-body-length` trailers |
+| `curl -N "$base/events"` | One JSON object per city |
+| `curl "$base/batch"` | `one`, `two` and `three` in order. The producer joins all three writes before reporting a failure. |
+| `curl "$base/combined"` | `first` and `second`. The producer logs `finished` for both parts. Each successful open has one matching close. |
+
+Run `run_example response/stream-source.pl` to repeat `/feed`, `/publish` and
+`/feed-10s` with a [subscription that yields text](response/stream-source.pl).
+Here the producer owns the subscription before the first write and calls
+`write_text` for each message. It unsubscribes even if the greeting fails.
+
+## 3. A child process as a byte source
+
+Run `run_example response/process-report.pl` on a system with `fork` and
+`Future::IO::Impl::IOAsync`. The [report producer](response/process-report.pl)
+starts one fixed command in `produce`, pipes its own nonblocking stdout reads
+and waits for the child in `close`.
+
+| Try | Output and cleanup |
+|---|---|
+| `curl -s "$base/reports/bulk" \| tail -1` | `row 2000` and a server log ending in `reaped: finished, status 0` |
+| `curl -N "$base/reports/ticker"` | Stop after `tick 1`. The log includes the PID, `reaped: disconnected` and the wait status. |
+| `curl -i "$base/reports/missing"` | HTTP 404. No child starts. |
+
+## 4. NDJSON values and bytes
+
+Run `run_example response/ndjson.pl` and then `run_example response/ndjson-source.pl`.
+The [callback](response/ndjson.pl) pushes items with `write_item`. The
+[cursor](response/ndjson-source.pl) supplies one item per `next_item`.
+In both cases the response encodes each value once.
+
+| Try | Expected result |
+|---|---|
+| `curl -N "$base/people"` in either app | Three records beginning with Zoë. The server logs `people ended: finished`. |
+| `curl -N "$base/sorted"` in either app | The same people with `city` first in each record |
+| `curl -N "$base/broken"` in either app | One valid line, then an intentional encoder failure and a `failed` cleanup |
+| `curl "$base/array"` in `ndjson.pl` | The response encodes two hashes as `{"id":1}` and `{"id":2}` on separate lines. |
+| `curl "$base/bytes"` in `ndjson-source.pl` | The identical two lines, already encoded. `pipe_from` preserves the bytes. The producer logs `bytes ended: finished`. |
+
+## 5. SSE payload and metadata
+
+Run `run_example sse/feed.pl`. The [three handlers](sse/feed.pl) each borrow a
+fresh subscription. All send a final `done` event after EOF, close while live
+and log `report unsubscribed` once.
+
+```sh
+curl -N -H 'Accept: text/event-stream' "$base/piped"
+curl -N -H 'Accept: text/event-stream' "$base/manual"
+curl -N -H 'Accept: text/event-stream' "$base/json"
+```
+
+The first event on `/piped` carries the entire report as data. JSON key order can vary.
+
+```text
+data: {"event":"progress","sequence":4200,"percent":50,"id":7}
+
+```
+
+On `/manual` the handler explicitly names the event and sets the feed position.
+The report ID stays 7 across updates. A browser can resume using sequence 4200.
+
+```text
+event: progress
+data: {"sequence":4200,"event":"progress","percent":50,"id":7}
+id: 4200
+
+```
+
+Both routes then send `ready`, `0`, an empty event and two `data` lines
+for one multiline message. On `/json`, `send_json` also encodes scalars,
+so the corresponding data is `"ready"`, `0`, `""` and `"a\nb"`.
+
+For the following apps, use `curl -N -H 'Accept: text/event-stream'`
+with the arguments in the second column.
+
+| Start with `run_example` | Client arguments | What to look for |
+|---|---|---|
+| [endpoint/sse.pl](endpoint/sse.pl) | `"$base/presence"` | Open a second tab to see the count rise to 2. Close it to return to 1. |
+| [endpoint/sse.pl](endpoint/sse.pl) | `"$base/feed"` | `bulletin 1`, then another every two seconds. Each departure logs `bulletin unsubscribed` from `on_disconnect`. |
+| [sse/job-progress.pl](sse/job-progress.pl) | `-H 'Last-Event-ID: 2' "$base/jobs"` | Resume at `complete`, ID 3. Resuming after 3 returns HTTP 204. |
+| [sse/post-topic.pl](sse/post-topic.pl) | `-d builds "$base/topics"` | A `subscribed` event with `builds`, then close |
+
+## 6. WebSocket messages
+
+The feed also needs `Future::Selector` 0.05. Its [example dependencies](websocket/cpanfile)
+are separate from the Perl 5.24 library. Run `run_example websocket/feed.pl`.
+In a second terminal run
+`websocat ws://127.0.0.1:5000/feed`. The [feed](websocket/feed.pl) sends
+JSON text frames such as `{"tick":1}`. Type `bye` between ticks. The handler
+keeps one command reader across all ticks. A tick can go out while middleware
+is still processing your `bye`. Once delivered, the command stops the idle
+feed pull before one Close with code 1000. An outstanding send settles first,
+even if the command reader fails during that send. Leaving with Ctrl-C also releases the
+subscription. Both paths log `ticks unsubscribed`.
+
+| Start with `run_example` | Try | Expected result |
+|---|---|---|
+| [websocket/echo.pl](websocket/echo.pl) | `websocat ws://127.0.0.1:5000/` | Text and binary echo. Type `bye` to close. |
+| [endpoint/websocket.pl](endpoint/websocket.pl) | `websocat ws://127.0.0.1:5000/room` | Send `hello` in two sessions. The JSON reply includes the member count. |
+| [websocket/echo-room/lib/EchoRoom/App.pm](websocket/echo-room/README.md) | Open `http://127.0.0.1:5000/` and type `hello` | The browser shows `olleh`. The room tracks each visit and releases its socket on exit. |
+
+Run `PERL_FUTURE_NO_XS=1 prove -lv t/example-*.t` to exercise the routes and
+controlled failure cases.

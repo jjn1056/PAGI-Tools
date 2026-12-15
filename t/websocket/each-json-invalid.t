@@ -47,7 +47,7 @@ my $client = PAGI::Test::Client->new(app => async sub {
     } else {
         my %policies = (
             '/reply' => async sub { await $ws->send_json({ error => 'expected JSON' }) },
-            '/reply-sync' => sub { return $ws->try_send_json({ error => 'expected JSON' }) },
+            '/reply-sync' => sub { return $ws->send_json({ error => 'expected JSON' }) },
             '/raise' => sub { die "bad JSON: $_[1]" },
         );
         await echo_json($ws, on_invalid_json => $policies{$path});

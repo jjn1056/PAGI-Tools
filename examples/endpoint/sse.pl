@@ -3,6 +3,8 @@
 # curl -N -H 'Accept: text/event-stream' http://127.0.0.1:5000/presence
 # Open a second curl connection to see both subscribers receive a presence
 # event with data 2. Stop one curl and the remaining subscriber receives 1.
+# For a separate subscription per client, try:
+# curl -N -H 'Accept: text/event-stream' http://127.0.0.1:5000/feed
 use v5.40;
 use PAGI::App::URLMap;
 
@@ -17,16 +19,16 @@ package Presence {
 
     async sub publish_count ($self) {
         my @streams = values %{$self->watchers};
-        my @sends = map { $_->try_send_event(event => 'presence', data => scalar @streams) } @streams;
-        await Future->needs_all(@sends);
+        my @sends = map { $_->send_event(event => 'presence', data => scalar @streams) } @streams;
+        await Future->wait_all(@sends);
+        for my $send (@sends) {
+            warn "Presence update failed: " . $send->failure if $send->is_failed;
+        }
     }
 
     async sub on_connect ($self, $sse) {
         await $sse->start;
         return unless $sse->is_started;
-        $sse->on_error(sub ($stream, $error) {
-            warn "Broadcast to " . $stream->root_path . " failed: $error";
-        });
         $self->watchers->{refaddr($sse)} = $sse;
         await $self->publish_count;
     }
@@ -37,7 +39,41 @@ package Presence {
     }
 }
 
+# /feed gives each visitor a fresh subscription to a periodic bulletin.
+package Bulletin {
+    use Future::AsyncAwait;
+    use Future::IO;
+
+    sub subscribe ($class) { bless { number => 0 }, $class }
+    async sub next_item ($self) {
+        await Future::IO->sleep(2) if $self->{number};
+        return 'bulletin ' . ++$self->{number};
+    }
+    async sub unsubscribe ($self) { warn "bulletin unsubscribed\n" }
+}
+
+package Bulletins {
+    use parent 'PAGI::App::Endpoint::SSE';
+    use Class::Tiny { subscriptions => sub { {} } };
+    use Future::AsyncAwait;
+    use Scalar::Util qw(refaddr);
+
+    async sub on_connect ($self, $sse) {
+        await $sse->start;
+        return unless $sse->is_started;
+        my $feed = $self->subscriptions->{refaddr($sse)} = Bulletin->subscribe;
+        await $sse->pipe_from($feed);
+        await $sse->close if $sse->is_started;
+    }
+
+    async sub on_disconnect ($self, $sse, $reason, $detail) {
+        return unless my $feed = delete $self->subscriptions->{refaddr($sse)};
+        await $feed->unsubscribe;
+    }
+}
+
 # The count is local to this worker.
 my $map = PAGI::App::URLMap->new;
 $map->mount('/presence' => Presence->new);
+$map->mount('/feed' => Bulletins->new);
 $map->to_app;

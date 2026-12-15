@@ -81,7 +81,7 @@ subtest 'custom start orders keepalive before events and awaits cleanup' => sub 
     ok $app->is_done;
 };
 
-subtest 'decline stays HTTP, and cancellation before start has no disconnect hook' => sub {
+subtest 'decline stays HTTP, and a disconnect before start has no cleanup' => sub {
     my $ep = Local::Feed->new(connect => async sub {
         await $_[0]->decline(PAGI::Response->new(status => 204));
     });
@@ -102,7 +102,9 @@ subtest 'decline stays HTTP, and cancellation before start has no disconnect hoo
     my $scope = sse_scope();
     my $wait = dispatch($pending, $scope, sub { die 'unexpected send' });
     $scope->{'pagi.connection'}->_mark_disconnected('client_closed');
-    ok $wait->is_done && $auth->is_cancelled;
+    ok !$wait->is_ready;
+    $auth->done unless $auth->is_ready;
+    ok $wait->is_done;
     is $pending->ended, [];
 };
 
@@ -153,6 +155,25 @@ subtest 'keepalive failure after start still releases the stream' => sub {
     });
     is \@wire, [qw(sse.start sse.keepalive)];
     is scalar $app->failure, "ping failed\n";
+    is scalar @{$ep->ended}, 1;
+};
+
+subtest 'cleanup follows a data send even if the subscriber leaves during middleware' => sub {
+    my $scope = sse_scope();
+    my $audit = Future->new;
+    my $ep = Local::Feed->new(connect => async sub {
+        my ($sse) = @_;
+        await $sse->start;
+        await $sse->send('update');
+    });
+    my $app = dispatch($ep, $scope, sub {
+        return $_[0]{type} eq 'sse.send' ? $audit : Future->done;
+    });
+    $scope->{'pagi.connection'}->_mark_disconnected('client_closed');
+    ok !$app->is_ready;
+    is $ep->ended, [], 'send precedes cleanup';
+    $audit->fail("audit failed\n") unless $audit->is_ready;
+    is scalar $app->failure, "audit failed\n";
     is scalar @{$ep->ended}, 1;
 };
 

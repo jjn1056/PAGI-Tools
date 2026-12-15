@@ -75,41 +75,17 @@ subtest 'handshake in progress' => sub {
     my $gate = Future->new;
     my @wire;
     my $sse = feed($scope, sub { push @wire, $_[0]; $gate });
-    ok !$sse->can('on_close') && !$sse->can('finished'), 'caller owns terminal work';
     ok !$sse->can('receive'), 'no public setter for the receive callback';
-    ok !$sse->can('on'), 'use on_error directly';
     like dies { $sse->close->get }, qr/start/i;
     my $start = $sse->start(headers => ['x-job' => 'demo']);
     ok !$sse->is_connected && !$sse->is_closed, 'awaiting start';
-    ok $sse->start->is_failed;
-    ok $sse->decline($response)->is_failed;
+    ok $sse->send('early')->is_failed, 'wait for start before writing events';
     $sse->connection->_mark_disconnected('client_closed');
     $gate->done;
     ok $start->is_done;
     ok $sse->is_closed;
     ok !$sse->is_started;
     is \@wire, [{type => 'sse.start', status => 200, headers => [['x-job','demo']]}];
-};
-
-subtest 'cancelling the only start observer leaves the stream able to send' => sub {
-    my $scope = sse_scope();
-    my $gate = Future->new;
-    my @wire;
-    my $sse = feed($scope, sub {
-        push @wire, $_[0]{type};
-        return $_[0]{type} eq 'sse.start' ? $gate : Future->done;
-    });
-    my $start = $sse->start;
-    $start->cancel;
-    undef $start;
-    ok !$gate->is_cancelled;
-    ok !$sse->is_started;
-    $sse->connection->_mark_response_started;
-    $gate->done;
-    ok $sse->is_started;
-    $sse->send('ready')->get;
-    is \@wire, [qw(sse.start sse.send)];
-    $sse->connection->_mark_complete;
 };
 
 subtest 'failed start leaves an unanswered request available for refusal' => sub {
@@ -151,6 +127,7 @@ subtest 'concurrent close callers await a single ordered send' => sub {
     my (@wire, @callbacks);
     my $sse = feed($scope, sub {
         push @wire, $_[0];
+        $scope->{'pagi.connection'}->_mark_response_started if $_[0]{type} eq 'sse.start';
         return $_[0]{type} eq 'sse.close' ? $wire_close : Future->done;
     });
     $sse->connection->on_end(sub { push @callbacks, [@_] });

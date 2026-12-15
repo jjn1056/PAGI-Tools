@@ -48,8 +48,11 @@ PAGI::App::Endpoint::SSE - Serve an event stream with connect and disconnect hoo
 
         async sub publish_count ($self) {
             my @streams = values %{$self->watchers};
-            my @sends = map { $_->try_send_event(event => 'presence', data => scalar @streams) } @streams;
-            await Future->needs_all(@sends);
+            my @sends = map { $_->send_event(event => 'presence', data => scalar @streams) } @streams;
+            await Future->wait_all(@sends);
+            for my $send (@sends) {
+                warn "Presence update failed: " . $send->failure if $send->is_failed;
+            }
         }
 
         async sub on_connect ($self, $sse) {
@@ -99,9 +102,16 @@ See L<PAGI::SSE/REQUEST AND HANDSHAKE>.
 An override must start or decline a live request. Returning from the hook
 with a started stream keeps it open until the client
 leaves. For a finite stream, await the final event and C<< await $sse->close >>
-in the hook. A disconnect interrupts pending setup or production. An
-already-issued start, decline, or close is allowed to settle, including a
-refusal's HTTP response cleanup.
+in the hook.
+
+Dispatch waits for the hook to finish if the subscriber leaves. Give
+external work a timeout. After a successful start, use
+C<< await $sse->pipe_from($subscription) >> to forward whole items.
+For named events, get the item with
+C<< my $item = await $sse->connection->cancel_on_end(sub { $subscription->next_item }) >>,
+check C<is_started> and await the send separately. Keep each subscription
+with its own stream. Release it in C<on_disconnect> after the last send
+settles. See L<PAGI::SSE/Follow a live feed>.
 
 =head2 on_disconnect($sse, $reason, $detail)
 

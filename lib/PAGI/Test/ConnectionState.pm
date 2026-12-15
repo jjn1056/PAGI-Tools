@@ -2,7 +2,7 @@ package PAGI::Test::ConnectionState;
 use strict;
 use warnings;
 use Future;
-use Scalar::Util qw(blessed refaddr weaken);
+use Scalar::Util qw(blessed weaken);
 use PAGI::Test::_Drive;
 
 =head1 NAME
@@ -61,7 +61,7 @@ sub new {
         _end_cbs            => [],
         _comp_cbs           => [],
         _disconnect_master  => undef,       # private lazy signal; never exposed directly
-        _until_end          => {},          # run_until_end calls still pending, by refaddr
+        _until_end          => {},          # cancel_on_end calls still pending, by increasing key
     }, $class;
 }
 
@@ -108,8 +108,8 @@ reason, on an B<abnormal> disconnect; stays pending forever after a B<clean>
 completion (use C<end_future> to observe that case instead). One private
 master Future is created lazily on first call, exactly like production
 L<PAGI::Server::ConnectionState>, and every call returns a new
-C<without_cancel> observer so cancelling one race cannot cancel the master or
-later observers:
+observer. Cancelling it leaves the master alone. A dying callback on one
+observer cannot block another observer or an interrupted read.
 
 =over 4
 
@@ -142,7 +142,7 @@ sub disconnect_future {
         $master->done($self->{_reason});
     }
 
-    return $master->without_cancel;
+    return _observe_terminal($master);
 }
 
 =head2 close_code / close_reason
@@ -177,16 +177,26 @@ sub _set_peer_close {
     $self->{_close_reason} = $reason;
 }
 
-# A send the scope could no longer carry. Run in run_until_end, work makes at
-# most one send after the end before it is cancelled, so the third warns,
-# once: the work was not run that way and kept going after the client left.
+# Warn once per scope, on the third discarded send.
 sub _discarded_send {
     my ($self) = @_;
     return if ++$self->{_discarded_sends} != 3;
-    warn "PAGI application kept sending after the scope ended; run its work in "
-        . "\$scope->{'pagi.connection'}->run_until_end (PAGI::Spec::Www, "
-        . "\"Example: Work That Stops When the Client Leaves\")\n";
+    warn "The application keeps sending after the scope ended. "
+        . "Check is_connected before sending again. "
+        . "Use cancel_on_end for the next read or timer.\n";
     return;
+}
+
+# A private signal only succeeds. Isolate delivery to each observer so
+# its callbacks cannot interrupt other notifications or producer cleanup.
+sub _observe_terminal {
+    my ($signal) = @_;
+    my $observer = $signal->new;
+    $signal->on_done(sub {
+        my ($reason) = @_;
+        _fire(sub { $observer->done($reason) }) unless $observer->is_ready;
+    });
+    return $observer;
 }
 
 sub end_future {
@@ -194,35 +204,43 @@ sub end_future {
     my $master = $self->{_end_master} ||= Future->new;
     $master->done($self->{_reason})
         if !$self->{_connected} && !$self->{_notifications_pending} && !$master->is_ready;
-    return $master->without_cancel;
+    return _observe_terminal($master);
 }
 
-=head2 run_until_end
+=head2 cancel_on_end
 
-    await $conn->run_until_end(async sub {
-        ...;            # the work
-    });
-    return unless $conn->is_connected;    # the scope ended first
+    while ($conn->is_connected) {
+        my $chunk = await $conn->cancel_on_end(sub { $source->next_chunk });
+        last unless $conn->is_connected && defined $chunk;
+        await $send->({ type => 'http.response.body', body => $chunk, more => 1 });
+    }
 
-Runs the work C<$code> returns while the scope is open, as
-L<PAGI::Spec::Www/"Connection Object Interface"> defines it. It resolves, with
-no value, when the work finishes and when the scope's end comes first, the
-work cancelled before the call resolves; C<is_connected> afterwards says
-whether to send the ending. The work's own values are not passed back. It
-fails with the work's failure, with the exception when
-C<$code> dies, when C<$code> returns something that is not a Future, and when
-something other than the scope's end cancels the work. On a scope that has
-already ended, C<$code> is not called and the call resolves on a later turn.
-If C<$code> ends the scope itself, a Future it returns already failed keeps
-its failure; one still pending is cancelled. Cancelling the returned Future
-cancels the work and leaves the scope alone.
+Give the connection a factory for one disposable wait, such as a read or
+timer. On an active scope it calls the factory once with no arguments.
+The factory must return a Future owned by this caller. The distinct
+Future returned by C<cancel_on_end> preserves the full result list or
+failure, including a thrown exception. A non-Future or an independently
+cancelled operation fails the call.
+
+When end delivery finds the work pending, it cancels the work before
+resuming the caller with an empty list. Work that settles before delivery
+keeps its result even if the scope has ended. If the scope already ended,
+the factory is skipped and the empty result is deferred one turn. If the
+factory ends the scope, an already settled result survives and pending
+work is cancelled with the same deferred empty result. Cancelling the
+call cancels only its work. Settled calls release their registrations.
+
+An empty result can also mean success. Check the connection separately
+before sending or ending a response. Await sends, mandatory writes and
+cleanup outside this call so their failures reach the application.
+See L<PAGI::Spec::Www/"Connection Object Interface">.
 
 =cut
 
-my $UNTIL_END_NOT_A_FUTURE = "run_until_end's callback must return a Future, the work to stop when the scope ends (an async sub returns one)\n";
-my $UNTIL_END_CANCELLED    = "the work given to run_until_end was cancelled while the scope was still open\n";
+my $UNTIL_END_NOT_A_FUTURE = "cancel_on_end's callback must return a Future, the work to stop when the scope ends (an async sub returns one)\n";
+my $UNTIL_END_CANCELLED    = "the work given to cancel_on_end was cancelled while the scope was still open\n";
 
-sub run_until_end {
+sub cancel_on_end {
     my ($self, $code) = @_;
     return _until_end_later() unless $self->{_connected};
 
@@ -235,33 +253,35 @@ sub run_until_end {
 
     # $code ended the scope and left the work pending: the end cancels it.
     unless ($self->{_connected}) {
-        $work->cancel;
+        _fire(sub { $work->cancel });
         return _until_end_later();
     }
 
+    # A late callback (including one left behind by a dying hook) can
+    # never take a newer call. Neither callback retains either Future.
     my $result = Future->new;
-    my $id     = refaddr $result;
+    my $id = ++$self->{_next_wait};
     $self->{_until_end}{$id} = { work => $work, result => $result };
-
     weaken(my $weak_self = $self);
     $work->on_ready(sub {
-        return unless $weak_self && delete $weak_self->{_until_end}{$id};
-        _until_end_outcome($work)->on_ready($result);
+        return unless $weak_self;
+        my $call = delete $weak_self->{_until_end}{$id} or return;
+        _until_end_outcome($call->{work})->on_ready($call->{result});
     });
     $result->on_cancel(sub {
-        return unless $weak_self && delete $weak_self->{_until_end}{$id};
-        $work->cancel;
+        return unless $weak_self;
+        my $call = delete $weak_self->{_until_end}{$id} or return;
+        _fire(sub { $call->{work}->cancel });
     });
     return $result;
 }
 
-# No value when the work finished, or the failure; the work's own values are
-# not passed back.
 sub _until_end_outcome {
     my ($work) = @_;
     return Future->fail($UNTIL_END_CANCELLED) if $work->is_cancelled;
     return Future->fail($work->failure)        if $work->is_failed;
-    return Future->done;
+    my @values = $work->get;
+    return Future->done(@values);
 }
 
 # No value, on a later turn, as a server resolves it.
@@ -284,7 +304,7 @@ sub _deliver_notifications {
     return if $self->{_defer_notifications};
     return unless delete $self->{_notifications_pending};
 
-    # Pending run_until_end work is cancelled before anyone resumes; the calls
+    # Pending cancel_on_end work is cancelled before anyone resumes; the calls
     # resolve last, with no value.
     my @until_end = values %{ $self->{_until_end} };
     $self->{_until_end} = {};

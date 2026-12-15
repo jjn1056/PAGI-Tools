@@ -91,17 +91,16 @@ produces a C<null> line. An encoding error can occur after earlier
 lines have been sent.
 
 Or a source: an object with a C<next_item> method. The writer awaits each
-write before asking for the next item. C<next_item> may return the item or a
-Future of it (an C<async sub> does). C<undef>, or a Future of it, is the
-end, as a cursor says it has no more; so a source can't send a C<null>
-line, and an array can.
+write before asking for the next item. C<next_item> returns a Future for an
+item. A cursor signals EOF with C<undef>. Use an array or C<write_item>
+to send a JSON C<null> line.
 
     package People {
         use v5.40;
         use Future::AsyncAwait;
         sub new ($class, %args) { bless {%args}, $class }
         async sub next_item ($self) { return await $self->{cursor}->next_row }   # a hash, or undef at the end
-        sub close ($self, $outcome) { $self->{cursor}->finish }   # told how it ended; may ignore it
+        async sub close ($self, $outcome) { $self->{cursor}->finish }   # told how it ended; may ignore it
     }
 
 Nothing is sent until the first item is in hand, so a source that dies
@@ -110,11 +109,11 @@ before it leaves the error to be answered with another response
 failure, an item JSON can't carry included, ends the response incomplete,
 and C<call> fails with it.
 
-The source is run as any stream body is: a client that leaves cancels it,
-it isn't asked again, and a Future it returned is cancelled where it was
-being waited for, so return a Future of your own for each item, not one
-shared with another request. Once the writer takes the producer, it calls
-the source's optional C<close> with the stream outcome. For the case where
+Give each cursor its own disposable read. A disconnect cancels a pending
+C<next_item> and stops further pulls. An issued write settles before
+cleanup. For arrays, elements are fetched lazily and an undefined element
+encodes as JSON null. For cursors C<undef> means EOF. The producer forwards
+the final outcome to the source's optional C<close>. For the case where
 a conditional response skips the writer, see
 L<PAGI::Response::Stream/When cleanup starts>.
 
@@ -134,11 +133,32 @@ to send one NDJSON line. Passing C<undef> writes a C<null> line.
 It also accepts a prepared producer with C<produce($writer)>. To relay
 preformatted NDJSON bytes, use L<PAGI::Response::Writer/pipe_from>:
 
-    body => async sub ($writer) {
-        await $writer->pipe_from($upstream->open_byte_source);
-    },
+    package Lines {
+        use v5.40;
+        use Future;
+        sub new ($class, $upstream) { bless { upstream => $upstream }, $class }
+        sub produce ($self, $writer) {
+            $self->{source} = $self->{upstream}->open_byte_source;
+            return $writer->pipe_from($self->{source});
+        }
+        sub close ($self, $outcome) {
+            return Future->done unless my $source = delete $self->{source};
+            return $source->close($outcome);
+        }
+    }
+
+    PAGI::Response::NDJSON->new(body => Lines->new($upstream));
+
+The pipe forwards the bytes unchanged. Each request's producer releases
+the opened byte source, even on a read or send failure.
 
 =back
+
+Compare C</array> in F<examples/response/ndjson.pl> with C</bytes>
+in F<examples/response/ndjson-source.pl>. The former encodes two records.
+The latter opens saved lines in C<produce> and releases the handle in
+C<close>. Both send the same bytes. Passing a saved line to C<write_item>
+would encode the whole line as a JSON string.
 
 =head1 METHODS
 
