@@ -114,9 +114,7 @@ async sub send_event {
 async sub pipe_from {
     my ($self, $feed) = @_;
     while ($self->is_started) {
-        my $item = await $self->connection->cancel_on_end(sub {
-            $feed->next_item
-        });
+        my $item = await $feed->next_item;
         last unless $self->is_started && defined $item;
         await $self->send_event(data => $item);
     }
@@ -232,8 +230,9 @@ lines. A hashref becomes JSON data. Its keys never become SSE fields.
 Use C<send_json> explicitly for JSON scalars. Byte chunks, which may
 split characters or records, belong to L<PAGI::Response::Writer/pipe_from>.
 
-Wait for each send before pulling again. Disconnect interrupts only an
-owned pending read. A send in progress can still fail. Read and send
+Wait for each send before pulling again. After disconnect a pending read
+can finish. Its result is discarded. A source that can wait forever
+needs a wakeup or a deadline. A send in progress can still fail. Read and send
 failures reach the caller. C<undef> means EOF and leaves a live stream
 open. The caller owns the ending and unsubscribe. Use an explicit loop
 for metadata, acknowledgement, shared reads or work that must finish.
@@ -294,12 +293,14 @@ an endpoint, see C</feed> in F<examples/endpoint/sse.pl>.
 
 Here the feed subscription provides an awaitable C<next_item> and
 C<unsubscribe>. Acquire the subscription after starting the stream.
-Disconnect cancels a pending read. The application awaits unsubscribe
+Here the private subscription has a synchronous C<stop> that wakes a
+pending read with C<undef>. C<pipe_from> never stops a borrowed feed. The application awaits unsubscribe
 after a disconnect, a send failure, or the final item.
 
     await $sse->start;
     return unless $sse->is_started;
     my $sub = $feed->subscribe;
+    my $hook = $sse->connection->on_end(sub { $sub->stop });
     my $ok = eval {
         await $sse->pipe_from($sub);
         await $sse->send_event(event => 'done', data => 'complete') if $sse->is_started;
@@ -307,6 +308,7 @@ after a disconnect, a send failure, or the final item.
         1;
     };
     my $error = $@;
+    $hook->remove;
     my $released = eval { await $sub->unsubscribe; 1 };
     my $cleanup_error = $@;
     if (!$ok) {
@@ -321,14 +323,12 @@ number as its last event ID. To set metadata, replace the pipe above
 with an explicit loop. Keep the report ID in the data.
 
     while ($sse->is_started) {
-        my $item = await $sse->connection->cancel_on_end(sub {
-            $sub->next_item
-        });
+        my $item = await $sub->next_item;
         last unless $sse->is_started && defined $item;
         await $sse->send_event(event => 'progress', id => $item->{sequence}, data => $item);
     }
 
-Keep sends, required writes and cleanup outside the disposable read.
+Await sends, required writes and cleanup directly.
 Give each required operation a timeout. Cancelling a Future alone cannot
 tell you whether a database write committed.
 
@@ -339,13 +339,15 @@ callback.
 
     await $sse->start;
     return unless $sse->is_started;
+    use Future::Interest;
     my $next = Future->new;
     my $unsubscribe = $feed->subscribe(sub ($item) {
         $next->done($item) unless $next->is_ready;
         return;
     });
     my $ok = eval {
-        my $item = await $sse->connection->cancel_on_end(sub { $next });
+        my $interest = Future::Interest->new(until => $sse->connection->end_future);
+        my $item = await $interest->observe($next);
         await $sse->send_event(event => 'update', data => $item)
             if $sse->is_started && defined $item;
         await $sse->close if $sse->is_started;
@@ -359,6 +361,29 @@ callback.
         die $error;
     }
     die $cleanup_error unless $released;
+
+=head2 Stop watching a shared report
+
+In F<examples/report-room/app.pl> two viewers watch the same SQLite
+transaction. The worker keeps the job and handles its failure even if
+both leave. Each viewer owns one L<Future::Interest>. Once the stream
+has started, the handler can deliver a completed report like this.
+
+    use Future::Interest;
+    my $display = Future::Interest->new(until => $sse->connection->end_future);
+    my $view = $display->observe($job->{work});
+    my @rows = await $view;
+    return unless $sse->is_started;
+    if ($display->was_withdrawn($view)) {
+        await $sse->send_event(event => 'withdrawn', data => 'Stopped waiting.');
+    } else {
+        await $sse->send_event(event => 'result', data => \@rows);
+    }
+    await $sse->close if $sse->is_started;
+
+A deadline can call C<< $display->withdraw >> while the viewer is still
+connected. A successful query with no matches sends an empty array.
+See the example for timer cleanup and handling a failed report.
 
 =head2 Broadcast one job's progress to several tabs
 

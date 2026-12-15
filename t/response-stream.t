@@ -88,7 +88,8 @@ for my $case (qw(disconnect_future end_future clean)) {
         is dies {
             $case eq 'clean' ? $conn->_mark_complete : $conn->_mark_disconnected('client_closed');
         }, undef, 'observer exception contained';
-        ok $source->{read}->is_cancelled, 'idle read cancelled';
+        ok !$source->{read}->is_ready && !$call->is_ready, 'pending read remains owned';
+        $source->{read}->done('late');
         ok $call->is_done, 'application resumed';
         ok $sibling->is_done, 'another observer of the same signal also resumes';
         is $ended, 1, 'other observers still run';
@@ -303,7 +304,7 @@ subtest 'a required operation is still owned after disconnect' => sub {
     }
 };
 
-subtest 'pipe pulls only after a write and stops idle before or after a chunk' => sub {
+subtest 'pipe pulls only after a write and joins a pending read before or after a chunk' => sub {
     for my $started (0, 1) {
         my $read = Future->new;
         my @chunks = ($started ? (Future->done(''), Future->done('0')) : (), $read, 'never');
@@ -319,7 +320,9 @@ subtest 'pipe pulls only after a write and stops idle before or after a chunk' =
         }
         is scalar @chunks, 1, 'the pending read has started';
         $conn->_mark_disconnected('client_closed');
-        ok $read->is_cancelled && $call->is_done;
+        ok !$read->is_ready && !$call->is_ready;
+        $read->done('late');
+        ok $call->is_done;
         is $outcome, 'disconnected';
         is sent_kinds($sent), $started ? ['start', 'body 0'] : [];
         is \@chunks, ['never'];
@@ -482,7 +485,8 @@ subtest 'self-piping receives one close for every stream outcome' => sub {
             $producer->{read}->fail("cursor lost\n");
         } else {
             $connection->_mark_disconnected('client_closed');
-            ok $producer->{read}->is_cancelled, 'disconnect cancels the pending read';
+            ok !$producer->{read}->is_ready && !$call->is_ready, 'pending read remains owned';
+            $producer->{read}->done('late');
         }
 
         is $producer->{closed}, [$outcome], "$outcome reaches the producer";
@@ -580,12 +584,13 @@ subtest 'disconnect interrupts only a disposable wait' => sub {
     my $stream = PAGI::Test::Client->new(app => PAGI::Response::Stream->new(body => tracked(\$outcome, async sub {
         my ($writer) = @_;
         await $writer->write('a');
-        await $writer->connection->cancel_on_end(sub { $waiting });
+        $writer->connection->on_end(sub { $waiting->done(undef) });
+        await $waiting;
         await $writer->write('never') if $writer->is_connected;
     })))->stream('/');
     is $stream->receive_chunk, 'a', 'a chunk';
     $stream->close;
-    ok $waiting->is_cancelled, 'what the body was waiting on is cancelled';
+    ok $waiting->is_done, 'the owner woke its pending read';
     is $stream->response->content, 'a', 'nothing after';
     is $outcome, 'disconnected', 'outcome: disconnected';
 };
@@ -809,7 +814,8 @@ subtest 'an inline body borrows its source without transferring cleanup' => sub 
     is \@sent, [], 'the first read is pending before the headers';
     is $writer->outcome, undef, 'the writer has no outcome during production';
     $connection->_mark_disconnected('client_closed');
-    ok $source->{read}->is_cancelled, 'disconnect cancels the pending read';
+    ok !$source->{read}->is_ready && !$call->is_ready, 'pending read remains owned';
+    $source->{read}->done('late');
     is \@calls, [], 'no automatic source cleanup';
     is \@sent, [], 'no empty response';
     is $writer->outcome, 'disconnected';
@@ -879,10 +885,10 @@ subtest 'two clients follow one feed; one leaves, the other keeps receiving' => 
         my ($writer) = @_;
         await $writer->write("hello\n");
         while ($writer->is_connected) {
-            my $item = await $writer->connection->cancel_on_end(sub {
-                push @waiting, my $next = Future->new;
-                return $next;
-            });
+            push @waiting, my $next = Future->new;
+            my $hook = $writer->connection->on_end(sub { $next->done(undef) });
+            my $item = await $next;
+            $hook->remove;
             last unless $writer->is_connected;
             await $writer->write("$item\n");
         }

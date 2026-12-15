@@ -108,9 +108,10 @@ Dispatch waits for the hook to finish if the subscriber leaves. Give
 external work a timeout. After a successful start, use
 C<< await $sse->pipe_from($subscription) >> to forward whole items.
 For named events, get the item with
-C<< my $item = await $sse->connection->cancel_on_end(sub { $subscription->next_item }) >>,
+C<< my $item = await $subscription->next_item >>,
 check C<is_started> and await the send separately. Keep each subscription
-with its own stream. Release it in C<on_disconnect> after the last send
+with its own stream. If a read can wait indefinitely, arrange to wake it
+on C<on_end> as shown in L<PAGI::SSE/Follow a live feed>. Release it in C<on_disconnect> after the last send
 settles. See L<PAGI::SSE/Follow a live feed>.
 
 =head2 on_disconnect($sse, $reason, $detail)

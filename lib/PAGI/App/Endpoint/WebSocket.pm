@@ -114,7 +114,7 @@ An endpoint without this hook waits for its accepted connection to end.
 After successful acceptance, dispatch calls this async hook once and awaits
 it before returning. The default completes immediately. Dispatch lets
 C<on_connect> and the current C<on_receive> finish before cleanup, even
-if the peer leaves. Bound long waits in your hooks. To cancel a lookup
+if the peer leaves. Bound long waits in your hooks. To stop waiting for a shared lookup
 on disconnect, see
 L<PAGI::WebSocket/Stop waiting for application work when the peer leaves>.
 

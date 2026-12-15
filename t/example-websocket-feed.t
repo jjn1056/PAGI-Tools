@@ -6,8 +6,6 @@ use Future::AsyncAwait;
 use PAGI::Test::Client;
 
 plan skip_all => 'examples require Perl 5.40' if $] < 5.040;
-plan skip_all => 'feed example needs Future::Selector 0.05'
-    unless eval { require Future::Selector; Future::Selector->VERSION(0.05); 1 };
 $SIG{ALRM} = sub { die "example test timed out\n" };
 alarm 30;
 
@@ -136,11 +134,31 @@ for my $failure (0, 1) {
     };
 }
 
+for my $fail (0, 1) {
+    subtest "disconnect with a receive audit still running (failure=$fail)" => sub {
+        $delivery = Future->new;
+        $audit = undef;
+        my $peer = $client->websocket('/feed');
+        $peer->send_text('bye');
+        $peer->close;
+        ok $ticks[-1]->is_cancelled && !$delivery->is_ready && !$call->is_ready;
+        is [splice @wire], ['websocket.accept'];
+        if ($fail) {
+            $delivery->fail("late audit failure\n");
+            is scalar $call->failure, "late audit failure\n";
+        } else {
+            $delivery->done;
+            ok $call->is_done;
+        }
+        is [splice @log], ["ticks unsubscribed\n"];
+    };
+}
+
 subtest 'a failed feed releases the command read' => sub {
     $delivery = $audit = undef;
     my $peer = $client->websocket('/feed');
     $ticks[-1]->fail("source failed\n");
-    ok $call->is_failed && $input->is_cancelled;
+    ok $call->is_failed && $input->is_done, 'abort woke the pending receive';
     is scalar $call->failure, "source failed\n" if $call->is_failed;
     is [splice @wire], ['websocket.accept'];
     is [splice @log], ["ticks unsubscribed\n"];

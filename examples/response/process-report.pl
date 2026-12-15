@@ -35,7 +35,16 @@ package ProcessReport {
         close $write;
         $self->{pid} = $pid;
         $self->{stdout} = $read;
+        $self->{hook} = $writer->connection->on_end(sub { $self->stop });
         return $writer->pipe_from($self);
+    }
+
+    # This producer owns the child. TERM closes its stdout and wakes sysread.
+    # Both demo commands honor TERM. Other programs may need a deadline.
+    sub stop ($self) {
+        return if $self->{eof} || $self->{stopping};
+        $self->{stopping} = 1;
+        kill 'TERM', $self->{pid};
     }
 
     async sub next_chunk ($self) {
@@ -46,10 +55,9 @@ package ProcessReport {
     }
 
     async sub close ($self, $outcome) {
-        return unless my $pid = delete $self->{pid};
-        kill 'TERM', $pid unless $self->{eof};
-        # Let the event loop finish removing the pipe's read watcher
-        # before closing its handle, including after a cancelled read.
+        return unless my $pid = $self->{pid};
+        $self->{hook}->remove;
+        $self->stop;
         my $status = await Future::IO->waitpid($pid);
         my $stdout = delete $self->{stdout};
         close $stdout or die "close report pipe: $!";

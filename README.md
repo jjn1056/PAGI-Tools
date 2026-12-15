@@ -304,15 +304,21 @@ of complete items with `await $sse->pipe_from($feed)`. Both wait for the
 current send before asking for more. The producer or handler releases its
 source. EOF leaves room for trailers or a final event.
 
-Use `cancel_on_end` for one disposable read or timer. Check the connection
-before sending again. Await sends, required writes and cleanup directly.
+A pending read settles before cleanup. Use `on_end` to wake a private
+subscription. For long private timers, see `elapsed` in
+[PAGI::Utils](lib/PAGI/Utils.pm). [Future::Interest](lib/Future/Interest.pm)
+lets a viewer stop waiting for [shared work](examples/response/shared-report.pl).
+In the [Report room](examples/report-room/README.md), disconnect either
+viewer while a SQLite transaction is in progress, then rejoin to see its
+outcome. Check the connection before sending again. Await sends, required
+writes and cleanup directly.
 [WebSocket](lib/PAGI/WebSocket.pm) callers choose text, binary or JSON.
 
 # REQUIREMENTS
 
 PAGI-Tools targets
 [PAGI::Spec::Www](https://metacpan.org/pod/PAGI%3A%3ASpec%3A%3AWww) **0.7**.
-The server supplies `cancel_on_end` on HTTP, WebSocket and SSE connections
+The server supplies removable `on_end` registrations on HTTP, WebSocket and SSE connections
 and processes each scope's sends in call order. [PAGI::Server](https://metacpan.org/pod/PAGI%3A%3AServer), the
 reference implementation, reports `$scope->{pagi}{spec_version}` as `0.7`. Tools
 checks no versions: until 1.0, use the newest of each.

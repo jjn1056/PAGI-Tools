@@ -92,7 +92,8 @@ application. The server gets the callable through C<to_app>.
         body         => async sub ($writer) {
             for my $n (1 .. 3) {
                 await $writer->write_text("Line $n of 3 ✔\n");
-                await $writer->connection->cancel_on_end(sub { Future::IO->sleep(1) });
+                last if $n == 3;
+                await Future::IO->sleep(1);
                 last unless $writer->is_connected;
             }
         },
@@ -107,7 +108,8 @@ with the writer.
 
 Here the producer owns a feed subscription. Passing the object as C<body>
 lets it supply its own C<close($outcome)> method to unsubscribe, even if
-the client disconnects before C<produce> starts.
+the client disconnects before C<produce> starts. Its synchronous C<stop>
+wakes a pending C<next> with C<undef>.
 
     package Feed::Follower {
         use v5.40;
@@ -118,14 +120,17 @@ the client disconnects before C<produce> starts.
         }
 
         async sub produce ($self, $writer) {
+            my $sub = $self->{subscription};
+            $self->{hook} = $writer->connection->on_end(sub { $sub->stop });
             while ($writer->is_connected) {
-                my $message = await $writer->connection->cancel_on_end(sub { $self->{subscription}->next });
+                my $message = await $sub->next;
                 last unless $writer->is_connected && defined $message;
                 await $writer->write_text("$message\n");
             }
         }
 
         async sub close ($self, $outcome) {
+            $self->{hook}->remove if $self->{hook};
             $self->{feed}->unsubscribe($self->{subscription});
         }
     }
@@ -152,7 +157,9 @@ with the first write, so a body that dies before writing anything leaves the
 server free to answer with its 500.
 
 Check C<< $writer->is_connected >> before doing more work. Use
-C<cancel_on_end> only for an owned read or timer that can be abandoned.
+C<on_end> to wake a private subscription. A brief pause can finish.
+To interrupt a longer pause, use L<PAGI::Utils/elapsed> with one end
+signal outside the loop.
 Await required work directly and give it a timeout. A pending write
 still belongs to the producer after disconnect. Its middleware can fail
 even after the client received the chunk. A fresh write on a known
@@ -182,11 +189,11 @@ The stream gives the producer a fresh L<PAGI::Response::Writer> for
 each request. Write through it and return a L<Future> that completes
 when all the writes are done. The usual way to do that is with
 C<async sub produce>, which returns the Future for you. Here a log
-reader supplies lines as they arrive and gives C<undef> at end of input.
+reader supplies lines from a finite file and gives C<undef> at end of input.
 
     async sub produce ($self, $writer) {
         while ($writer->is_connected) {
-            my $line = await $writer->connection->cancel_on_end(sub { $self->{log}->next_line });
+            my $line = await $self->{log}->next_line;
             last unless $writer->is_connected && defined $line;
             await $writer->write_text($line);
         }
@@ -270,7 +277,7 @@ field of your own, because Content-Length can't be a trailer (RFC 9110,
         body         => async sub ($writer) {
             my ($sha, $length) = (Digest::SHA->new(256), 0);
             while ($writer->is_connected) {
-                my $chunk = await $writer->connection->cancel_on_end(sub { $source->next_chunk });
+                my $chunk = await $source->next_chunk;
                 last unless $writer->is_connected && defined $chunk;
                 $sha->add($chunk);
                 $length += length $chunk;
@@ -305,7 +312,7 @@ it returns runs the body with a new writer, then sends the end. The start
 goes with the first write, or with the end. If the client has already left,
 the writer skips C<produce> and runs cleanup with C<disconnected>. The
 client receives nothing. No fallback start or empty body goes through middleware
-after an interrupted read. Once the start has been issued, the writer
+after a read that finishes too late. Once the start has been issued, the writer
 awaits it and skips the data event if the client has gone. If a send or
 the producer fails, the writer awaits the producer's optional close before
 C<call> returns or dies. Explicitly cancelling C<call>'s Future can interrupt
@@ -370,7 +377,7 @@ The producer can close the cursor even when C<produce> is skipped:
         async sub produce ($self, $writer) {
             my $csv = Text::CSV->new({ binary => 1, auto_diag => 2, eol => "\r\n" });
             while ($writer->is_connected) {
-                my $row = await $writer->connection->cancel_on_end(sub { $self->{cursor}->next_row });
+                my $row = await $self->{cursor}->next_row;
                 last unless $writer->is_connected && defined $row;
                 $csv->combine(@$row);
                 await $writer->write(Encode::encode('UTF-8', $csv->string));
@@ -505,8 +512,7 @@ F<examples/response/stream.pl> and L<PAGI::Response::Writer/pipe_from>.
 In F<examples/response/stream.pl> compare C</feed> and C</manual>. Both
 subscribe in C<produce> and unsubscribe in C<close>. Use C<pipe_from>
 when every byte goes straight to the client. Use the manual loop to
-inspect a chunk or decide which chunks to send. Only the next read is
-disposable.
+inspect a chunk or decide which chunks to send. Both versions await each read.
 
 The C</combined> producer records each part as soon as it opens. If
 opening the second fails, C<close> still has the first. Each pipe stops
@@ -518,9 +524,10 @@ batch of writes see C</batch> and L<PAGI::Response::Writer/DESCRIPTION>.
 F<examples/response/process-report.pl> makes one producer per request.
 It starts the child in C<produce> and returns
 C<< $writer->pipe_from($self) >>. Its C<next_chunk> reads the child's
-stdout without blocking. If the client leaves before EOF, C<close>
-stops the child. It awaits C<< Future::IO->waitpid($pid) >> on both
-paths. The example loads C<Future::IO::Impl::IOAsync> for that operation.
+stdout without blocking. If the client leaves before EOF, an C<on_end>
+callback asks the child to stop. Closing the pipe wakes the reader.
+The producer's C<close> awaits C<< Future::IO->waitpid($pid) >> on
+both paths. The example loads C<Future::IO::Impl::IOAsync> for that operation.
 
 =head2 Set a header from an export cursor
 
@@ -537,7 +544,7 @@ including when the count is zero.
 
         async sub produce ($self, $writer) {
             my $cursor = $self->{cursor};
-            my $count = await $writer->connection->cancel_on_end(sub { $cursor->total_count });
+            my $count = await $cursor->total_count;
             return unless $writer->is_connected;
             $writer->head->set('x-total-count', $count);
             await $writer->pipe_from($cursor);
@@ -642,8 +649,8 @@ producer's C<close>, where the writer can await it.
 
 =head1 TIMING OUT A STREAM
 
-A connection deadline can wake an idle read. It leaves required work,
-pending sends and cleanup alone. Give those operations their own deadlines.
+A connection deadline wakes a reader that listens for C<on_end>.
+Required work, pending sends and cleanup can still finish. Give those operations their own deadlines.
 
     my $timer = Future::IO->sleep(30)->on_done(sub {
         $scope->{'pagi.connection'}->abort('timed out');
@@ -664,16 +671,21 @@ UTF-8 lines. C<close($outcome)> unsubscribes. The per-request producer
 acquires the subscription before the greeting and releases it in C<close>.
 
     sub produce ($self, $writer) {
-        $self->{subscription} = $self->{feed}->subscribe;
-        return $writer->pipe_from($self->{subscription});
+        my $sub = $self->{subscription} = $self->{feed}->subscribe;
+        $self->{hook} = $writer->connection->on_end(sub { $sub->stop });
+        return $writer->pipe_from($sub);
     }
 
     async sub close ($self, $outcome) {
         return unless my $subscription = delete $self->{subscription};
+        $self->{hook}->remove;
         await $subscription->close($outcome);
     }
 
-A disconnect cancels a pending read. An issued greeting settles before
+Here C<stop> wakes this subscription's pending read with C<undef>.
+Clear its waiting state first, since the reader can resume immediately.
+If your source can wait forever, provide a wakeup or a deadline.
+C<pipe_from> never calls C<stop> on a borrowed source. An issued greeting settles before
 cleanup, including when middleware reports a failure. Other clients keep their own
 subscriptions. Give cleanup a timeout if it could hang, since the response
 waits for it to finish.
@@ -688,7 +700,8 @@ and one the client is too slow for is better skipped than queued.
 
 The request handler passes its scope and a sensor subscription to
 C<sensor_response>. The subscription's C<next> method returns a Future
-that yields the next reading, or C<undef> when the feed ends. The body
+that yields the next reading, or C<undef> when the feed ends. This
+private subscription's C<stop> wakes C<next> even while paused. The body
 checks the transport from the scope before writing each reading.
 
     use v5.40;
@@ -696,12 +709,13 @@ checks the transport from the scope before writing each reading.
     use PAGI::Response::Stream;
 
     sub sensor_response ($scope, $sensor) {
+        $scope->{'pagi.connection'}->on_end(sub { $sensor->stop });
         my $transport = $scope->{'pagi.transport'};    # absent on some servers
         return PAGI::Response::Stream->new(
             content_type => 'text/plain; charset=utf-8',
             body         => async sub ($writer) {
                 while ($writer->is_connected) {
-                    my $reading = await $writer->connection->cancel_on_end(sub { $sensor->next });
+                    my $reading = await $sensor->next;
                     last unless $writer->is_connected && defined $reading;
                     # Skip a reading while the client is behind.
                     next if $transport && $transport->buffered_amount > 32_768;
@@ -724,7 +738,7 @@ can pause and resume delivery, use this C<body> in C<sensor_response>:
         $transport->on_drain(sub { $sensor->resume });
 
         while ($writer->is_connected) {
-            my $reading = await $writer->connection->cancel_on_end(sub { $sensor->next });
+            my $reading = await $sensor->next;
             last unless $writer->is_connected && defined $reading;
             await $writer->write_text("$reading\n");
         }

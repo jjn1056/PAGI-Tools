@@ -20,15 +20,21 @@ subtest 'each subscription belongs to one endpoint visit' => sub {
     my (@reads, @log);
     local $SIG{__WARN__} = sub { push @log, @_ };
     no warnings qw(once redefine);
-    local *Bulletin::next_item = sub { push @reads, Future->new; $reads[-1] };
+    my $sleep = Future::IO->can('sleep');
+    local *Future::IO::sleep = sub {
+        return $sleep->(@_) unless $_[1] == 2;
+        push @reads, Future->new;
+        return $reads[-1];
+    };
     my $a = $client->sse('/feed');
     my $b = $client->sse('/feed');
+    is $_->receive_event->{data}, 'bulletin 1' for ($a, $b);
     is scalar @reads, 2 or return;
     $a->close;
     ok $reads[0]->is_cancelled && !$reads[1]->is_ready;
     is \@log, ["bulletin unsubscribed\n"];
-    $reads[1]->done('still here');
-    is $b->receive_event->{data}, 'still here';
+    $reads[1]->done;
+    is $b->receive_event->{data}, 'bulletin 2';
     $b->close;
     ok $reads[2]->is_cancelled;
     is \@log, [("bulletin unsubscribed\n") x 2];

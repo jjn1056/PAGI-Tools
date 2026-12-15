@@ -5,6 +5,7 @@ $SIG{ALRM} = sub { die "session test timed out\n" };
 alarm 30;
 use Future;
 use Future::AsyncAwait;
+use Future::Interest;
 use PAGI::App::Endpoint::WebSocket;
 use PAGI::Response::Text;
 use PAGI::Response::Stream;
@@ -167,21 +168,23 @@ subtest 'no session to release before accept succeeds' => sub {
     }
 };
 
-subtest 'a connect hook can interrupt authentication on disconnect' => sub {
+subtest 'a connect hook can stop waiting for shared authentication on disconnect' => sub {
     my $auth = Future->new;
     my $scope = ws_scope();
     my @codes;
     my $app = Local::Socket->new(
         connect => async sub {
             my ($ws) = @_;
-            my $admitted = await $ws->connection->cancel_on_end(sub { $auth });
+            my $interest = Future::Interest->new(until => $ws->connection->end_future);
+            my $admitted = await $interest->observe($auth);
             await $ws->accept if $admitted && !$ws->is_closed;
         },
         disconnect => async sub { push @codes, $_[1] },
     )->to_app;
     my $call = $app->($scope, $unused, $unused);
     $scope->{'pagi.connection'}->_mark_disconnected('read_error');
-    ok $auth->is_cancelled;
+    ok !$auth->is_ready, "upstream work remains owned";
+    $auth->done("late");
     ok $call->is_done;
     is \@codes, [];
 };

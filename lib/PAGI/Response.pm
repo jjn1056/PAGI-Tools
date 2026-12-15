@@ -531,7 +531,7 @@ A cache hit handled by the parent can still take the empty-body path.
 
         return async sub ($send) {
             my $conn = $scope->{'pagi.connection'};
-            my $version = await $conn->cancel_on_end(sub { $self->report_version($scope) });
+            my $version = await $self->report_version($scope);
             return unless $conn->is_connected;
             $head->set('x-report-version', $version);
             await $sender->($send);

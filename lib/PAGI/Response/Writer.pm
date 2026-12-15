@@ -68,9 +68,7 @@ sub write_item {
 async sub pipe_from {
     my ($self, $source) = @_;
     while ($self->is_connected) {
-        my $chunk = await $self->connection->cancel_on_end(sub {
-            $source->next_chunk
-        });
+        my $chunk = await $source->next_chunk;
         last unless $self->is_connected && defined $chunk;
         await $self->write($chunk) if length $chunk;
     }
@@ -206,13 +204,13 @@ item as it is.
 =head2 is_connected
 
     while ($writer->is_connected) {
-        my $bytes = await $writer->connection->cancel_on_end(sub { $source->next_chunk });
+        my $bytes = await $source->next_chunk;
         last unless $writer->is_connected && defined $bytes;
         await $writer->write($bytes);
     }
 
 A shortcut for C<< $writer->connection->is_connected >>. This example
-assumes the source returns a Future. Wrap only an owned, disposable read.
+assumes the source returns a Future.
 Await required work directly with its own timeout.
 
 =head2 pipe_from
@@ -220,10 +218,11 @@ Await required work directly with its own timeout.
     await $writer->pipe_from($source);
 
 Borrow a byte source. C<next_chunk> returns a Future that gives bytes.
-Only a pending read is cancelled on disconnect. Wait for each write before
+After disconnect the writer awaits a pending read, discards its bytes and
+stops pulling. It never calls C<stop> on the source. The owner of a private
+subscription can register a wakeup with C<on_end>. Wait for each write before
 pulling again. Empty chunks are skipped and C<"0"> is sent. Read and send
-errors propagate. Use an explicit loop for a shared or mandatory read or
-an item needing acknowledgement.
+errors propagate. Use an explicit loop for an item needing acknowledgement.
 
 C<undef> means EOF. The stream remains open for more writes or trailers.
 The producer owns the source and releases it on every exit. Piping twice

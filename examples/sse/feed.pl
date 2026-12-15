@@ -29,7 +29,7 @@ package ReportFeed {
 # browser can send back as Last-Event-ID.
 async sub manual ($sse, $feed, $json) {
     while ($sse->is_started) {
-        my $item = await $sse->connection->cancel_on_end(sub { $feed->next_item });
+        my $item = await $feed->next_item;
         last unless $sse->is_started && defined $item;
         if ($json) {
             await $sse->send_json($item);

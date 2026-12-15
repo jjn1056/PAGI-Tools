@@ -33,7 +33,8 @@ package People {
 
     async sub next_item ($self) {
         my $person = shift @{ $self->{rows} };    # undef at the end
-        # The cursor adapter already guards this read against disconnect.
+        # A finite cursor read may finish after disconnect. The adapter
+        # discards the row and awaits close without pulling another row.
         await Future::IO->sleep(0.5);
         return $person;                           # one line of JSON
     }

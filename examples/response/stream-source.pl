@@ -57,7 +57,15 @@ package Feed::Subscription {
         return $self->{waiting} = Future->new;
     }
 
+    # Clear state first. Completing the wait can resume close immediately.
+    sub stop ($self) {
+        $self->{stopped} = 1;
+        my $waiting = delete $self->{waiting} or return;
+        $waiting->done(undef);
+    }
+
     sub deliver ($self, $message) {
+        return if $self->{stopped};
         my $waiting = delete $self->{waiting};
         return $waiting->done($message) if $waiting && !$waiting->is_ready;
         push @{ $self->{queue} }, $message;
@@ -74,15 +82,18 @@ package Feed::Follower {
     }
 
     async sub produce ($self, $writer) {
+        my $sub = $self->{subscription};
+        $self->{hook} = $writer->connection->on_end(sub { $sub->stop });
         await $writer->write("Following the feed; publish with /publish?your-message\n");
         while ($writer->is_connected) {
-            my $message = await $writer->connection->cancel_on_end(sub { $self->{subscription}->next });
+            my $message = await $sub->next;
             last unless $writer->is_connected && defined $message;
             await $writer->write_text("$message\n");
         }
     }
 
     async sub close ($self, $outcome) {
+        $self->{hook}->remove if $self->{hook};
         $self->{feed}->unsubscribe($self->{subscription});
         warn "feed ended: $outcome\n";
     }
@@ -111,7 +122,7 @@ my $app = async sub ($scope, $receive, $send) {
 
     if ($path eq '/feed-10s') {
         # To give up on a stream, end the connection: the source's wait is
-        # cancelled and it is closed, as when the client leaves.
+        # woken and it is closed, as when the client leaves.
         my $timer = Future::IO->sleep(10)->on_done(sub {
             $scope->{'pagi.connection'}->abort('ten seconds are up');
         });

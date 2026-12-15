@@ -344,7 +344,7 @@ C<undef>. Use C<each_json> when the application needs to distinguish them.
 
 The loop awaits the current callback even if the peer leaves. It checks
 the connection before dispatching the next message. Bound long waits in
-your handler or let the connection cancel the work that can be dropped.
+your handler or arrange a wakeup for a private reader.
 See L</Stop waiting for application work when the peer leaves>.
 
 Give C<each_message> a callback that
@@ -381,8 +381,10 @@ update. Without a transport the count is unknown, so this example just
 awaits each send.
 
     my $transport = $ws->transport;
+    # This private sensor subscription wakes a pending read on stop.
+    $ws->connection->on_end(sub { $sensor->stop });
     while ($ws->is_connected) {
-        my $reading = await $ws->connection->cancel_on_end(sub { $sensor->next });
+        my $reading = await $sensor->next;
         last unless $ws->is_connected && defined $reading;
         next if $transport && $transport->buffered_amount > 32_768;
         await $ws->send_json($reading);
@@ -397,12 +399,14 @@ register these before the loop and omit the line that skips readings.
 
 =head2 Stop waiting for application work when the peer leaves
 
-A product lookup is useful only to the tab that requested it. Ask the
-connection to cancel that wait on disconnect. Whether cancellation stops
-the underlying query depends on the lookup Future.
+Here the catalog owns the lookup and observes any failure even if all
+its customers leave. Each handler can stop waiting independently.
 
+    use Future::Interest;
+
+    my $interest = Future::Interest->new(until => $ws->connection->end_future);
     await $ws->each_text(async sub ($sku) {
-        my $product = await $ws->connection->cancel_on_end(sub { $catalog->lookup($sku) });
+        my $product = await $interest->observe($catalog->lookup($sku));
         return unless $ws->is_connected;
         await $ws->send_json($product);
     });
@@ -422,28 +426,26 @@ hook for applications using endpoint classes.
 =head2 Stop a feed with a text command
 
 In F<examples/websocket/feed.pl> one reader waits for C<bye> for the
-whole session. Register its Future once with L<Future::Selector>.
-Register each new feed pull separately with C<f>. A tick leaves the
-command pending, even when middleware already has the frame.
+whole session. The reader and the connection can each wake the timer.
+The feed uses L<PAGI::Utils/elapsed> for each private interval.
 
     my $command = wait_for_bye($ws);
-    $selector->add(data => 'command', f => $command);
+    my $stop = Future->new;
+    my $wake = sub { $stop->done unless $stop->is_ready };
+    $command->on_ready($wake);
+    my $hook = $ws->connection->on_end($wake);
+
     while ($ws->is_connected && !$command->is_ready) {
-        $tick = $ws->connection->cancel_on_end(sub { $feed->next_item });
-        $selector->add(data => 'tick', f => $tick);
-        my %ready = await $selector->select;
-        last if $command->is_ready || !$ws->is_connected;
-        my $item = $ready{tick}->get;
-        last unless defined $item;
+        my $item = await $feed->next_item($stop);
+        last if !$ws->is_connected || $command->is_ready || !defined $item;
         await $ws->send_json($item);
     }
-    $command->get if $command->is_ready;
+    $hook->remove;
+    await $command;
 
-The command takes priority when both results are ready. If it arrives
-during a send, C<get> propagates a receive failure after the send settles.
-The loop's C<on_ready> callback cancels leftover waits before local Close.
-The handler awaits unsubscribe on success and failure. An ordinary echo
-needs just one receive loop.
+This shows the normal path for a feed that runs until stopped. The full
+example also handles output failure, joins the receive even when middleware
+is still processing C<bye> and awaits unsubscribe before returning.
 
 =head2 One reader, several senders
 

@@ -26,8 +26,17 @@ with Ctrl-C before changing apps. Each table links to the file to run.
 | A two-way session | [WebSocket feed](websocket/feed.pl) | The session handler |
 
 A producer, its optional `close`, and each `next_chunk` or `next_item` return a
-Future. Use `async sub` or return a Future directly. A client leaving can
-interrupt the next read. Await each send and cleanup outside that wait.
+Future. Use `async sub` or return a Future directly. If a read can wait
+forever, arrange for the owner to wake it when the client leaves. Await
+each send and cleanup outside that wait.
+
+## Try it in a browser
+
+Run `run_example report-room/app.pl` and open [Report room](http://127.0.0.1:5000/).
+This [SQLite example](report-room/README.md) needs DBI and DBD::SQLite. Close
+one or both SSE streams while the batch is running. Rejoin to see whether it
+committed or rolled back. One viewer has a two-second deadline so you can
+compare withdrawal with an empty search result.
 
 ## 1. Raw PAGI
 
