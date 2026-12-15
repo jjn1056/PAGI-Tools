@@ -153,9 +153,12 @@ chmod 0600, "$root/index.html" or die $!;
 write_file("$root/site.css", 'updated');
 is $client->get('/assets/site.css')->content, 'updated';
 
-local $ENV{PAGI_HOME};
-my $example = do './examples/app/static-files.pl' or die $@ || $!;
-my $demo = PAGI::Test::Client->new(app => $example);
-like $demo->get('/assets/')->content, qr/site\.css/;
-is $demo->get('/assets/site.css')->header('content-type'), 'text/css';
+SKIP: {
+    skip 'static files example uses Perl 5.40', 2 if $] < 5.040;
+    local $ENV{PAGI_HOME};
+    my $example = do './examples/app/static-files.pl' or die $@ || $!;
+    my $demo = PAGI::Test::Client->new(app => $example);
+    like $demo->get('/assets/')->content, qr/site\.css/;
+    is $demo->get('/assets/site.css')->header('content-type'), 'text/css';
+}
 done_testing;
