@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use Future;
 use Future::AsyncAwait;
+use PAGI::Utils qw(elapsed);
 use Future::IO;
 use PAGI::Test::Client;
 use Test::Lib;
@@ -55,7 +56,7 @@ subtest 'warning starts on discard three and does not repeat' => sub {
     $conn->_discarded_send for 1 .. 2;
     is \@warnings, [];
     $conn->_discarded_send;
-    is \@warnings, ["The application keeps sending after the scope ended. Check is_connected before sending again. Use cancel_on_end for the next read or timer.\n"];
+    is \@warnings, ["The application keeps sending after the scope ended. Check is_connected before sending again. Use on_end to wake a private subscription.\n"];
     $conn->_discarded_send;
     is scalar @warnings, 1;
 };
@@ -76,7 +77,7 @@ subtest 'a stream that keeps sending after the client left is warned about, once
         $stream->close;
     };
     is scalar @$warnings, 1, 'one warning';
-    like $warnings->[0], qr/keeps sending after the scope ended.*is_connected.*cancel_on_end/s, 'naming the fix';
+    like $warnings->[0], qr/keeps sending after the scope ended.*is_connected.*on_end/s, 'naming the fix';
 };
 
 subtest 'a guarded timer is not warned about' => sub {
@@ -84,8 +85,9 @@ subtest 'a guarded timer is not warned about' => sub {
         my ($scope, $receive, $send) = @_;
         await $send->({ type => 'http.response.start', status => 200, headers => [] });
         my $conn = $scope->{'pagi.connection'};
+        my $end = $conn->end_future;
         for my $n (1 .. 50) {
-            await $conn->cancel_on_end(sub { Future::IO->sleep(0.001) });
+            last unless await elapsed(sub { Future::IO->sleep(0.001) }, until => $end);
             last unless $conn->is_connected;
             await $send->({ type => 'http.response.body', body => "x\n", more => 1 });
         }

@@ -1652,10 +1652,10 @@ ends is under L</SEMANTICS>.
 
 Once the client leaves, the test client's bare send discards output
 and succeeds on a later turn. The third discarded send warns once per
-scope. Check C<is_connected> before sending again. Use C<cancel_on_end>
-for the next read or timer on HTTP, SSE and WebSocket connections.
+scope. Check C<is_connected> before sending again. Use C<on_end>
+to wake a private subscription.
 Await sends and cleanup separately. Middleware can still return a failure
-after disconnect. See L<PAGI::Test::ConnectionState/cancel_on_end>.
+after disconnect. See L<PAGI::Test::ConnectionState/on_end>.
 
 =head1 SEMANTICS
 
