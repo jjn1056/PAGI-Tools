@@ -133,7 +133,7 @@ package Feed::Producer {
 
     sub produce ($self, $writer) {
         my $source = $self->{subscription} = $self->{feed}->subscribe;
-        $self->{hook} = $writer->connection->on_end(sub { $source->stop });
+        $self->{registration} = $writer->connection->on_end(sub { $source->stop });
         return $self->manual($writer, $source) if $self->{manual};
         return $writer->pipe_from($source);
     }
@@ -149,7 +149,7 @@ package Feed::Producer {
 
     async sub close ($self, $outcome) {
         return unless my $subscription = delete $self->{subscription};
-        $self->{hook}->remove;
+        $self->{registration}->remove;
         await $subscription->close($outcome);
     }
 }

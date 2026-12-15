@@ -433,14 +433,14 @@ The feed uses L<PAGI::Utils/elapsed> for each private interval.
     my $stop = Future->new;
     my $wake = sub { $stop->done unless $stop->is_ready };
     $command->on_ready($wake);
-    my $hook = $ws->connection->on_end($wake);
+    my $registration = $ws->connection->on_end($wake);
 
     while ($ws->is_connected && !$command->is_ready) {
         my $item = await $feed->next_item($stop);
         last if !$ws->is_connected || $command->is_ready || !defined $item;
         await $ws->send_json($item);
     }
-    $hook->remove;
+    $registration->remove;
     await $command;
 
 This shows the normal path for a feed that runs until stopped. The full

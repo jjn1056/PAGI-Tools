@@ -46,7 +46,7 @@ choose the frame type explicitly. Endpoint handlers finish before
 
 The test client provides the WWW 0.7 connection on HTTP, streaming HTTP,
 SSE and WebSocket requests. Register a wakeup for your own subscription
-with `on_end`. Use `$hook->remove` to retire a registration early.
+with `on_end`. Use `$registration->remove` to retire a registration early.
 Writer, SSE and NDJSON await in-flight source reads. A reader that can
 wait indefinitely needs a wakeup or a deadline. Check `is_connected` before sending again. The client warns once
 per scope on the third discarded send. Await the complete send even if

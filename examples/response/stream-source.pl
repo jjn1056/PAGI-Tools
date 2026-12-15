@@ -83,7 +83,7 @@ package Feed::Follower {
 
     async sub produce ($self, $writer) {
         my $sub = $self->{subscription};
-        $self->{hook} = $writer->connection->on_end(sub { $sub->stop });
+        $self->{registration} = $writer->connection->on_end(sub { $sub->stop });
         await $writer->write("Following the feed; publish with /publish?your-message\n");
         while ($writer->is_connected) {
             my $message = await $sub->next;
@@ -93,7 +93,7 @@ package Feed::Follower {
     }
 
     async sub close ($self, $outcome) {
-        $self->{hook}->remove if $self->{hook};
+        $self->{registration}->remove if $self->{registration};
         $self->{feed}->unsubscribe($self->{subscription});
         warn "feed ended: $outcome\n";
     }

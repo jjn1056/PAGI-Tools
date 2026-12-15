@@ -35,7 +35,7 @@ async sub ($scope, $receive, $send) {
     my $stop = Future->new;
     my $wake = sub { $stop->done unless $stop->is_ready };
     $command->on_ready($wake);
-    my $hook = $ws->connection->on_end($wake);
+    my $registration = $ws->connection->on_end($wake);
     my $ok = eval {
         while ($ws->is_connected && !$command->is_ready) {
             my $item = await $feed->next_item($stop);
@@ -45,7 +45,7 @@ async sub ($scope, $receive, $send) {
         1;
     };
     my $error = $@;
-    $hook->remove;
+    $registration->remove;
     # An output failure can leave a server read waiting for the next command.
     $ws->connection->abort('feed failed') if !$ok && $ws->is_connected && !$command->is_ready;
     my $joined = eval {

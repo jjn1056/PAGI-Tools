@@ -35,7 +35,7 @@ package ProcessReport {
         close $write;
         $self->{pid} = $pid;
         $self->{stdout} = $read;
-        $self->{hook} = $writer->connection->on_end(sub { $self->stop });
+        $self->{registration} = $writer->connection->on_end(sub { $self->stop });
         return $writer->pipe_from($self);
     }
 
@@ -56,7 +56,7 @@ package ProcessReport {
 
     async sub close ($self, $outcome) {
         return unless my $pid = $self->{pid};
-        $self->{hook}->remove;
+        $self->{registration}->remove;
         $self->stop;
         my $status = await Future::IO->waitpid($pid);
         my $stdout = delete $self->{stdout};

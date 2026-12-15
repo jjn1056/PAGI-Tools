@@ -300,7 +300,7 @@ after a disconnect, a send failure, or the final item.
     await $sse->start;
     return unless $sse->is_started;
     my $sub = $feed->subscribe;
-    my $hook = $sse->connection->on_end(sub { $sub->stop });
+    my $registration = $sse->connection->on_end(sub { $sub->stop });
     my $ok = eval {
         await $sse->pipe_from($sub);
         await $sse->send_event(event => 'done', data => 'complete') if $sse->is_started;
@@ -308,7 +308,7 @@ after a disconnect, a send failure, or the final item.
         1;
     };
     my $error = $@;
-    $hook->remove;
+    $registration->remove;
     my $released = eval { await $sub->unsubscribe; 1 };
     my $cleanup_error = $@;
     if (!$ok) {

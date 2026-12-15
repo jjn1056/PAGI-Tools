@@ -121,7 +121,7 @@ wakes a pending C<next> with C<undef>.
 
         async sub produce ($self, $writer) {
             my $sub = $self->{subscription};
-            $self->{hook} = $writer->connection->on_end(sub { $sub->stop });
+            $self->{registration} = $writer->connection->on_end(sub { $sub->stop });
             while ($writer->is_connected) {
                 my $message = await $sub->next;
                 last unless $writer->is_connected && defined $message;
@@ -130,7 +130,7 @@ wakes a pending C<next> with C<undef>.
         }
 
         async sub close ($self, $outcome) {
-            $self->{hook}->remove if $self->{hook};
+            $self->{registration}->remove if $self->{registration};
             $self->{feed}->unsubscribe($self->{subscription});
         }
     }
@@ -672,13 +672,13 @@ acquires the subscription before the greeting and releases it in C<close>.
 
     sub produce ($self, $writer) {
         my $sub = $self->{subscription} = $self->{feed}->subscribe;
-        $self->{hook} = $writer->connection->on_end(sub { $sub->stop });
+        $self->{registration} = $writer->connection->on_end(sub { $sub->stop });
         return $writer->pipe_from($sub);
     }
 
     async sub close ($self, $outcome) {
         return unless my $subscription = delete $self->{subscription};
-        $self->{hook}->remove;
+        $self->{registration}->remove;
         await $subscription->close($outcome);
     }
 
