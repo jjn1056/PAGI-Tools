@@ -7,10 +7,11 @@ use Encode ();
 use Exporter 'import';
 use File::Basename ();
 use File::Spec ();
+use Future::AsyncAwait;
 use overload ();
 use Scalar::Util ();
 
-our @EXPORT_OK = qw(app_home);
+our @EXPORT_OK = qw(app_home elapsed);
 
 # The classes that call these on your behalf, so a croak names your line,
 # not theirs: Carp skips the frames of a package this trusts. Carp's trust
@@ -50,6 +51,27 @@ sub _read_handle_bytes {
     seek($fh, $pos, 0) or die "restore request body position: $!";
     die "read request body: $error" if defined $error;
     return $bytes;
+}
+
+# The timer factory must create a private, disposable timer.
+async sub elapsed {
+    my ($factory, %args) = @_;
+    my $end = $args{until};
+    if ($end->is_ready) {
+        $end->get;
+        return 0;
+    }
+    require Future::Interest;
+    my $timer = $factory->();
+    my $interest = Future::Interest->new(until => $end);
+    my $wait = $interest->observe($timer);
+    $wait->on_ready(sub {
+        return if $timer->is_ready;
+        # A broken cancellation hook must not strand the awaiting caller.
+        eval { $timer->cancel; 1 } or warn "Timer cancellation failed: $@";
+    });
+    await $wait;
+    return !$interest->was_withdrawn($wait);
 }
 
 sub app_home {
@@ -139,8 +161,8 @@ PAGI::Utils - Small functions the rest of PAGI::Tools shares
 
 =head1 DESCRIPTION
 
-Call these functions by their full names. You can also import C<app_home>
-by name.
+Call these functions by their full names. You can also import
+C<app_home> and C<elapsed> by name.
 
 =head1 FUNCTIONS
 
@@ -157,6 +179,25 @@ precedence. Otherwise C<app_home(__FILE__)> uses the directory containing
 the file you pass, and C<app_home()> uses the current working directory.
 Call it when your app loads so relative paths resolve against the working
 directory at startup. The directory need not exist yet.
+
+=head2 elapsed
+
+    use PAGI::Utils qw(elapsed);
+    use Future::IO;
+
+    my $end = $conn->end_future;
+    my $elapsed = await elapsed(sub { Future::IO->sleep(30) }, until => $end);
+
+Reuse the same end signal throughout a loop. If waiting out a short
+interval is acceptable, just await the sleep and check the connection
+before sending again.
+
+Returns a Future for true when the interval expires while the signal is
+pending, false when the signal ends the wait. A ready signal skips the
+factory. A failed timer or signal fails the wait. Ending the wait cancels
+a pending timer. An exception from a timer cancellation hook warns and
+the wait still settles. The factory must create a fresh, private timer. Never
+pass a shared Future, a transaction or a middleware operation here.
 
 =head2 to_app
 
