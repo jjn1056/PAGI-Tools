@@ -2,8 +2,9 @@
 
 Unreleased
 
-  - WWW 0.7 on_end registrations can be removed. Streaming helpers
-    await borrowed reads through disconnect. Owners wake idle readers.
+  - The WWW 0.7 test connection returns removable registrations from
+    on_complete, on_disconnect and on_end. Streaming helpers await borrowed
+    reads through disconnect. Owners wake idle readers.
   - Experimental Future::Interest lets one viewer withdraw from shared
     work. was_withdrawn distinguishes that from an empty result.
     PAGI::Utils exports elapsed on request for private timers.

@@ -45,8 +45,12 @@ choose the frame type explicitly. Endpoint handlers finish before
 ## Testing disconnects since 0.002002
 
 The test client provides the WWW 0.7 connection on HTTP, streaming HTTP,
-SSE and WebSocket requests. Register a wakeup for your own subscription
-with `on_end`. Use `$registration->remove` to retire a registration early.
+SSE and WebSocket requests. `on_disconnect`, `on_complete` and `on_end`
+each return a registration. Ignore the result or call `$registration->remove`
+to withdraw just that callback. When using a transport with watermark
+callbacks, call `on_high_water` and `on_drain` separately. Each returns
+its own registration, so chaining the calls no longer works.
+
 Writer, SSE and NDJSON await in-flight source reads. A reader that can
 wait indefinitely needs a wakeup or a deadline. Check `is_connected` before sending again. The client warns once
 per scope on the third discarded send. Await the complete send even if

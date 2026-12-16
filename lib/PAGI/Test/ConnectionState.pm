@@ -19,8 +19,8 @@ before notification delivery. HTTP and SSE have no Close metadata.
 Client send calls defer terminal callbacks and Future resolution until the
 client's next scheduling boundary. The streaming clients expose C<pump> for
 tests that drive external Futures without finishing their application.
-Standalone state transitions deliver immediately. Late callbacks always run
-immediately; each Future observer is cancellation-isolated.
+Standalone state transitions deliver immediately. A late callback runs
+immediately if its outcome matches. Each Future observer is cancellation-isolated.
 
 =cut
 
@@ -56,9 +56,9 @@ sub new {
         _reason             => undef,
         _detail             => undef,
         _on_abort           => $args{on_abort},
-        _disc_cbs           => [],
-        _end_callbacks      => {},
-        _comp_cbs           => [],
+        on_disconnect => {},
+        on_complete   => {},
+        on_end        => {},
     }, $class;
 }
 
@@ -132,14 +132,26 @@ The peer's WebSocket Close metadata, undefined until observed. An empty peer
 Close is 1005 with undefined reason; an abnormal accepted WebSocket end
 without a peer Close is 1006 with undefined reason.
 
-=head2 on_end
+=head2 Callback registrations
+
+C<on_disconnect>, C<on_complete> and C<on_end> return a registration.
+Ignore it to keep the callback active. To withdraw a callback early,
+keep the registration and call C<remove>.
 
     my $registration = $conn->on_end(sub { $subscription->stop });
     $registration->remove;   # when retiring this subscription early
 
-Ignoring the handle keeps the callback active. Repeated C<remove> calls
-are safe. Removal releases the callback if it has not begun, including
-during deferred delivery. Late registrations run immediately.
+Removal is synchronous and safe to repeat, even while delivery is queued.
+After the scope ends, a matching callback runs immediately and any
+new registration is inert.
+
+=head2 on_complete
+
+    $conn->on_complete(sub { record_completion() });
+
+Runs once with no arguments on clean completion only.
+
+=head2 on_end
 
     $conn->on_end(sub { my ($reason, $detail) = @_; ... });
 
@@ -206,17 +218,21 @@ sub _notify_observers {
     }
 }
 
-sub on_end {
-    my ($self, $cb) = @_;
-    my $handle = bless {}, __PACKAGE__ . '::_Registration';
+sub on_end { $_[0]->_register(on_end => $_[1]) }
+
+sub _outcome { $_[0]{_completed} ? 'on_complete' : 'on_disconnect' }
+
+sub _register {
+    my ($self, $event, $cb) = @_;
+    my $registration = bless {}, __PACKAGE__ . '::_Registration';
     if ($self->{_connected}) {
-        my $id = $handle->{id} = ++$self->{_serial};
-        $self->{_end_callbacks}{$id} = $cb;
-        weaken($handle->{callbacks} = $self->{_end_callbacks});
-    } else {
-        $self->_fire_end($cb);
+        my $id = $registration->{id} = ++$self->{_serial};
+        $self->{$event}{$id} = $cb;
+        weaken($registration->{callbacks} = $self->{$event});
+    } elsif ($event eq 'on_end' || $event eq $self->_outcome) {
+        $self->_invoke($event, $cb);
     }
-    return $handle;
+    return $registration;
 }
 
 sub PAGI::Test::ConnectionState::_Registration::remove {
@@ -226,19 +242,23 @@ sub PAGI::Test::ConnectionState::_Registration::remove {
     return;
 }
 
-sub _notify_end {
+sub _notify_callbacks {
     my ($self) = @_;
-    my $callbacks = $self->{_end_callbacks};
-    for my $id (sort { $a <=> $b } keys %$callbacks) {
-        # An earlier callback may have retired this registration.
-        my $cb = delete $callbacks->{$id} or next;
-        $self->_fire_end($cb);
+    for my $event ($self->_outcome, 'on_end') {
+        my $callbacks = $self->{$event};
+        for my $id (sort { $a <=> $b } keys %$callbacks) {
+            # A previous callback may have removed this one.
+            my $cb = delete $callbacks->{$id} or next;
+            $self->_invoke($event, $cb);
+        }
     }
+    delete @$self{qw(on_complete on_disconnect on_end)};
 }
 
-sub _fire_end {
-    my ($self, $cb) = @_;
-    _fire($cb, $self->{_reason}, $self->{_detail});
+sub _invoke {
+    my ($self, $event, $cb) = @_;
+    my @args = $event eq 'on_complete' ? () : @{$self}{qw(_reason _detail)};
+    _fire($cb, @args);
 }
 
 # Test-client scheduling: facts change immediately; client boundaries drain
@@ -248,19 +268,15 @@ sub _deliver_notifications {
     return if $self->{_defer_notifications};
     return unless delete $self->{_notifications_pending};
 
-    my @disc = @{delete $self->{_disc_cbs} || []};
-    my @comp = @{delete $self->{_comp_cbs} || []};
-    $self->_notify_observers('disconnect_future') unless $self->{_completed};
-    $self->_notify_observers('end_future') unless $self->{_completed};
-    if ($self->{_completed}) { _fire($_) for @comp; }
-    else { _fire($_, $self->{_reason}, $self->{_detail}) for @disc; }
-    $self->_notify_end;
+    unless ($self->{_completed}) {
+        $self->_notify_observers('disconnect_future');
+        $self->_notify_observers('end_future');
+    }
+    $self->_notify_callbacks;
     $self->_notify_observers('end_future') if $self->{_completed};
     return;
 }
 
-# Late registration fires immediately for the terminal state that occurred —
-# distinguished by _completed (clean) vs a set _reason (abnormal), like production.
 # Invoke a callback the way production does: isolate failures so one bad
 # callback does not prevent the others from running.
 sub _fire {
@@ -283,25 +299,9 @@ L<PAGI::Spec::Www/"Connection Object Interface">.
 
 =cut
 
-sub on_disconnect {
-    my ($self, $cb) = @_;
-    if (!$self->{_connected}) {                       # terminal: never store, fire only if abnormal
-        _fire($cb, $self->{_reason}, $self->{_detail}) unless $self->{_completed};
-        return;
-    }
-    push @{$self->{_disc_cbs}}, $cb;                   # still in flight: register
-    return;
-}
+sub on_disconnect { $_[0]->_register(on_disconnect => $_[1]) }
 
-sub on_complete {
-    my ($self, $cb) = @_;
-    if (!$self->{_connected}) {                       # terminal: never store, fire only if clean
-        _fire($cb) if $self->{_completed};
-        return;
-    }
-    push @{$self->{_comp_cbs}}, $cb;
-    return;
-}
+sub on_complete { $_[0]->_register(on_complete => $_[1]) }
 
 # Server-internal (the test client, acting as server, calls these).
 sub _mark_response_started { $_[0]->{_response_started} = 1; return }

@@ -745,8 +745,10 @@ can pause and resume delivery, use this C<body> in C<sensor_response>:
     },
 
 The server pauses the subscription when backpressure engages and resumes
-it when the buffer drains below the low watermark. See
-L<PAGI::Spec::Www/Transport Flow Control>.
+it when the buffer drains below the low watermark. Here the sensor lasts
+for the whole stream, so you can ignore both registrations. If you switch
+sources, save each return value and call C<remove> on both before releasing
+the old source. See L<PAGI::Spec::Www/Backpressure callbacks>.
 
 =head1 SUBCLASSING
 

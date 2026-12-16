@@ -318,7 +318,8 @@ writes and cleanup directly.
 
 PAGI-Tools targets
 [PAGI::Spec::Www](https://metacpan.org/pod/PAGI%3A%3ASpec%3A%3AWww) **0.7**.
-The server supplies removable `on_end` registrations on HTTP, WebSocket and SSE connections
+The server supplies removable `on_disconnect`, `on_complete` and `on_end`
+registrations on HTTP, WebSocket and SSE connections
 and processes each scope's sends in call order. [PAGI::Server](https://metacpan.org/pod/PAGI%3A%3AServer), the
 reference implementation, reports `$scope->{pagi}{spec_version}` as `0.7`. Tools
 checks no versions: until 1.0, use the newest of each.

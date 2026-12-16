@@ -397,6 +397,11 @@ register these before the loop and omit the line that skips readings.
     $transport->on_high_water(sub { $sensor->pause });
     $transport->on_drain(sub { $sensor->resume });
 
+Here one subscription lasts for the whole socket. If the dashboard can
+switch sensors, save the registrations from all three calls and call
+C<remove> on each before releasing the old subscription. See
+L<PAGI::Spec::Www/Removing a callback>.
+
 =head2 Stop waiting for application work when the peer leaves
 
 Here the catalog owns the lookup and observes any failure even if all
