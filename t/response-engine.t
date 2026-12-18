@@ -262,17 +262,25 @@ subtest 'a synchronous start can defer its parent sender until metadata arrives'
         subtest "a buffered response waits for a delayed start on disconnect (failure=$failed)" => sub {
             my $conn = PAGI::Test::ConnectionState->new;
             my $start = Future->new;
+            my $body = Future->new;
             my @events;
             my $call = PAGI::Response->new(content => 'abc')->call(
                 { type => 'http', method => 'GET', 'pagi.connection' => $conn },
                 sub { die 'unexpected receive' },
-                sub { push @events, $_[0]{type}; @events == 1 ? $start : Future->done });
+                sub { push @events, $_[0]{type}; @events == 1 ? $start : $body });
             $conn->_mark_disconnected('client_closed');
             ok !$call->is_ready && !$start->is_ready;
             $failed ? $start->fail("start failed\n") : $start->done;
-            if ($failed) { is scalar $call->failure, "start failed\n" }
-            else { ok $call->is_done }
-            is \@events, ['http.response.start'], 'no fresh body after the start';
+            if ($failed) {
+                is scalar $call->failure, "start failed\n";
+                is \@events, ['http.response.start'], 'failed start prevents a body';
+            } else {
+                is \@events, [qw(http.response.start http.response.body)], 'requested body reached sender';
+                ok !$call->is_ready;
+                my @failure = ("gone\n", 'pagi.disconnected', 'client_closed', 'reply');
+                $body->fail(@failure);
+                is [$call->failure], \@failure, 'body failure propagated';
+            }
         };
     }
 }

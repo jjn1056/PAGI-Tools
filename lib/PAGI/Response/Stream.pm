@@ -162,8 +162,8 @@ To interrupt a longer pause, use L<PAGI::Utils/elapsed> with one end
 signal outside the loop.
 Await required work directly and give it a timeout. A pending write
 still belongs to the producer after disconnect. Its middleware can fail
-even after the client received the chunk. A fresh write on a known
-disconnect stops production without issuing a new send.
+even after the client received the chunk. A fresh send after an
+abnormal end fails with C<pagi.disconnected>.
 
 F<examples/response/stream.pl> serves each of these: lines as they're made,
 a file relayed with its digest and length as trailers, NDJSON, and a feed
@@ -214,7 +214,9 @@ it once per stream, even if the
 client disconnected before C<produce> could start. C<$outcome> is
 C<finished>, C<disconnected>, or C<failed> (see L</HOW A STREAM ENDS>).
 Return a Future even for immediate cleanup. An C<async sub close> does this for you.
-A cleanup error produces a warning and preserves the original failure.
+A cleanup error fails the application after success or disconnect. If
+production failed independently, the writer warns about cleanup and
+preserves the original error.
 The producer owns the sources it pipes. Release each acquired source
 once even when an earlier release fails. Tolerate a call before acquisition.
 For cancellation of the request Future itself, see L</TIMING OUT A STREAM>.
@@ -312,8 +314,8 @@ it returns runs the body with a new writer, then sends the end. The start
 goes with the first write, or with the end. If the client has already left,
 the writer skips C<produce> and runs cleanup with C<disconnected>. The
 client receives nothing. No fallback start or empty body goes through middleware
-after a read that finishes too late. Once the start has been issued, the writer
-awaits it and skips the data event if the client has gone. If a send or
+after a read that finishes too late. The first write awaits the start and
+then the data send. A failure of either reaches the producer. If a send or
 the producer fails, the writer awaits the producer's optional close before
 C<call> returns or dies. Explicitly cancelling C<call>'s Future can interrupt
 cleanup. See
@@ -406,12 +408,13 @@ The writer sets C<outcome> before calling the producer's C<close>.
     How it ended                        outcome       call
     ----------------------------------  ------------  ------------------------------
     the body returned                   finished      returns after the last send
-    the client left                     disconnected  returns after outstanding sends settle
-    the body or a send failed           failed        dies with the error
+    producer stopped on disconnect      disconnected  returns after cleanup
+    a send failed on disconnect         disconnected  propagates pagi.disconnected
+    independent producer or send error  failed        dies with the error
 
-After a client leaves, nothing more is sent: no end, and no trailers. A
-body that returned is still C<disconnected> when the client leaves while the
-end is being sent: a failure still wins over disconnect, including a late audit failure.
+The writer skips automatic final events once it knows the scope ended.
+It awaits a send already underway. Middleware can still report an
+independent failure, such as an audit error, after the client leaves.
 
 =head1 UTF-8
 

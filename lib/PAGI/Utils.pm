@@ -21,6 +21,14 @@ our @EXPORT_OK = qw(app_home elapsed);
 our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI::Response::Redirect
     PAGI::Middleware PAGI::App::URLMap);
 
+sub _interrupted {
+    my ($error, $reason) = @_;
+    return unless defined $reason && Scalar::Util::blessed($error)
+        && $error->isa('Future::Exception') && ($error->category // '') eq 'pagi.disconnected';
+    my ($cause) = $error->details;
+    return defined $cause && $cause eq $reason;
+}
+
 sub _decode_url_component {
     my ($bytes, $mode) = @_;
     $bytes //= '';

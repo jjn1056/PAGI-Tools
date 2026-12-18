@@ -4,7 +4,7 @@ use v5.24;
 use warnings;
 use Encode ();
 use Future::AsyncAwait;
-use Scalar::Util ();
+use PAGI::Utils ();
 
 # Built by PAGI::Response::Stream for one request, and given to its body.
 sub new {
@@ -23,19 +23,18 @@ async sub run_body {
         1;
     };
     my $error = $@;
-    # Only the exact interruption raised by this writer is a normal exit.
-    my $stopped = !$ok && $self->{stop} && ref($error)
-        && Scalar::Util::refaddr($error) == Scalar::Util::refaddr($self->{stop});
-    my $failed = !$ok && !$stopped;
-    my $outcome = $failed ? 'failed'
-        : $stopped || defined $self->connection->disconnect_reason ? 'disconnected'
-        : 'finished';
+    my $reason = $self->connection->disconnect_reason;
+    my $failed = !$ok && !PAGI::Utils::_interrupted($error, $reason);
+    my $outcome = $failed ? 'failed' : defined $reason ? 'disconnected' : 'finished';
     $self->{outcome} = $outcome;
     if ($body->can('close')) {
         my $closed = eval { await $body->close($outcome); 1 };
-        warn ref($body) . " close failed: $@" unless $closed;
+        unless ($closed) {
+            die $@ unless $failed;
+            warn ref($body) . " close failed: $@";
+        }
     }
-    die $error if $failed;
+    die $error unless $ok;
     return;
 }
 
@@ -43,9 +42,6 @@ async sub run_body {
 # response sends that before the first event.
 async sub write {
     my ($self, $bytes) = @_;
-    # A loop awaiting only writes must stop even if it forgot the guard.
-    die ($self->{stop} //= bless {}, 'PAGI::Response::Writer::_Stop')
-        unless $self->is_connected;
     return unless defined $bytes && length $bytes;
     await $self->{send}->({ type => 'http.response.body', body => $bytes, more => 1 });
     return;
@@ -131,11 +127,25 @@ already in hand, join all writes before propagating an error.
 
     my @writes = map { $writer->write($_) } @chunks;
     await Future->wait_all(@writes);
-    $_->get for @writes;
+    my $reason = $writer->connection->disconnect_reason;
+    my ($interrupted, $error);
+    for my $write (@writes) {
+        next if $write->is_done;
+        my (undef, $category, $cause) = $write->is_failed ? $write->failure : ();
+        if (($category // '') eq 'pagi.disconnected' && defined $reason
+                && defined $cause && $cause eq $reason) {
+            $interrupted //= $write;
+        } else {
+            $error //= $write;
+        }
+    }
+    $error->get if $error;
+    $interrupted->get if $interrupted;
 
-This waits even if one send fails while another is still recording an
-audit. C<get> then reports the first failure in issue order. Keep the
-Futures until all settle. Writer keeps no list of outstanding writes.
+One write can fail while another is still recording an audit. Check
+every result after the join so a disconnect cannot hide a failed audit.
+If all failures are interruptions of this connection, propagate the
+first one. Writer keeps no list of outstanding writes.
 
 =head1 RUNNING A BODY
 
@@ -164,8 +174,10 @@ before entry skips production. A producer or send failure takes precedence
 over disconnect.
 
 Writer records L</outcome> and awaits the producer's optional
-C<close($outcome)> once, even when it skipped production. Cleanup failures
-warn and preserve the original error. The producer releases every resource
+C<close($outcome)> once, even when it skipped production. A cleanup
+failure propagates after success or disconnect. If production failed
+independently, Writer warns about cleanup and preserves the production
+error. The producer releases every resource
 it acquired, including when another release fails. See
 L<PAGI::Response::Stream/TIMING OUT A STREAM>.
 
@@ -176,9 +188,10 @@ L<PAGI::Response::Stream/TIMING OUT A STREAM>.
     await $writer->write($bytes);
 
 One chunk of the body. The response sends the start before the first. An empty or
-undefined chunk sends nothing, not even the start. A send in flight can still fail after
-disconnect. A new write after a known disconnect stops production without
-forwarding another event. Use L</is_connected> in custom loops.
+undefined chunk sends nothing, not even the start. A send interrupted by a
+disconnect and a new send after it both fail with C<pagi.disconnected>.
+Use L</is_connected> before starting expensive work. A true result cannot
+guarantee the next send will succeed.
 
 It sends what it's given as bytes, so encode text first, or use
 C<write_text>. A character above 255 is refused at the send, but one below,

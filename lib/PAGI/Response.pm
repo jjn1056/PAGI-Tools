@@ -211,7 +211,6 @@ async sub call {
     my ($self, $scope, $receive, $send) = @_;
     my $head = PAGI::Response::Head->new(status => $self->status, headers => $self->headers);
     my $sender = $self->start($head, $scope);
-    my $conn = $scope->{'pagi.connection'};
     if ($sender) {
         my $started;
         # An event once the start has gone. Awaited, not chained with then:
@@ -219,25 +218,23 @@ async sub call {
         my $after_start = async sub {
             my ($event) = @_;
             await $started;
-            return if $conn && !$conn->is_connected;
             await $send->($event);
             return;
         };
         await $sender->(sub {
             my ($event) = @_;
-            return Future->done if !$started && $conn && !$conn->is_connected;
             $started //= $self->send_start($send, $head);
             # Speed, not behaviour: when the start's send is already done,
             # as it usually is, send this event directly rather than
             # through $after_start, saving an async call and a Future per
             # response. $after_start would send it at once anyway.
             return $after_start->($event) unless $started->is_done;
-            return Future->done if $conn && !$conn->is_connected;
             return $send->($event);
         });
         return if $started;
     }
     # Any sender can leave without writing, for example during a lookup.
+    my $conn = $scope->{'pagi.connection'};
     return if $conn && !$conn->is_connected;
     await $self->send_start($send, $head);
     return if $conn && !$conn->is_connected;
@@ -492,11 +489,10 @@ It awaits each send, as any application does: it fails with a send's error
 when one fails (no body is sent if the start failed), and is done once the
 body has gone.
 
-A client that disconnects doesn't make C<call> fail: under the PAGI spec, a
-send to a connection that has closed succeeds and does nothing. So C<call>
-being done means the response was handed to the server, not that the client
-has it. Whether the client is still there is the connection's to say
-(C<< $scope->{'pagi.connection'} >>; see L<PAGI::Spec::Www>).
+A send interrupted by a disconnect fails with C<pagi.disconnected>.
+The client may already have received some or all of the bytes. Do not
+replay the event. A successful send also gives no guarantee of delivery.
+See L<PAGI::Spec::Www>.
 
 =head2 start
 

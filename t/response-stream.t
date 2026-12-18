@@ -601,6 +601,8 @@ for my $method (qw(write write_text write_item)) {
             subtest "$method stops after one chunk (guard=$guard suspend=$suspend)" => sub {
                 my $conn = PAGI::Test::ConnectionState->new;
                 my $gate = Future->new;
+                my $late = Future->new;
+                my @failure = ("client left\n", 'pagi.disconnected', 'client_closed');
                 my ($attempts, $outcome, @sent) = (0);
                 my $body = tracked(\$outcome, async sub {
                     my ($writer) = @_;
@@ -613,6 +615,7 @@ for my $method (qw(write write_text write_item)) {
                 my $call = PAGI::Response::Stream->new(body => $body)->call(
                     {type => 'http', method => 'GET', 'pagi.connection' => $conn},
                     sub { die }, sub {
+                        return $late unless $conn->is_connected;
                         push @sent, $_[0]{type};
                         if (@sent == 2) {
                             local $conn->{_defer_notifications} = 1;
@@ -626,7 +629,13 @@ for my $method (qw(write write_text write_item)) {
                     $gate->done;
                 }
                 $conn->_deliver_notifications;
-                ok $call->is_done;
+                if ($guard) {
+                    ok $call->is_done;
+                } else {
+                    ok !$call->is_ready, 'late send is pending';
+                    $late->fail(@failure);
+                    is [$call->failure], \@failure, 'late send stops the unguarded loop';
+                }
                 is $attempts, $guard ? 1 : 2;
                 is \@sent, [qw(http.response.start http.response.body)];
                 is [$outcome, $body->{closes}], ['disconnected', 1];
@@ -635,21 +644,20 @@ for my $method (qw(write write_text write_item)) {
     }
 }
 
-subtest 'a different exception of the private class is still a failure' => sub {
-    my ($outcome, $other);
+subtest 'a different reason in the same category is still a failure' => sub {
+    my $outcome;
+    my @other = ("upstream failed\n", 'pagi.disconnected', 'app_abort');
     my $body = tracked(\$outcome, async sub {
         my ($writer) = @_;
         await $writer->write('hello');
-        my $stop = $writer->write('never');
-        $other = bless {}, ref($stop->failure);
-        die $other;
+        await Future->fail(@other);
     });
     my ($call, $sent, $conn) = call_recorded(PAGI::Response::Stream->new(body => $body));
     $sent->[0]{future}->done;
     $conn->_mark_disconnected('client_closed');
     $sent->[1]{future}->done;
     is $outcome, 'failed';
-    is scalar $call->failure, exact_ref($other);
+    is [$call->failure], \@other;
     is sent_kinds($sent), ['start', 'body hello'];
 };
 
@@ -713,10 +721,17 @@ for my $fail (0, 1) {
         my $start = $sent->[0]{future};
         ok !$call->is_ready && !$start->is_ready && !defined $outcome;
         $fail ? $start->fail("start failed\n") : $start->done;
-        if ($fail) { is scalar $call->failure, "start failed\n" }
-        else { ok $call->is_done }
+        if ($fail) {
+            is scalar $call->failure, "start failed\n";
+            is sent_kinds($sent), ['start'];
+        } else {
+            is sent_kinds($sent), ['start', 'body a'];
+            ok !$call->is_ready && !defined $outcome;
+            my @failure = ("client left\n", 'pagi.disconnected', 'client_closed');
+            $sent->[1]{future}->fail(@failure);
+            is [$call->failure], \@failure;
+        }
         is $outcome, $fail ? 'failed' : 'disconnected';
-        is sent_kinds($sent), ['start'];
     };
 }
 
@@ -939,6 +954,81 @@ subtest 'the streaming example owns the subscription while its greeting is pendi
     is $live->receive_chunk, "Gr\xc3\xbc\xc3\x9fe \xf0\x9f\x8c\x8d\n", 'each publication is one UTF-8 line';
     is warnings { $live->close }, ["feed ended: disconnected\n"], 'the waiting subscription closes too';
 };
+
+
+subtest 'the Writer batch recipe reports an audit error ahead of a disconnect' => sub {
+    open my $fh, '<', $INC{'PAGI/Response/Writer.pm'} or die $!;
+    my $pod = do { local $/; <$fh> };
+    my ($recipe) = $pod =~ /^(    my \@writes = map .*?)\n\n/ms;
+    die 'missing Writer batch example' unless $recipe;
+    my $batch = eval 'async sub { my ($writer, @chunks) = @_; ' . $recipe . ' }';
+    die $@ unless $batch;
+    my @lost = ("gone\n", 'pagi.disconnected', 'client_closed', 'peer');
+    my @audit = ("audit failed\n", 'audit', 'commit');
+    for my $case (qw(first last only)) {
+        my $outcome;
+        my $body = tracked(\$outcome, sub { $batch->($_[0], 'a', 'b') });
+        my ($call, $sent, $conn) = call_recorded(PAGI::Response::Stream->new(body => $body));
+        $sent->[0]{future}->done;
+        $conn->_mark_disconnected('client_closed');
+        $sent->[1]{future}->fail($case eq 'first' ? @audit : @lost);
+        ok !$call->is_ready && !defined $outcome, 'both writes belong to the producer';
+        $sent->[2]{future}->fail($case eq 'last' ? @audit : @lost);
+        is [$call->failure], $case eq 'only' ? \@lost : \@audit, "audit $case";
+        is $outcome, $case eq 'only' ? 'disconnected' : 'failed';
+    }
+};
+
+for my $case (qw(immediate interrupted audit complete skip)) {
+    subtest "producer cleanup after $case" => sub {
+        my ($outcome, $continued);
+        my $body = tracked(\$outcome, async sub {
+            await $_[0]->write('a');
+            ++$continued;
+        });
+        my $close = $body->{closing} = Future->new;
+        my $conn = PAGI::Test::ConnectionState->new;
+        my $pending = Future->new;
+        my @sent;
+        my $send = sub {
+            my ($event) = @_;
+            push @sent, $event->{type};
+            if ($event->{type} eq 'http.response.start' && $case eq 'immediate') {
+                $conn->_mark_disconnected('client_closed');
+            }
+            return $event->{more} ? $pending : Future->done;
+        };
+        $conn->_mark_disconnected('client_closed') if $case eq 'skip';
+        my $call = PAGI::Response::Stream->new(body => $body)->call(
+            {type => 'http', 'pagi.connection' => $conn}, sub { die }, $send);
+        my @failure = ("write failed\n", 'pagi.disconnected', 'client_closed', 'extra');
+        if ($case eq 'skip') {
+            is \@sent, [], 'no production after an early drop';
+        } else {
+            is \@sent, [qw(http.response.start http.response.body)], 'requested write reached sender';
+            ok !defined $outcome, 'no close while send pending';
+            $conn->_mark_disconnected('client_closed') unless $case eq 'complete' || $case eq 'immediate';
+            if ($case eq 'complete' || $case eq 'audit') {
+                $pending->done;
+                ok $continued, 'settled success is unchanged';
+            } else {
+                $pending->fail(@failure);
+                ok !$continued, 'write failure stops producer';
+            }
+        }
+        is $outcome, $case eq 'complete' ? 'finished' : 'disconnected';
+        ok !$call->is_ready, 'awaiting close';
+        if ($case eq 'complete' || $case eq 'interrupted') {
+            @failure = ("cleanup failed\n", 'cleanup', 'subscription');
+            $close->fail(@failure);
+        } else {
+            $close->done;
+        }
+        is $body->{closes}, 1;
+        if ($case eq 'audit' || $case eq 'skip') { ok $call->is_done }
+        else { is [$call->failure], \@failure, 'preserves full failure' }
+    };
+}
 
 alarm 0;
 done_testing;
