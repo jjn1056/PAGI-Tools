@@ -623,6 +623,28 @@ If the client leaves before production starts, the writer still closes it.
 
 Use this producer on the streaming path described in L</When cleanup starts>.
 
+=head2 Handle an interrupted report at the application boundary
+
+Suppose an abandoned preview has a private draft to discard. Pass the
+response's C<call> Future and an async discard callback to C<serve_report>.
+Only the application that owns the draft can decide that deleting it
+finishes the job. Let cleanup failures and other errors reach the caller.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub serve_report ($work, $discard) {
+        return await $work->catch(
+            'pagi.disconnected' => async sub ($message, $category, $reason, @details) {
+                await $discard->();
+                return;
+            },
+        );
+    }
+
+Use this outside any transaction that commits on a normal return. For
+resources needed on every exit use the producer's C<close> instead.
+
 =head2 Log disconnects for a stream subclass
 
 Register a synchronous C<on_end> observer on the request's connection
@@ -828,7 +850,7 @@ For arguments of your own, extend C<prepare> or the step for the argument,
 as for any L<PAGI::Response>.
 
 Overlapping writes, made without waiting for each, need a server that sends
-events in the order they were made (PAGI::Spec::Www 0.7), and their Futures
+events in the order they were made (L<PAGI::Spec::Www>), and their Futures
 kept and awaited together; see L<PAGI::Response::Writer/DESCRIPTION>.
 
 =head1 SEE ALSO
