@@ -237,7 +237,6 @@ my $app = async sub ($scope, $receive, $send) {
                 for my $n (1 .. 3) {
                     await $writer->write_text("Line $n of 3 ✔\n");
                     last unless await elapsed(sub { Future::IO->sleep(1) }, until => $end);
-                    last unless $writer->is_connected;
                 }
             },    # returning ends the stream
         );
@@ -261,7 +260,6 @@ my $app = async sub ($scope, $receive, $send) {
             for my $city ('Zürich', 'Kraków', 'São Paulo') {    # characters; NDJSON encodes
                 await $writer->write_item({ id => ++$id, city => $city });
                 last unless await elapsed(sub { Future::IO->sleep(0.5) }, until => $end);
-                last unless $writer->is_connected;
             }
         });
     }
@@ -274,7 +272,21 @@ my $app = async sub ($scope, $receive, $send) {
             body => async sub ($writer) {
                 my @writes = map { $writer->write("$_\n") } qw(one two three);
                 await Future->wait_all(@writes);
-                $_->get for @writes;     # report the first failure in issue order
+                # A later audit failure takes precedence over an interrupted write.
+                my $reason = $writer->connection->disconnect_reason;
+                my ($interrupted, $error);
+                for my $write (@writes) {
+                    next if $write->is_done;
+                    my (undef, $category, $cause) = $write->is_failed ? $write->failure : ();
+                    if (($category // '') eq 'pagi.disconnected' && defined $reason
+                            && defined $cause && $cause eq $reason) {
+                        $interrupted //= $write;
+                    } else {
+                        $error //= $write;
+                    }
+                }
+                $error->get if $error;
+                $interrupted->get if $interrupted;
             },
         );
     }

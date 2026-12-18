@@ -55,7 +55,7 @@ async sub stream {
     } else {
         await $sse->send_event(event => 'stale', data => 'This batch is no longer available.');
     }
-    await $sse->close if $sse->is_started;
+    await $sse->close;
 }
 
 my $app = sub {

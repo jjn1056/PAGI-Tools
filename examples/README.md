@@ -1,5 +1,11 @@
 # Streaming examples
 
+Use a server implementing Core 0.7 and WWW 0.8. Tools does no runtime
+negotiation. When an HTTP or SSE upload is interrupted, the pending read
+or the next read fails. A write interrupted in flight and a write attempted after loss both
+fail with `pagi.disconnected`. Await each send and let its failure reach the
+server unless the application has a reason to recover.
+
 Run one app at a time from the Tools root with Perl 5.40 or later. The commands
 below use the sibling PAGI and PAGI-Server checkouts. In each terminal set up
 the client commands with `base=http://127.0.0.1:5000`. In the server terminal
@@ -69,7 +75,7 @@ receives the line. The server logs `feed ended: disconnected` once per departure
 | `curl -N "$base/count"` | Three UTF-8 lines, one per second |
 | `curl --raw -i "$base/download"` | The source file, then `content-digest` and `x-body-length` trailers |
 | `curl -N "$base/events"` | One JSON object per city |
-| `curl "$base/batch"` | `one`, `two` and `three` in order. The producer joins all three writes before reporting a failure. |
+| `curl "$base/batch"` | `one`, `two` and `three` in order. The producer joins all three writes. A later audit failure takes precedence over an earlier disconnect. |
 | `curl "$base/combined"` | `first` and `second`. The producer logs `finished` for both parts. Each successful open has one matching close. |
 
 Run `run_example response/stream-source.pl` to repeat `/feed`, `/publish` and
@@ -148,18 +154,25 @@ with the arguments in the second column.
 | [sse/job-progress.pl](sse/job-progress.pl) | `-H 'Last-Event-ID: 2' "$base/jobs"` | Resume at `complete`, ID 3. Resuming after 3 returns HTTP 204. |
 | [sse/post-topic.pl](sse/post-topic.pl) | `-d builds "$base/topics"` | A `subscribed` event with `builds`, then close |
 
+The [topic handler](sse/post-topic.pl) waits for the final request event,
+even when the first chunk already says `builds`. The [progress handler](sse/job-progress.pl)
+can afford to attempt the next small update after a delay. The feed checks
+that the stream is still open before pulling another item. The
+[bulletin endpoint](endpoint/sse.pl) passes `end_future` to its timer so an idle
+subscription wakes on disconnect. Its `on_disconnect` hook awaits release.
+
 ## 6. WebSocket messages
 
-The feed also needs `Future::Selector` 0.05. Its [example dependencies](websocket/cpanfile)
-are separate from the Perl 5.24 library. Run `run_example websocket/feed.pl`.
+Run `run_example websocket/feed.pl`.
 In a second terminal run
 `websocat ws://127.0.0.1:5000/feed`. The [feed](websocket/feed.pl) sends
 JSON text frames such as `{"tick":1}`. Type `bye` between ticks. The handler
 keeps one command reader across all ticks. A tick can go out while middleware
 is still processing your `bye`. Once delivered, the command stops the idle
 feed pull before one Close with code 1000. An outstanding send settles first,
-even if the command reader fails during that send. Leaving with Ctrl-C also releases the
-subscription. Both paths log `ticks unsubscribed`.
+even if the command reader fails during that send. If the connection drops,
+the handler still awaits an outstanding command and reports any independent
+failure. Both exits release the subscription and log `ticks unsubscribed`.
 
 | Start with `run_example` | Try | Expected result |
 |---|---|---|
@@ -167,5 +180,5 @@ subscription. Both paths log `ticks unsubscribed`.
 | [endpoint/websocket.pl](endpoint/websocket.pl) | `websocat ws://127.0.0.1:5000/room` | Send `hello` in two sessions. The JSON reply includes the member count. |
 | [websocket/echo-room/lib/EchoRoom/App.pm](websocket/echo-room/README.md) | Open `http://127.0.0.1:5000/` and type `hello` | The browser shows `olleh`. The room tracks each visit and releases its socket on exit. |
 
-Run `PERL_FUTURE_NO_XS=1 prove -lv t/example-*.t` to exercise the routes and
+Run `PERL_FUTURE_NO_XS=1 prove -lv -I../PAGI-Server/lib t/example-*.t` to exercise the routes and
 controlled failure cases.

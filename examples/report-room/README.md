@@ -6,7 +6,7 @@ Try closing a tab between the first insert and the second.
 ## Run it
 
 Use a system with `fork`, Perl 5.24 or later and the sibling PAGI-Server
-checkout supporting WWW 0.7. Run from the repository root.
+checkout supporting Core 0.7 and WWW 0.8. Run from the repository root.
 
 ```sh
 cpanm --installdeps .
@@ -53,7 +53,9 @@ server's shutdown deadline.
 
 One worker keeps the latest batch in memory. A second POST while busy
 returns 409 with the current batch. The page polls `GET /state` to show
-progress independently of the SSE connections. Each child uses a fresh
+progress independently of the SSE connections. If the POST reply is lost,
+check `GET /state` before starting another batch. The accepted job keeps
+running even if the response write fails. Each child uses a fresh
 in-memory database. Restarting the worker loses the result. For durable
 jobs or several workers, use a shared job store.
 

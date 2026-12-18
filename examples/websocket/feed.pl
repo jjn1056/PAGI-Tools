@@ -36,32 +36,41 @@ async sub ($scope, $receive, $send) {
     my $wake = sub { $stop->done unless $stop->is_ready };
     $command->on_ready($wake);
     my $registration = $ws->connection->on_end($wake);
-    my $ok = eval {
+    # Join both directions and release the subscription before reporting
+    # an error. A failed audit or unsubscribe takes priority over peer loss.
+    my ($interrupted, $failure);
+    my $record = sub ($error) {
+        my $reason = $ws->connection->disconnect_reason;
+        if (defined $reason && $error isa Future::Exception
+                && ($error->category // '') eq 'pagi.disconnected'
+                && (($error->details)[0] // '') eq $reason) {
+            $interrupted //= $error;
+        } elsif (defined $failure) {
+            warn $error;
+        } else {
+            $failure = $error;
+        }
+    };
+    try {
         while ($ws->is_connected && !$command->is_ready) {
             my $item = await $feed->next_item($stop);
             last if !$ws->is_connected || $command->is_ready || !defined $item;
             await $ws->send_json($item);
         }
-        1;
-    };
-    my $error = $@;
+    } catch ($error) {
+        $record->($error);
+        # An output failure can leave the command read waiting.
+        $ws->connection->abort('feed failed') if $ws->is_connected && !$command->is_ready;
+    }
     $registration->remove;
-    # An output failure can leave a server read waiting for the next command.
-    $ws->connection->abort('feed failed') if !$ok && $ws->is_connected && !$command->is_ready;
-    my $joined = eval {
+    try {
         await $command;
-        await $ws->close(1000) if $ok && $ws->is_connected;
-        1;
-    };
-    if (!$joined) {
-        if ($ok) { $ok = 0; $error = $@ }
-        else { warn $@ }
+        await $ws->close(1000) unless defined $failure || defined $interrupted;
+    } catch ($error) {
+        $record->($error);
     }
-    my $released = eval { await $feed->unsubscribe; 1 };
-    my $cleanup_error = $@;
-    if (!$ok) {
-        warn $cleanup_error unless $released;
-        die $error;
-    }
-    die $cleanup_error unless $released;
+    try { await $feed->unsubscribe }
+    catch ($error) { $record->($error) }
+    die $failure if defined $failure;
+    die $interrupted if defined $interrupted;
 };

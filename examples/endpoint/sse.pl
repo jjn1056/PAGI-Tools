@@ -64,7 +64,7 @@ package Bulletins {
         return unless $sse->is_started;
         my $feed = $self->subscriptions->{refaddr($sse)} = Bulletin->subscribe($sse->connection->end_future);
         await $sse->pipe_from($feed);
-        await $sse->close if $sse->is_started;
+        await $sse->close;
     }
 
     async sub on_disconnect ($self, $sse, $reason, $detail) {

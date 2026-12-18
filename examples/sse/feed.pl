@@ -57,7 +57,7 @@ async sub ($scope, $receive, $send) {
             await manual($sse, $feed, $path eq '/json');
         }
         await $sse->send_event(event => 'done', data => 'complete') if $sse->is_started;
-        await $sse->close if $sse->is_started;
+        await $sse->close;
         1;
     };
     my $error = $@;

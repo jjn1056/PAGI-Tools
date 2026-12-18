@@ -30,27 +30,40 @@ for my $path (qw(/piped /manual /json)) {
 }
 is $client->sse('/unknown')->status, 404;
 
-subtest 'client leaves during a middleware send' => sub {
-    my $audit = Future->new;
-    my ($call, @events);
-    my $held = PAGI::Test::Client->new(app => sub {
-        my ($scope, $receive, $send) = @_;
-        return $call = $app->($scope, $receive, async sub {
-            my ($event) = @_;
-            push @events, $event->{type};
-            await $send->($event);
-            await $audit if $event->{type} eq 'sse.send';
+for my $case (['/piped', 1], ['/piped', 0], ['/manual', 0]) {
+    my ($path, $fail) = @$case;
+    subtest "$path loses the client during a send (audit failed=$fail)" => sub {
+        my $audit = Future->new;
+        my ($call, $reads, @events);
+        no warnings qw(once redefine);
+        my $next = ReportFeed->can('next_item');
+        local *ReportFeed::next_item = sub { ++$reads; return $next->(@_) };
+        my $held = PAGI::Test::Client->new(app => sub {
+            my ($scope, $receive, $send) = @_;
+            return $call = $app->($scope, $receive, async sub {
+                my ($event) = @_;
+                push @events, $event->{type};
+                await $send->($event);
+                await $audit if $event->{type} eq 'sse.send';
+            });
         });
-    });
-    my $peer = $held->sse('/piped');
-    $peer->close;
-    ok !$audit->is_ready && !$call->is_ready;
-    is \@log, [];
-    $audit->fail("audit lost\n");
-    is scalar $call->failure, "audit lost\n";
-    is \@events, [qw(sse.start sse.send)];
-    is \@log, ["report unsubscribed\n"];
-};
+        my $peer = $held->sse($path);
+        $peer->close;
+        ok !$audit->is_ready && !$call->is_ready;
+        is \@log, [];
+        if ($fail) {
+            my @error = ("audit lost\n", 'storage', 42);
+            $audit->fail(@error);
+            is [$call->failure], \@error;
+        } else {
+            $audit->done;
+            ok $call->is_done;
+        }
+        is $reads, 1, 'no next item after loss';
+        is \@events, [qw(sse.start sse.send)], 'neither done nor close after loss';
+        is [splice @log], ["report unsubscribed\n"];
+    };
+}
 
 alarm 0;
 done_testing;

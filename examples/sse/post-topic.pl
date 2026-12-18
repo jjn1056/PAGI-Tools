@@ -11,7 +11,7 @@ async sub ($scope, $receive, $send) {
     my $topic = '';
     while (1) {
         my $event = await $receive->();
-        return if $event->{type} eq 'sse.disconnect';
+        die "Incomplete SSE body\n" unless $event->{type} eq 'sse.request';
         $topic .= $event->{body} // '';
         last unless $event->{more};
     }
@@ -19,7 +19,6 @@ async sub ($scope, $receive, $send) {
         unless $topic eq 'builds';
 
     await $sse->start;
-    return unless $sse->is_started;
     await $sse->send_event(event => 'subscribed', data => $topic);
-    await $sse->close if $sse->is_started;
+    await $sse->close;
 };

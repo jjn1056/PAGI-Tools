@@ -92,6 +92,27 @@ subtest 'the worker observes rollback after everyone leaves' => sub {
     is [@{$sent->[-2]}{qw(event data)}], ['failed', 'rolled_back'];
 };
 
+subtest 'losing the POST reply leaves the accepted job running' => sub {
+    my $conn = PAGI::Test::ConnectionState->new;
+    my $body = Future->new;
+    my $call = $app->({type => 'http', method => 'POST', path => '/run/sales',
+                       'pagi.connection' => $conn},
+        sub { die 'unexpected receive' }, sub {
+            my ($event) = @_;
+            return Future->done if $event->{type} eq 'http.response.start';
+            return $body;
+        });
+    $conn->_mark_disconnected('client_closed');
+    my @error = ("lost POST reply\n", 'pagi.disconnected', 'client_closed');
+    $body->fail(@error);
+    is [$call->failure], \@error;
+    ok !$ledger->is_ready;
+    my $id = request('GET', '/state', 200)->{id};
+    is request('POST', '/run/sales', 409)->{id}, $id, 'no second job';
+    like warnings { $ledger->done({rows => [{ticket => 101}]}) }, [qr/committed/];
+    is request('GET', '/state', 200)->{status}, 'committed';
+};
+
 subtest 'shutdown joins an unobserved worker even if the child fails' => sub {
     request('POST', '/run/sales', 202);
     my @incoming = qw(lifespan.startup lifespan.shutdown);

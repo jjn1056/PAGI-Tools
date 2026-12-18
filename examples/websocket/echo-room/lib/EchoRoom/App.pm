@@ -76,7 +76,6 @@ async sub serve_visit ($self, $ws, $room, $visit, $kind) {
         return await $ws->close(1009, 'Message too long') if length($text) > 500;
         await $ws->send_json({ type => 'echo', entry => $room->echo($text) });
     });
-    await $ws->close if $ws->is_connected;
 }
 
 async sub http ($self, $scope, $receive, $send) {
