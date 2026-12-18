@@ -32,6 +32,16 @@ sub drive {
     return $future->is_ready ? 1 : 0;
 }
 
+# The transport may have ended while its application still has cleanup to
+# do. Drive that cleanup at the test boundary, leaving any wait the test
+# itself controls intact. A manual WebSocket Close may still be in progress.
+sub drain_cleanup {
+    my ($session) = @_;
+    return unless $session->is_closed;
+    $session->{scope}{'pagi.connection'}->_deliver_notifications;
+    return drive($session->{app_future}, $TIMEOUT);
+}
+
 # The test client must never settle a late send within the call.
 sub next_turn {
     require Future::IO;

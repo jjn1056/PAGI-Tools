@@ -131,6 +131,7 @@ subtest 'disconnect lets the current hook finish before cleanup' => sub {
         my $client = PAGI::Test::Client->new(app => sub { $call = $app->(@_) });
         my $peer = $client->websocket('/');
         $peer->send_text('work') if $hook eq 'receive';
+        local $PAGI::Test::_Drive::TIMEOUT = 0; # only this test can release $blocked
         $peer->close(1001, 'leaving');
         is \@codes, [], "$hook still owns its work";
         $blocked->done unless $blocked->is_ready;

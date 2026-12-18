@@ -68,6 +68,7 @@ for my $fail (0, 1) {
     my $peer = $client->websocket('/feed');
     $ticks[-1]->done;
     is $peer->receive_json, {tick => 1};
+    local $PAGI::Test::_Drive::TIMEOUT = 0; # only this test can release $audit
     $fail ? $peer->close : $peer->send_text('bye');
     ok !$call->is_ready && !$audit->is_ready;
     is \@log, [];
@@ -140,6 +141,7 @@ for my $fail (0, 1) {
         $audit = undef;
         my $peer = $client->websocket('/feed');
         $peer->send_text('bye');
+        local $PAGI::Test::_Drive::TIMEOUT = 0; # only this test can release $delivery
         $peer->close;
         ok $ticks[-1]->is_cancelled && !$delivery->is_ready && !$call->is_ready;
         is [splice @wire], ['websocket.accept'];

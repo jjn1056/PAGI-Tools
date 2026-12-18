@@ -195,7 +195,10 @@ sub _http_exchange {
         # A stream (PAGI::Test::Stream) hears of each event as it lands.
         $state->{on_capture}->() if $state->{on_capture};
 
-        $conn->_mark_complete if $sv->complete;
+        if ($sv->complete) {
+            $conn->_mark_complete;
+            PAGI::Test::_Drive::signal_arrival($state);
+        }
     };
 
     return {
@@ -216,10 +219,16 @@ sub _request {
     # on a plain pending Future cannot block.
     my $conn = $scope->{'pagi.connection'};
     my $app_future = Future->call($self->{app}, $scope, $receive, $send);
-    # Own the suspended application while delivering terminal signals,
-    # outside its send call. It may be awaiting one of those signals.
-    $conn->_deliver_notifications;
-    unless (PAGI::Test::_Drive::drive($app_future, $PAGI::Test::_Drive::TIMEOUT)) {
+    # A send after an asynchronous wait can leave the app parked on its
+    # own end_future. Wake on completion of either the response or the app
+    # and deliver queued notifications only after the send has returned.
+    my $state = $exchange->{state};
+    $app_future->on_ready(sub { PAGI::Test::_Drive::signal_arrival($state) });
+    unless (PAGI::Test::_Drive::wait_for($state, $PAGI::Test::_Drive::TIMEOUT, sub {
+        $conn->_deliver_notifications;
+        return 1 if $app_future->is_ready;
+        return;
+    })) {
         # Check before cancellation withdraws any pending receives.
         my $waited_after_body = keys %{$conn->{receives} // {}};
         # Cancel the abandoned application so its pending wait cannot resume
@@ -413,6 +422,7 @@ sub websocket {
             $ws->_close;
             $ws->_complete_close;
         }
+        PAGI::Test::_Drive::drain_cleanup($ws);
         die $err if $err;
         $ws->_raise_app_failure;
         return;
@@ -533,6 +543,7 @@ sub sse {
         eval { $callback->($sse) };
         my $err = $@;
         $sse->_transport_closed(reason => 'client_closed') unless $sse->is_closed;
+        PAGI::Test::_Drive::drain_cleanup($sse);
         die $err if $err;
         $sse->_raise_app_failure;
         return;

@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use Future;
 use Future::AsyncAwait;
+use Future::IO;
 
 use PAGI::Test::Client;
 use Test::Lib;
@@ -191,11 +192,11 @@ for my $protocol (qw(sse websocket stream)) {
         my $peer = $client->$protocol('/');
         if ($protocol eq 'stream') {
             # HTTP close drives the handler to its bounded deadline.
-            require Future::IO;
             my $release = Future::IO->sleep(0)->on_done(sub { $gate->fail("late\n") });
             $peer->close;
             is $peer->response->exception, "late\n";
         } else {
+            local $PAGI::Test::_Drive::TIMEOUT = 0; # the test holds the gate
             $peer->close;
             ok !$app->is_ready && !$gate->is_ready;
             $gate->fail("late\n");
@@ -317,6 +318,72 @@ for my $method (qw(stream sse websocket)) {
                 isa_ok $error, ['Future::Exception'];
                 is [$error->category, $error->details], [$category, $reason, 'extra'] if ref $error;
             }
+        }
+    };
+}
+
+subtest 'a buffered request delivers end observers after an asynchronous send' => sub {
+    local $PAGI::Test::_Drive::TIMEOUT = 0.2;
+    my @order;
+    my $client = PAGI::Test::Client->new(app => async sub {
+        my ($scope, $receive, $send) = @_;
+        my $conn = $scope->{'pagi.connection'};
+        my $end = $conn->end_future;
+        $conn->on_complete(sub { push @order, 'complete' });
+        $conn->on_end(sub { push @order, 'end' });
+        await Future::IO->sleep(0.001);
+        await $send->({type => 'http.response.start', status => 200, headers => []});
+        await $send->({type => 'http.response.body', body => 'ok'});
+        push @order, 'sent';
+        await $end;
+        push @order, 'resumed';
+    });
+    is dies { $client->get('/') }, undef;
+    is \@order, [qw(sent complete end resumed)];
+};
+
+for my $end (qw(complete abort)) {
+    subtest "stream close drives cleanup after $end" => sub {
+        for my $raise (0, 1) {
+            my $stream = PAGI::Test::Client->new(raise_app_exceptions => $raise, app => async sub {
+                my ($scope, $receive, $send) = @_;
+                if ($end eq 'abort') {
+                    $scope->{'pagi.connection'}->abort('bye');
+                } else {
+                    await $send->({type => 'http.response.start', status => 200, headers => []});
+                    await $send->({type => 'http.response.body', body => 'ok'});
+                }
+                await Future::IO->sleep(0.001);
+                die "cleanup failed\n";
+            })->stream('/');
+            ok $stream->is_closed;
+            is dies { $stream->close }, $raise ? "cleanup failed\n" : undef;
+            is $stream->response->exception, "cleanup failed\n";
+            is $stream->response->status, $end eq 'complete' ? 200 : undef;
+            is $stream->response->disconnect_reason, $end eq 'abort' ? 'app_abort' : undef;
+        }
+    };
+}
+
+for my $method (qw(sse websocket)) {
+    subtest "$method raises delayed cleanup failures when the test ends the session" => sub {
+        my $client = PAGI::Test::Client->new(app => async sub {
+            my ($scope, $receive, $send) = @_;
+            await $receive->();
+            await $send->({type => $method eq 'sse' ? 'sse.start' : 'websocket.accept'});
+            await $scope->{'pagi.connection'}->end_future;
+            await Future::IO->sleep(0.001);
+            die "cleanup failed\n";
+        });
+        my $peer = $client->$method('/');
+        is dies { $peer->close }, "cleanup failed\n";
+        is dies { $peer->close }, undef, 'only once';
+        is dies { $client->$method('/', sub {}) }, "cleanup failed\n", 'callback form';
+        if ($method eq 'websocket') {
+            my $manual = $client->websocket('/', close_mode => 'manual');
+            $manual->close;
+            ok !$manual->is_closed;
+            is dies { $manual->complete_close }, "cleanup failed\n";
         }
     };
 }

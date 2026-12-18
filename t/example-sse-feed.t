@@ -48,6 +48,7 @@ for my $case (['/piped', 1], ['/piped', 0], ['/manual', 0]) {
             });
         });
         my $peer = $held->sse($path);
+        local $PAGI::Test::_Drive::TIMEOUT = 0; # only this test can release $audit
         $peer->close;
         ok !$audit->is_ready && !$call->is_ready;
         is \@log, [];

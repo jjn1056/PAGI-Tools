@@ -208,6 +208,7 @@ sub receive_json {
 sub close {
     my ($self, $reason) = @_;
     $self->_transport_closed(reason => $reason // 'client_closed');
+    PAGI::Test::_Drive::drain_cleanup($self);
     return $self->_raise_app_failure;
 }
 
@@ -417,7 +418,8 @@ Example:
 Closes the SSE connection from the test side. Pending and later receives
 fail with C<pagi.disconnected> and the supplied reason (default
 C<client_closed>). A matching C<client_closed> application failure is
-quiet. An independent application failure is raised once.
+quiet. C<close> waits up to five seconds for cleanup without cancelling it.
+An independent application failure is raised once.
 
 =head2 is_closed
 

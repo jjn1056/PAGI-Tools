@@ -75,16 +75,16 @@ sub is_closed {
 # test, and close dies saying so.
 sub close {
     my ($self) = @_;
-    unless ($self->is_closed) {
+    my $leaving = !$self->is_closed;
+    if ($leaving) {
         my $connection = $self->{scope}{'pagi.connection'};
         $connection->_mark_disconnected('client_closed');
         PAGI::Test::_Drive::signal_arrival($self);
-        my $app = $self->{app_future};
-        unless (PAGI::Test::_Drive::drive($app, $PAGI::Test::_Drive::TIMEOUT)) {
-            $app->cancel;
-            Carp::croak("PAGI application did not end within $PAGI::Test::_Drive::TIMEOUT seconds after the client left."
-                . PAGI::Test::_Drive::loop_hint());
-        }
+    }
+    if (!PAGI::Test::_Drive::drain_cleanup($self) && $leaving) {
+        $self->{app_future}->cancel;
+        Carp::croak("PAGI application did not end within $PAGI::Test::_Drive::TIMEOUT seconds after the client left."
+            . PAGI::Test::_Drive::loop_hint());
     }
     $self->_raise_app_failure;
     return;
@@ -181,7 +181,8 @@ application runs until it has reacted, so whatever it does on leaving has
 happened when C<close> returns. One still running after the client's
 timeout (5 seconds) is cancelled, so it can't resume later in another
 test, and C<close> dies saying so. If the response has already ended,
-C<close> leaves its outcome intact. With C<raise_app_exceptions> enabled,
+C<close> waits up to the same timeout for cleanup, leaving both the outcome
+and any pending cleanup intact. With C<raise_app_exceptions> enabled,
 C<close> raises any independent failure the application has reported.
 
 =head2 is_closed

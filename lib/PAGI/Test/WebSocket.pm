@@ -345,6 +345,7 @@ sub _raise_app_failure {
 sub close {
     my ($self, @args) = @_;
     $self->_close(@args);
+    PAGI::Test::_Drive::drain_cleanup($self);
     return $self->_raise_app_failure;
 }
 
@@ -377,6 +378,7 @@ sub _close {
 sub complete_close {
     my ($self) = @_;
     $self->_complete_close;
+    PAGI::Test::_Drive::drain_cleanup($self);
     return $self->_raise_app_failure;
 }
 
@@ -639,6 +641,9 @@ peer metadata undefined. C<close> supplies peer metadata; the simulated
 server answers a peer-initiated Close automatically. C<complete_close>
 requires a peer Close and completes the transport cleanly; the application's
 C<websocket.disconnect> arrives then, not at C<close>.
+
+Once the transport ends, C<close> and C<complete_close> wait up to five
+seconds for application cleanup without cancelling it.
 
 C<simulate_close_timeout> ends an application Close waiting for a peer with
 C<close_timeout>, peer code 1006 and undefined peer reason. It requires an
