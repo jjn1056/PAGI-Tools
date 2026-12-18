@@ -177,14 +177,33 @@ sub _set_peer_close {
     $self->{_close_reason} = $reason;
 }
 
-# Warn once per scope, on the third discarded send.
-sub _discarded_send {
-    my ($self) = @_;
-    return if ++$self->{_discarded_sends} != 3;
-    warn "The application keeps sending after the scope ended. "
-        . "Check is_connected before sending again. "
-        . "Use on_end to wake a private subscription.\n";
-    return;
+# Both HTTP and SSE deliver one buffered request event. Once the scope
+# ends, its outcome takes precedence even over a still-unread body.
+sub _request_receiver {
+    my ($self, $type, $body) = @_;
+    $self->{_request_type} = $type;
+    return sub {
+        return $self->_finish_receive(Future->new) unless $self->is_connected;
+        if (defined $body) {
+            my $event = { type => "$type.request", body => $body, more => 0 };
+            undef $body;
+            return Future->done($event);
+        }
+        # Each pending receive has its own removable slot. A cancelled
+        # receive cannot cancel another or consume its result.
+        return $self->_observer('receives');
+    };
+}
+
+sub _finish_receive {
+    my ($self, $future) = @_;
+    return $future->fail(_disconnect_failure($self->{_reason})) if defined $self->{_reason};
+    return $future->done({ type => $self->{_request_type} . '.disconnect' });
+}
+
+sub _disconnect_failure {
+    my ($reason) = @_;
+    return ("PAGI connection ended: $reason\n", 'pagi.disconnected', $reason);
 }
 
 sub end_future { $_[0]->_observer('end_future') }
@@ -195,7 +214,7 @@ sub _observer {
     my ($self, $name) = @_;
     my $future = Future->new;
     return $future if $self->{_completed} && $name eq 'disconnect_future';
-    # A receive can already have returned the disconnect event. A new
+    # A receive can already have reported the end. A new
     # observer then sees the reason immediately. Clean completion still
     # delivers its callbacks before resuming the application.
     return $future->done($self->{_reason})
@@ -214,7 +233,10 @@ sub _notify_observers {
     for my $id (sort { $a <=> $b } keys %$pending) {
         my $future = delete $pending->{$id} or next;
         next if $future->is_ready;
-        _fire(sub { $future->done($self->{_reason}) });
+        _fire(sub {
+            return $self->_finish_receive($future) if $name eq 'receives';
+            $future->done($self->{_reason});
+        });
     }
 }
 
@@ -319,6 +341,7 @@ sub _mark_complete {
     delete $self->{_on_abort};
     $self->{_notifications_pending} = 1;
     $self->_deliver_notifications;
+    $self->_notify_observers('receives');
     return;
 }
 
@@ -336,6 +359,7 @@ sub _mark_disconnected {
     delete $self->{_on_abort};
     $self->{_notifications_pending} = 1;
     $self->_deliver_notifications;
+    $self->_notify_observers('receives');
     return;
 }
 

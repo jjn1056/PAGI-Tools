@@ -3,6 +3,7 @@ package PAGI::Test::Client;
 use strict;
 use warnings;
 use namespace::autoclean;
+use Future;
 use Future::AsyncAwait;
 use Carp qw(croak);
 use Scalar::Util qw(blessed weaken);
@@ -123,25 +124,9 @@ sub _http_exchange {
     # Build scope
     my $scope = $self->_build_scope($method, $path, \%opts);
 
-    # Build receive: the request body, then -- as on a real server -- a
-    # receive that waits until the response is complete and then reports the
-    # disconnect. An application that reads a consumed body again waits, and
-    # the drive timeout below says so.
-    my $body = $opts{body} // '';
-    my $receive_called = 0;
-    my $state = { response_complete => 0, waiting_after_body => undef };
-    my $receive = async sub {
-        if (!$receive_called) {
-            $receive_called = 1;
-            return { type => 'http.request', body => $body, more => 0 };
-        }
-        # Once the response is complete or the connection has ended (the
-        # client left, or the application aborted), as on a real server.
-        return { type => 'http.disconnect' }
-            if $state->{response_complete} || defined $scope->{'pagi.connection'}->disconnect_reason;
-        $state->{waiting_after_body} //= Future->new;
-        return await $state->{waiting_after_body};
-    };
+    my $conn = $scope->{'pagi.connection'};
+    my $state = {};
+    my $receive = $conn->_request_receiver('http', $opts{body} // '');
 
     # Build send (captures response). Strict: illegal events (per
     # PAGI::Utils::_SendValidation's http rules) fail the returned Future -- a
@@ -161,16 +146,9 @@ sub _http_exchange {
     my $send = async sub {
         my ($event) = @_;
 
-        # An application's abort has already made the connection state
-        # terminal. Match a transport close by discarding later sends, each
-        # settled on a later turn of the event loop (PAGI::Spec, "Send
-        # Completion Contract").
-        if (defined $scope->{'pagi.connection'}->disconnect_reason) {
-            $scope->{'pagi.connection'}->_discarded_send;
-            await PAGI::Test::_Drive::next_turn();
-            return;
-        }
-        local $scope->{'pagi.connection'}{_defer_notifications} = 1;
+        return await PAGI::Test::_Drive::send_after_close($conn)
+            if defined $conn->disconnect_reason;
+        local $conn->{_defer_notifications} = 1;
 
         if (my $err = $sv->check($event)) {
             die $err->message . "\n";
@@ -178,7 +156,7 @@ sub _http_exchange {
 
         my %captured = %$event;
 
-        $scope->{'pagi.connection'}->_mark_response_started
+        $conn->_mark_response_started
             if ($captured{type} // '') eq 'http.response.start';
 
         if (($captured{type} // '') eq 'http.response.start') {
@@ -216,12 +194,7 @@ sub _http_exchange {
         # A stream (PAGI::Test::Stream) hears of each event as it lands.
         $state->{on_capture}->() if $state->{on_capture};
 
-        $scope->{'pagi.connection'}->_mark_complete if $sv->complete;
-        if ($sv->complete && !$state->{response_complete}) {
-            $state->{response_complete} = 1;
-            my $waiting = $state->{waiting_after_body};
-            $waiting->done({ type => 'http.disconnect' }) if $waiting && !$waiting->is_ready;
-        }
+        $conn->_mark_complete if $sv->complete;
     };
 
     return {
@@ -241,20 +214,14 @@ sub _request {
     # waiting on real I/O, so its Future is driven, not just ->get'ed: ->get
     # on a plain pending Future cannot block.
     my $exception;
-    my ($app_future, $timed_out);
-    eval {
-        $app_future = $self->{app}->($scope, $receive, $send);
-        # Own the suspended application while delivering terminal signals,
-        # outside its send call. It may be awaiting one of those signals.
-        $scope->{'pagi.connection'}->_deliver_notifications;
-        $timed_out = !PAGI::Test::_Drive::drive($app_future, $PAGI::Test::_Drive::TIMEOUT);
-        $app_future->get unless $timed_out;
-    };
-    if ($timed_out) {
-        # Whether it was waiting for more body: read before the cancel, which
-        # cancels the receive it awaits too.
-        my $waiting_after_body = $exchange->{state}{waiting_after_body};
-        my $waited_after_body = $waiting_after_body && !$waiting_after_body->is_ready;
+    my $conn = $scope->{'pagi.connection'};
+    my $app_future = Future->call($self->{app}, $scope, $receive, $send);
+    # Own the suspended application while delivering terminal signals,
+    # outside its send call. It may be awaiting one of those signals.
+    $conn->_deliver_notifications;
+    unless (PAGI::Test::_Drive::drive($app_future, $PAGI::Test::_Drive::TIMEOUT)) {
+        # Check before cancellation withdraws any pending receives.
+        my $waited_after_body = keys %{$conn->{receives} // {}};
         # Cancel the abandoned application so its pending wait cannot resume
         # later, in some other test, with nobody holding its Future.
         $app_future->cancel;
@@ -265,8 +232,8 @@ sub _request {
         croak "PAGI request did not complete within $PAGI::Test::_Drive::TIMEOUT seconds."
             . PAGI::Test::_Drive::loop_hint();
     }
-    my $app_error = $@;
-    $scope->{'pagi.connection'}->_deliver_notifications;
+    my $app_error = PAGI::Test::_Drive::app_failure($app_future, $conn);
+    $conn->_deliver_notifications;
     # An ended transport cannot acquire a backstop response on app return.
     if (defined $scope->{'pagi.connection'}->disconnect_reason) {
         die $app_error if $app_error && $self->{raise_app_exceptions};
@@ -289,7 +256,6 @@ sub _request {
         }
 
         # Mimic server behavior: return 500 response
-        my $conn = $scope->{'pagi.connection'};
         $conn->_mark_response_started;            # the 500 IS a response
         $conn->_mark_disconnected('server_error');# abnormal end — not on_complete
         return PAGI::Test::Response->new(
@@ -584,6 +550,7 @@ sub sse {
         # stream -- mirror the server: hand back the real HTTP response it
         # sent, not an SSE connection object. There is no stream to hand a
         # callback either, so the callback (if any) is never invoked.
+        $sse->_raise_app_failure;
         return $sse->response;
     }
 
@@ -1650,12 +1617,12 @@ In callback style the client leaves when the code returns, or dies, unless
 the response is already over; C<stream> then returns nothing. How a stream
 ends is under L</SEMANTICS>.
 
-Once the client leaves, the test client's bare send discards output
-and succeeds on a later turn. The third discarded send warns once per
-scope. Check C<is_connected> before sending again. Use C<on_end>
-to wake a private subscription.
-Await sends and cleanup separately. Middleware can still return a failure
-after disconnect. See L<PAGI::Test::ConnectionState/on_end>.
+Once the client leaves, pending and later HTTP and SSE receives fail with
+C<pagi.disconnected> and the recorded reason. Sends made after an abnormal
+end fail on a later turn. An ordinary C<client_closed> failure on this
+connection is quiet. An independent application or cleanup failure still
+reaches the test. To wake a private subscription, see
+L<PAGI::Test::ConnectionState/on_end>.
 
 =head1 SEMANTICS
 
@@ -1715,7 +1682,7 @@ Then C<is_closed> is true, and what was sent before the end stays readable:
 Unlike C<sse> and C<websocket>, a failing app doesn't make C<stream> die: the
 failure is on C<< $stream->response->exception >>, as C<get> reports one,
 unless the client was built with C<raise_app_exceptions>: then C<stream>, or
-the next C<receive_chunk>, raises it.
+the next C<receive_chunk> or C<close>, raises it.
 
 =head1 LIFESPAN
 

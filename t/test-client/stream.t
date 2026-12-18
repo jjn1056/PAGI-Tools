@@ -157,19 +157,15 @@ subtest 'receive_chunk waits up to its timeout, then dies' => sub {
 };
 
 subtest 'close before any write: the client leaves' => sub {
-    my @seen;
+    my $waiting;
     my $stream = client_for(async sub {
         my ($scope, $receive, $send) = @_;
         await $receive->();                     # the request
-        push @seen, (await $receive->())->{type};
-        my $sent = $send->(start_event());
-        push @seen, $sent->is_ready ? 'send settled at once' : 'send settles later';
-        await $sent;
-        push @seen, $sent->is_done ? 'send succeeded' : 'send did not succeed';
+        $waiting = $receive->();
+        await $waiting;
     })->stream('/');
     $stream->close;
-    is \@seen, ['http.disconnect', 'send settles later', 'send succeeded'],
-        'a waiting receive gets the disconnect; a later send succeeds, on a later turn';
+    is [($waiting->failure)[1,2]], ['pagi.disconnected', 'client_closed'];
     is $stream->response, undef, 'and is not recorded';
     is $connection->disconnect_reason, 'client_closed', 'client_closed';
     is $connection->disconnect_detail, undef, 'with no detail';
@@ -292,30 +288,20 @@ subtest 'how a response ends' => sub {
     is $stream->response->status, 500, 'a 500';
     is [$connection->disconnect_reason, $connection->disconnect_detail], ['server_error', undef], 'server_error';
 
-    my @seen;
+    my $waiting;
     $stream = client_for(async sub {
         my ($scope, $receive, $send) = @_;
         await $send->(start_event());
         await $send->(chunk_event('a'));
         await $receive->();                     # the request
-        my $waiting = $receive->();             # waiting when the abort comes
+        $waiting = $receive->();
         $scope->{'pagi.connection'}->abort('enough');
-        push @seen, (await $waiting)->{type};
+        await $waiting;
     })->stream('/');
     is [$connection->disconnect_reason, $connection->disconnect_detail], ['app_abort', 'enough'], 'aborts: app_abort, its detail';
-    is \@seen, ['http.disconnect'], 'a waiting receive gets the disconnect';
+    is [($waiting->failure)[1,2]], ['pagi.disconnected', 'app_abort'];
     is $stream->receive_chunk, 'a', 'what was sent stays readable';
     is $stream->receive_chunk, undef, 'then undef, at once';
-
-    @seen = ();
-    client_for(async sub {
-        my ($scope, $receive, $send) = @_;
-        await $send->(start_event());
-        $scope->{'pagi.connection'}->abort('enough');
-        await $receive->();                     # the request
-        push @seen, (await $receive->())->{type};
-    })->stream('/');
-    is \@seen, ['http.disconnect'], 'a receive made after the abort gets the disconnect too';
 };
 
 subtest 'an ending is recorded when the app ends, not when the test next looks' => sub {

@@ -82,31 +82,26 @@ sub _start {
     # PAGI::Utils::_SendValidation's websocket rules) fail the returned Future --
     # a canonical test double must not accept what a real server would
     # reject -- and are never appended to the client's readable stream.
-    # Returns 'discarded' for a send the scope can no longer carry.
-    my $take_send = async sub {
+    my $send = async sub {
         my ($event) = @_;
-
         my $conn = $self->{scope}{'pagi.connection'};
-        local $conn->{_defer_notifications} = 1;
-        return 'discarded' if $conn && defined $conn->disconnect_reason && !$self->{_app_close};
+        return await PAGI::Test::_Drive::send_after_close($conn)
+            if defined $conn->disconnect_reason;
 
         if (my $err = $sv->check($event)) {
             die $err->message . "\n";
         }
 
         my $type = $event->{type} // '';
-
+        return await PAGI::Test::_Drive::send_after_close($conn)
+            if $type eq 'websocket.send' && $self->{_peer_close};
+        local $conn->{_defer_notifications} = 1;
         if ($type eq 'websocket.accept') {
             $self->{accepted} = 1;
             PAGI::Test::_Drive::signal_arrival($self);
             $conn->_mark_response_started if $conn;
         }
         elsif ($type eq 'websocket.send') {
-            # If the peer (the test side) already closed -- not the app's
-            # own websocket.close, which sv already rejected above -- a real
-            # server just drops writes to a dead socket: tolerated no-op,
-            # nothing reaches the client's readable stream.
-            return 'discarded' if $self->{closed} || $self->{_peer_close};
             push @{$self->{recv_queue}}, $event;
             PAGI::Test::_Drive::signal_arrival($self);
         }
@@ -138,17 +133,6 @@ sub _start {
             }
         }
 
-        return;
-    };
-
-    # A discarded send does no work and settles on a later turn of the event
-    # loop (PAGI::Spec, "Send Completion Contract"), awaited here, once
-    # take_send's local has been undone: an async sub cannot wait with one in
-    # effect.
-    my $send = async sub {
-        my $discarded = await $take_send->(@_);
-        $self->{scope}{'pagi.connection'}->_discarded_send if $discarded;
-        await PAGI::Test::_Drive::next_turn() if $discarded;
         return;
     };
 
@@ -353,7 +337,9 @@ sub _raise_app_failure {
     my $app = $self->{app_future};
     return $self unless $app && $app->is_ready && $app->is_failed;
     return $self if $self->{_app_failure_raised}++;
-    $app->get;
+    my $error = PAGI::Test::_Drive::app_failure($app, $self->{scope}{'pagi.connection'});
+    die $error if defined $error;
+    return $self;
 }
 
 sub close {
@@ -526,12 +512,10 @@ with ordinary C<http.response.start> and C<http.response.body> events.
 A completed refusal sets C<refused> and C<is_closed>; C<response> returns the
 captured L<PAGI::Test::Response>. It has no WebSocket Close metadata.
 
-An app that sends C<websocket.send> after the peer (the test side, via
-L</close> or L</simulate_abnormal_close>) has already closed sees the write
-silently dropped instead of failing: a real server tolerates writes racing
-a peer that has already gone away. A send after the B<app>'s own
-C<websocket.close>, by contrast, fails the Future -- the app closed the
-connection itself and knows it.
+A C<websocket.send> racing a peer Close is dropped. A send after the
+application's own C<websocket.close> fails validation. Once the transport
+ends abnormally, any later send fails on a later turn with
+C<pagi.disconnected> and the recorded reason.
 
 =head1 CONSTRUCTOR
 
