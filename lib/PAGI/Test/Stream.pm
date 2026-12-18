@@ -55,10 +55,12 @@ sub receive_chunk {
     return $got[0];
 }
 
-# Everything sent so far, as a PAGI::Test::Response; undef before the start.
+# An interrupted exchange has a result even if no status arrived.
 sub response {
     my ($self) = @_;
-    return $self->{response}{_response_started} ? $self->{response} : undef;
+    my $response = $self->{response};
+    return undef unless defined $response->status || defined $response->disconnect_reason;
+    return $response;
 }
 
 # Over: complete, left by the client, aborted, or ended by the application.
@@ -100,35 +102,10 @@ sub _captured {
     return;
 }
 
-# How the response ended. A connection still open when the application
-# ends was left by it, failed or with the response unfinished: server_error
-# (PAGI::Spec::Www, "Application Left a Response Incomplete"), as get
-# records it. One already over (complete, left by the client, aborted)
-# keeps its ending.
 sub _app_ended {
     my ($self, $app) = @_;
-    my $connection = $self->{scope}{'pagi.connection'};
-    my $validator  = $self->{validator};
-    my $error      = PAGI::Test::_Drive::app_failure($app, $connection);
-    $self->{response}->_record_exception($error) if defined $error;
-
-    if ($connection->is_connected) {
-        warn 'incomplete response: ', $validator->finalize, "\n" unless defined $error;
-        $self->_server_error_response unless $validator->started;
-        $connection->_mark_disconnected('server_error');
-    }
-
-    $connection->_deliver_notifications;
+    $self->{client}->_http_app_ended($self, $app);
     $self->_captured;
-    return;
-}
-
-# The 500 a server sends when the application fails or returns before it
-# starts a response, as get gives.
-sub _server_error_response {
-    my ($self) = @_;
-    $self->{response}->_capture_event($_) for PAGI::Test::Response::_server_error_events();
-    $self->{scope}{'pagi.connection'}->_mark_response_started;
     return;
 }
 
@@ -189,8 +166,9 @@ and every chunk has been read, it returns C<undef>.
 
 Everything sent so far, as a L<PAGI::Test::Response>: the status, headers,
 the body (read and unread), trailers, C<body_complete>, and C<exception>
-when the application failed. It doesn't wait, and it's C<undef> until the
-start has been sent.
+when the application failed. It returns C<undef> while waiting for a start.
+If the connection ends first, the response has a C<disconnect_reason> and
+its C<status> is C<undef>.
 
 =head2 close
 
@@ -202,8 +180,9 @@ A later send fails on a later turn of the event loop. Then the
 application runs until it has reacted, so whatever it does on leaving has
 happened when C<close> returns. One still running after the client's
 timeout (5 seconds) is cancelled, so it can't resume later in another
-test, and C<close> dies saying so. On a response that's already over,
-C<close> does nothing.
+test, and C<close> dies saying so. If the response has already ended,
+C<close> leaves its outcome intact. With C<raise_app_exceptions> enabled,
+C<close> raises any independent failure the application has reported.
 
 =head2 is_closed
 

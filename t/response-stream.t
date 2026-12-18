@@ -768,7 +768,9 @@ subtest 'a client that left before call: the body never runs, nothing is sent' =
     })->stream('/');
     $stream->close;
     is $ran, 0, 'the body never ran';
-    is $stream->response, undef, 'nothing was sent';
+    my $captured = $stream->response;
+    is [$captured->status, $captured->body, $captured->disconnect_reason],
+        [undef, '', 'client_closed'], 'the departure is recorded with no status or bytes';
 };
 
 subtest 'the body dies: call fails with its error, no end' => sub {
@@ -779,7 +781,6 @@ subtest 'the body dies: call fails with its error, no end' => sub {
     is [$res->status, $res->exception], [500, "broke\n"], 'before any write: no start went, so the 500 can';
     is $outcome, 'failed', 'outcome: failed';
 
-    # stream, not get: get answers any failure before the end with its 500.
     $res = PAGI::Test::Client->new(app => PAGI::Response::Stream->new(body => async sub {
         await $_[0]->write('a');
         die "broke\n";
