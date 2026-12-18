@@ -90,7 +90,7 @@ subtest 'a guarded timer is not warned about' => sub {
     is $warnings, [], 'no warning';
 };
 
-subtest 'every scope reports PAGI core 0.6' => sub {
+subtest 'every scope reports PAGI core 0.7' => sub {
     my %version;
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -103,7 +103,7 @@ subtest 'every scope reports PAGI core 0.6' => sub {
     $client->get('/');
     $client->websocket('/')->close;
     $client->sse('/')->close;
-    is \%version, { http => '0.6', websocket => '0.6', sse => '0.6' }, 'version 0.6';
+    is \%version, { http => '0.7', websocket => '0.7', sse => '0.7' }, 'version 0.7';
 };
 
 done_testing;

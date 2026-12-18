@@ -22,7 +22,7 @@ use PAGI::Test::_Drive;
 # flushed to the transport" -- this mock has no transport to flush (everything
 # is captured synchronously in-process), so there is nothing genuine to honor;
 # advertising it would be decorative, not implemented (see LIMITATIONS).
-# WebSocket and SSE refusals use ordinary http.response.* events in WWW 0.6,
+# WebSocket and SSE refusals use ordinary http.response.* events,
 # so neither needs an advertised extension.
 my %HTTP_EXTENSIONS      = ();
 my %SSE_EXTENSIONS       = ();
@@ -289,8 +289,7 @@ sub _build_scope {
 
     my $scope = {
         type         => 'http',
-        # Fixture contract: PAGI 0.6 with Www 0.6 universal connection state.
-        pagi         => { version => '0.6', spec_version => '0.7' },
+        pagi         => { version => '0.7', spec_version => '0.8' },
         http_version => '1.1',
         method       => $method,
         scheme       => 'http',
@@ -377,8 +376,7 @@ sub websocket {
     my $connection = PAGI::Test::ConnectionState->new(websocket => 1);
     my $scope = {
         type         => 'websocket',
-        # Fixture contract: PAGI 0.6 with Www 0.6 universal connection state.
-        pagi         => { version => '0.6', spec_version => '0.7' },
+        pagi         => { version => '0.7', spec_version => '0.8' },
         http_version => '1.1',
         scheme       => 'ws',
         path         => $path,
@@ -492,8 +490,7 @@ sub sse {
     my $connection = PAGI::Test::ConnectionState->new;
     my $scope = {
         type         => 'sse',
-        # Fixture contract: PAGI 0.6 with Www 0.6 universal connection state.
-        pagi         => { version => '0.6', spec_version => '0.7' },
+        pagi         => { version => '0.7', spec_version => '0.8' },
         http_version => '1.1',
         method       => $method,
         scheme       => 'http',
@@ -582,8 +579,7 @@ sub start {
 
     my $scope = {
         type          => 'lifespan',
-        # as PAGI::Server advertises it: core 0.6, lifespan 0.3
-        pagi          => { version => '0.6', spec_version => '0.3' },
+        pagi          => { version => '0.7', spec_version => '0.3' },
         state  => $self->{state},
     };
 
@@ -1017,8 +1013,9 @@ cookies, and basic protocol flows. For behavior that depends on real socket I/O,
 HTTP framing, backpressure, or server lifecycle semantics, prefer testing
 against L<PAGI::Server>.
 
-HTTP, WebSocket, and SSE fixtures advertise Www C<spec_version 0.7> and carry
-the complete per-scope C<pagi.connection> interface. A manual WebSocket/SSE
+All scopes advertise Core 0.7. HTTP, WebSocket and SSE use WWW 0.8.
+Lifespan stays at 0.3. Each WWW scope carries the complete
+C<pagi.connection> interface. A manual WebSocket/SSE
 test-side C<close> records the peer outcome; application terminal sends record
 clean completion. The streaming test objects' C<pump> method advances queued
 application work and deferred terminal notifications when a test is holding
@@ -1106,7 +1103,7 @@ there is nothing genuine to honor. Sending C<http.fullflush> through this
 mock always fails as an unadvertised extension.
 
 =item * C<websocket> -- empty (C<{}>). Ordinary C<http.response.start>
-and C<http.response.body> refusal events are core WWW 0.6 behavior.
+and C<http.response.body> refusal events are part of WWW.
 
 =back
 
