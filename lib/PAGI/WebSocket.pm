@@ -2,23 +2,20 @@ package PAGI::WebSocket;
 use v5.24;
 use warnings;
 use parent 'PAGI::HTTPConnection';
-use Carp qw(croak);
+use Carp ();
 use Future;
 use Future::AsyncAwait;
 use JSON::MaybeXS ();
 use PAGI::Headers ();
 use PAGI::Utils ();
 
-# Class::Tiny fills both slots. receive reads a message from the channel.
-sub receive;
-use Class::Tiny qw(receive send);
-use namespace::autoclean -also => ['send'];
-
 sub prepare {
     my ($self, $args) = @_;
     my $type = $self->scope->{type} // '';
-    croak "PAGI::WebSocket requires scope type 'websocket', got '$type'"
+    Carp::croak "PAGI::WebSocket requires scope type 'websocket', got '$type'"
         unless $type eq 'websocket';
+    $self->{receive} = $args->{receive};
+    $self->{send} = $args->{send};
     $self->SUPER::prepare($args);
     return;
 }
@@ -39,8 +36,7 @@ sub _was_accepted { $_[0]{accepted} }
 
 async sub accept {
     my ($self, %opts) = @_;
-    return $self if $self->is_closed;
-    croak 'WebSocket accept requires an unanswered request'
+    Carp::croak 'WebSocket accept requires an unanswered request'
         if $self->connection->response_started;
 
     my $event = {type => 'websocket.accept'};
@@ -48,15 +44,13 @@ async sub accept {
     $event->{headers} = PAGI::Headers->as_pairs($opts{headers}) if exists $opts{headers};
     await $self->{send}->($event);
 
-    # An ended scope can report success for a discarded send.
-    $self->{accepted} = 1 if !$self->is_closed || $self->connection->response_started;
+    $self->{accepted} = 1;
     return $self;
 }
 
 async sub deny {
     my ($self, $response) = @_;
-    croak 'WebSocket deny requires a live connection with no response started'
-        if $self->is_closed || $self->connection->response_started;
+    Carp::croak 'Cannot deny after a response started' if $self->connection->response_started;
     my $app = $response->to_app;
     await $app->($self->scope, $self->{receive}, $self->{send});
     return $self;
@@ -66,7 +60,7 @@ async sub close {
     my ($self, $code, $reason) = @_;
     unless ($self->{close_send}) {
         return $self if $self->is_closed;
-        croak 'WebSocket close requires accept; use deny before accept' unless $self->is_connected;
+        Carp::croak 'WebSocket close requires accept; use deny before accept' unless $self->{accepted};
         $self->{close_send} = Future->call($self->{send}, {
             type => 'websocket.close', code => $code // 1000,
             reason => PAGI::Utils::stringified($reason, 'close reason') // '',
@@ -78,9 +72,9 @@ async sub close {
 
 async sub _emit {
     my ($self, $event) = @_;
-    my $state = $self->connection_state;
-    croak 'WebSocket requires a completed accept' if $state eq 'connecting';
-    croak 'Cannot send on closed WebSocket' unless $state eq 'connected';
+    Carp::croak 'WebSocket requires a completed accept' unless $self->{accepted};
+    Carp::croak 'Cannot send on closed WebSocket'
+        if $self->{close_send} || $self->connection->response_complete;
     await $self->{send}->($event);
     return $self;
 }
@@ -93,7 +87,7 @@ async sub send_text {
 async sub send_bytes {
     my ($self, $bytes) = @_;
     $bytes = PAGI::Utils::stringified($bytes, 'bytes');
-    utf8::downgrade($bytes, 1) or croak 'send_bytes requires encoded bytes';
+    utf8::downgrade($bytes, 1) or Carp::croak 'send_bytes requires encoded bytes';
     return await $self->_emit({type => 'websocket.send', bytes => $bytes});
 }
 
@@ -117,7 +111,7 @@ sub keepalive {
 async sub receive {
     my ($self) = @_;
     return undef if $self->is_closed;
-    croak 'WebSocket requires a completed accept' unless $self->{accepted};
+    Carp::croak 'WebSocket requires a completed accept' unless $self->{accepted};
     while (my $event = await $self->{receive}->()) {
         # The initial connect may still be queued when the app accepts.
         next if $event->{type} eq 'websocket.connect' && $self->is_connected;
@@ -147,7 +141,7 @@ async sub receive_json {
 
 async sub each_message {
     my ($self, $callback) = @_;
-    croak 'WebSocket requires a completed accept' if $self->connection_state eq 'connecting';
+    Carp::croak 'WebSocket requires a completed accept' if $self->connection_state eq 'connecting';
     while ($self->is_connected) {
         my $event = await $self->receive;
         last unless $event && $self->is_connected;
@@ -213,7 +207,6 @@ PAGI::WebSocket - Accept, use and close a PAGI WebSocket connection
         await $ws->each_text(async sub ($text) {
             await $ws->send_text($text);
         });
-        await $ws->close if $ws->is_connected;
         return;
     };
 
@@ -230,7 +223,7 @@ The handler can inspect any of them before answering the handshake.
 
 Give C<scope>, C<receive> and C<send> by name. Each call returns a new
 object bound to those channels. The scope must have type C<websocket> and
-a C<pagi.connection> implementing the PAGI 0.7 connection contract.
+a C<pagi.connection> from a server implementing PAGI WWW 0.8.
 One handler owns the handshake. Choose C<accept> or C<deny> and await
 it before sharing the socket. Do not race the two answers or cancel a
 handshake in progress. Pass the same socket to handlers and broadcasters.
@@ -254,13 +247,17 @@ Before acceptance, send an HTTP response to the client.
     await $ws->deny(PAGI::Response::Text->new(status => 403, content => 'Members only'));
 
 Supply a response or an application object with C<to_app>. The refusal
-runs on the original scope, receive and send.
+runs on the original scope with this helper's callbacks. If the peer
+leaves while authorization is pending, an unanswered request can still
+reach the refusal app. Its first interrupted send fails.
 
 =head2 close
 
 C<await $ws-E<gt>close(1000, 'done')> waits for the local close send.
 The defaults are 1000 and an empty reason. Concurrent closes join one send.
 The client may still be completing its half of the handshake.
+Cancelling one waiter leaves the shared close send running. Calling
+C<close> after the scope has ended requires no second Close.
 
 C<< await $ws->connection->end_future >> returns the disconnect reason,
 or C<undef> on clean completion. Read the peer's close code and reason
@@ -320,11 +317,16 @@ A subclass that needs stable key ordering can configure its own codec:
 
 =head2 Send failures
 
-Await each send. A failure propagates to the caller. A successful send
-means the server finished handling the event. The peer may already have
-left. If a notification is optional, handle the error where you send it.
+Await each send. An interrupted accept or data send fails with category
+C<pagi.disconnected> and the scope's C<disconnect_reason> as the first
+detail. A successful send cannot establish that the peer got the bytes.
+The server may finish acceptance before middleware finishes its own work.
+If that wrapped send succeeds, the session existed even if the client
+has since left.
 
-    return unless $ws->is_connected;
+Sending data before acceptance, after a local close or after a clean peer
+Close is a sequencing error. An optional notification can handle its own
+failure.
     eval { await $ws->send_json($notice); 1 }
         or warn "Notification failed: $@";
 
@@ -502,5 +504,10 @@ awaited consumer. L<PAGI::SSE/Follow a live feed> shows how to do this.
     }
 
 Construct the subclass after the route has populated C<path_params>.
+To wrap either callback, read or replace C<< $args->{receive} >> or
+C<< $args->{send} >> B<before> calling C<SUPER::prepare($args)>.
+This release first stores those private callbacks in C<prepare>.
+Subclasses that previously read the object's private fields on entry
+should now use the arguments.
 
 =cut

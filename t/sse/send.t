@@ -64,4 +64,25 @@ my $client = PAGI::Test::Client->new(app => async sub {
     await $feed->close;
 });
 $client->sse('/');
+for my $when (qw(before during)) {
+    subtest "drop $when a data send" => sub {
+        my $gate = Future->new;
+        my @sent;
+        my $feed = PAGI::SSE->new(scope => sse_scope(), receive => sub { die }, send => sub {
+            push @sent, $_[0]{type};
+            return $_[0]{type} eq 'sse.start' ? Future->done : $gate;
+        });
+        $feed->start->get;
+        $feed->connection->_mark_disconnected('client_closed') if $when eq 'before';
+        my $write = $feed->send('ready');
+        $feed->connection->_mark_disconnected('client_closed') if $when eq 'during';
+        ok !$write->is_ready, 'the send owns the failure';
+        my @lost = ("lost\n", 'pagi.disconnected', 'client_closed', 'trace');
+        $gate->fail(@lost) unless $write->is_ready;
+        is [$write->failure], \@lost;
+        is \@sent, [qw(sse.start sse.send)];
+        ok $feed->_was_accepted && !$feed->is_connected;
+    };
+}
+
 done_testing;

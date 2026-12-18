@@ -2,23 +2,21 @@ package PAGI::SSE;
 use v5.24;
 use warnings;
 use parent 'PAGI::HTTPConnection';
-use Carp qw(croak);
+use Carp ();
+use Class::Tiny { keepalive_interval => 0 };
 use Future;
 use Future::AsyncAwait;
 use JSON::MaybeXS ();
 use PAGI::Headers ();
 use PAGI::Utils ();
 
-# send writes an event. The raw channels stay private.
-sub send;
-use Class::Tiny qw(receive send), { keepalive_interval => 0 };
-use namespace::autoclean -also => ['receive'];
-
 sub prepare {
     my ($self, $args) = @_;
     my $type = $self->scope->{type} // '';
-    croak "PAGI::SSE requires scope type 'sse', got '$type'"
+    Carp::croak "PAGI::SSE requires scope type 'sse', got '$type'"
         unless $type eq 'sse';
+    $self->{receive} = $args->{receive};
+    $self->{send} = $args->{send};
     $self->SUPER::prepare($args);
     return;
 }
@@ -39,16 +37,14 @@ sub _was_accepted { $_[0]{started} }
 
 async sub start {
     my ($self, %opts) = @_;
-    return $self if $self->is_closed;
-    croak 'SSE start requires an unanswered request'
+    Carp::croak 'SSE start requires an unanswered request'
         if $self->connection->response_started;
 
     my $event = {type => 'sse.start', status => $opts{status} // 200};
     $event->{headers} = PAGI::Headers->as_pairs($opts{headers}) if exists $opts{headers};
     await $self->{send}->($event);
 
-    # An ended scope can report success for a discarded send.
-    $self->{started} = 1 if !$self->is_closed || $self->connection->response_started;
+    $self->{started} = 1;
     my $interval = $self->keepalive_interval;
     await $self->keepalive($interval) if $interval > 0 && $self->is_started;
     return $self;
@@ -56,8 +52,7 @@ async sub start {
 
 async sub decline {
     my ($self, $response) = @_;
-    croak 'SSE decline requires a live connection with no response started'
-        if $self->is_closed || $self->connection->response_started;
+    Carp::croak 'Cannot decline after a response started' if $self->connection->response_started;
     my $app = $response->to_app;
     await $app->($self->scope, $self->{receive}, $self->{send});
     return $self;
@@ -67,7 +62,7 @@ async sub close {
     my ($self, %opts) = @_;
     unless ($self->{close_send}) {
         return $self if $self->is_closed;
-        croak 'SSE close requires a started stream; use decline before start' unless $self->is_started;
+        Carp::croak 'SSE close requires a started stream; use decline before start' unless $self->{started};
         my $event = {type => 'sse.close'};
         $event->{reason} = $opts{reason} if defined $opts{reason};
         $self->{close_send} = Future->call($self->{send}, $event);
@@ -83,7 +78,9 @@ sub json_codec {
 
 async sub _emit {
     my ($self, $event) = @_;
-    croak 'SSE requires a completed start' unless $self->is_started;
+    Carp::croak 'SSE requires a completed start' unless $self->{started};
+    Carp::croak 'Cannot send on closed SSE stream'
+        if $self->{close_send} || $self->connection->response_complete;
     await $self->{send}->($event);
     return $self;
 }
@@ -159,15 +156,15 @@ PAGI::SSE - Answer a PAGI server-sent events request and send events
 
         await $sse->start;
         for my $i ($from .. $#steps) {
-            last unless $sse->is_started;
             await $sse->send_event(event => 'progress', id => $i + 1, data => $steps[$i]);
         }
-        await $sse->close if $sse->is_started;
+        await $sse->close;
         return;
     };
 
 =head1 DESCRIPTION
 
+This helper requires a server implementing PAGI WWW 0.8.
 One SSE helper serves one C<sse> request. Inspect the request, then choose
 an HTTP response with C<decline> or an event stream with C<start>. Await
 C<start> before handing the helper to producers. Each send returns a Future
@@ -177,6 +174,12 @@ The helper inherits URI, cookies, headers, query parameters, application
 state and route parameters from L<PAGI::HTTPConnection>. A framework can
 subclass C<PAGI::SSE> and call C<SUPER::prepare($args)> before adding its
 own fields. Pass the constructed object to code sharing this stream.
+
+To wrap a channel, read or replace C<< $args->{send} >> or
+C<< $args->{receive} >> B<before> calling C<SUPER::prepare($args)>.
+This release first stores those private callbacks in C<prepare>.
+Subclasses that previously read the object's private fields on entry
+should now use the arguments.
 
 =head1 REQUEST AND HANDSHAKE
 
@@ -198,7 +201,9 @@ task. Do not race the two answers or cancel a handshake in progress.
 
 C<< await $sse->decline($response) >> delegates to a response or an
 application object with C<to_app> using the original scope and channels.
-If start fails, the handler can still decline an unanswered live request.
+If the start send fails, the handler can still decline an unanswered
+request. A peer may leave while authorization is pending. The refusal
+app can still run and its first interrupted send will fail.
 The 204 in the synopsis tells a returning browser to stop reconnecting.
 
 =head1 SENDING EVENTS
@@ -246,12 +251,17 @@ Browsers consume comments without dispatching a message to the page.
 
 Pass C<< keepalive_interval => 20 >> to C<new> to enable periodic comments
 as part of C<start>. The default is zero. A declined request sends no
-keepalive. L<PAGI::App::Endpoint::SSE> uses this option for its streams.
+keepalive. The session begins when the start send succeeds. If the
+initial keepalive then fails, C<start> propagates that failure and
+L<PAGI::App::Endpoint::SSE> still awaits session cleanup.
 
 =head2 Send failures
 
-Await each send. A failure reaches the caller. A successful send means
-the server finished handling the event, even if the subscriber left.
+Await each send. An interrupted start, keepalive or data send fails with
+category C<pagi.disconnected> and the scope's C<disconnect_reason> as its
+first detail. A successful send cannot establish that the subscriber got
+the bytes. Sending data before starting or after a local or clean close
+is a sequencing error.
 For a publisher with several subscribers, see
 L</Broadcast one job's progress to several tabs>.
 
@@ -268,7 +278,9 @@ L<PAGI::WebSocket/Watching the transport>. The same examples work
 with C<< $sse->send_json >>.
 
 C<< await $sse->close >> waits for the terminal send. Concurrent closes
-join that send. An optional C<< reason => 'job_complete' >> supplies
+join that send. Cancelling one waiter leaves the shared send running.
+Calling C<close> on an ended scope requires no further send.
+An optional C<< reason => 'job_complete' >> supplies
 server-side diagnostics. If the close send fails, let the failure reach the
 server so it can end the scope. Closing the current stream allows the browser to
 reconnect. To convey a final message to the page, send it before closing.
@@ -291,11 +303,11 @@ as the event ID. The third uses C<send_json> even for scalars, so the
 string C<ready> appears on the wire as C<data: "ready">. For cleanup in
 an endpoint, see C</feed> in F<examples/endpoint/sse.pl>.
 
-Here the feed subscription provides an awaitable C<next_item> and
-C<unsubscribe>. Acquire the subscription after starting the stream.
-Here the private subscription has a synchronous C<stop> that wakes a
-pending read with C<undef>. C<pipe_from> never stops a borrowed feed. The application awaits unsubscribe
-after a disconnect, a send failure, or the final item.
+The private subscription provides an awaitable C<next_item> and
+C<unsubscribe>. Acquire it after starting the stream. Its synchronous
+C<stop> wakes a pending read with C<undef>. C<pipe_from> never stops
+a borrowed feed. The application awaits unsubscribe after a disconnect,
+a send failure, or the final item.
 
     await $sse->start;
     return unless $sse->is_started;
@@ -438,12 +450,15 @@ C<publish_progress> to deliver that update to its local tabs.
 =head2 Read a POST before choosing a response
 
 Read request bytes from the C<$receive> passed to the handler. An empty
-chunk can precede more data. C<more> tells you whether to read again.
+chunk can precede more data. Only a final C<sse.request> with C<more>
+false or absent establishes complete input. Keep the bytes it carries.
+An interrupted read fails. An early clean response also leaves the input
+incomplete if the reader has yet to see that final event.
 
     my $topic = '';
     while (1) {
         my $event = await $receive->();
-        return if $event->{type} eq 'sse.disconnect';
+        die "Incomplete SSE body\n" unless $event->{type} eq 'sse.request';
         $topic .= $event->{body} // '';
         last unless $event->{more};
     }

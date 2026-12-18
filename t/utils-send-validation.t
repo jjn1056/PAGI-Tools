@@ -810,4 +810,30 @@ subtest 'fields are checked before the sequence' => sub {
         "http.response.start 'status' must be 200 to 599 (got '101')", 'a bad refusal after accept: its field';
 };
 
+subtest 'both senders reject malformed session events' => sub {
+    eval { require PAGI::Server::EventValidator; 1 } or do {
+        plan skip_all => 'optional PAGI::Server is not installed'
+            if $@ =~ /^Can't locate PAGI\/Server\/EventValidator\.pm /;
+        die $@;
+    };
+    plan skip_all => 'validator comparison needs PAGI::Server 0.003000'
+        unless eval { PAGI::Server::EventValidator->VERSION('0.003000'); 1 };
+    for my $case (
+        [websocket => 'accept', {type => 'websocket.send', bytes => "\x{2600}"}],
+        [websocket => 'accept', {type => 'websocket.close', code => 'bad'}],
+        [sse => 'start', {type => 'sse.send', data => 'row', retry => -1}],
+        [sse => 'start', {type => 'sse.send', data => 'row', id => "x\ny"}],
+    ) {
+        my ($type, $start, $bad) = @$case;
+        my $tester = PAGI::Utils::_SendValidation->new(scope_type => $type);
+        my $validate = $type eq 'websocket' ? \&PAGI::Server::EventValidator::validate_websocket_send
+                                           : \&PAGI::Server::EventValidator::validate_sse_send;
+        my $opening = {type => "$type.$start"};
+        is $tester->check($opening), undef;
+        ok lives { $validate->($opening, {}) }, 'valid opening accepted by Server';
+        ok $tester->check($bad), "test client rejects $bad->{type}";
+        ok dies { $validate->($bad, {}) }, "Server rejects $bad->{type}";
+    }
+};
+
 done_testing;
