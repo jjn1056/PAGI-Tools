@@ -74,6 +74,7 @@ handler gets a [PAGI::WebSocket](https://metacpan.org/pod/PAGI%3A%3AWebSocket); 
 
     use Future::AsyncAwait;
     use PAGI::Tools qw(compose response route websocket);
+    use PAGI::Response::NDJSON;
 
     async sub user {
         my ($request) = @_;
@@ -84,10 +85,9 @@ handler gets a [PAGI::WebSocket](https://metacpan.org/pod/PAGI%3A%3AWebSocket); 
     # client to keep up, and the loop stops if the client goes away.
     async sub export {
         my ($request) = @_;
-        return response('NDJSON', async sub {
+        return PAGI::Response::NDJSON->new(body => async sub {
             my ($writer) = @_;
             for my $n (1 .. 3) {
-                last if $writer->is_disconnected;
                 await $writer->write_item({ n => $n });
             }
         });
@@ -310,19 +310,22 @@ subscription. For long private timers, see `elapsed` in
 lets a viewer stop waiting for [shared work](examples/response/shared-report.pl).
 In the [Report room](examples/report-room/README.md), disconnect either
 viewer while a SQLite transaction is in progress, then rejoin to see its
-outcome. Check the connection before sending again. Await sends, required
-writes and cleanup directly.
-[WebSocket](lib/PAGI/WebSocket.pm) callers choose text, binary or JSON.
+outcome.
+
+Await each read and write. A lost connection fails HTTP and SSE reads
+and sends on all three protocols with `pagi.disconnected`. WebSocket
+reads still report the peer's close. A failed send may have delivered
+some bytes. Check `is_connected` before starting expensive optional work.
+The client can leave between that check and a send. Await required work
+and cleanup even if the client has gone.
 
 # REQUIREMENTS
 
-PAGI-Tools targets
-[PAGI::Spec::Www](https://metacpan.org/pod/PAGI%3A%3ASpec%3A%3AWww) **0.7**.
-The server supplies removable `on_disconnect`, `on_complete` and `on_end`
-registrations on HTTP, WebSocket and SSE connections
-and processes each scope's sends in call order. [PAGI::Server](https://metacpan.org/pod/PAGI%3A%3AServer), the
-reference implementation, reports `$scope->{pagi}{spec_version}` as `0.7`. Tools
-checks no versions: until 1.0, use the newest of each.
+Use a server implementing PAGI Core **0.7** and
+[PAGI::Spec::Www](https://metacpan.org/pod/PAGI%3A%3ASpec%3A%3AWww) **0.8**.
+Upgrade the server and Tools together. Tools assumes these semantics
+without negotiating a version. An older server may silently discard a
+send that a producer expects to fail. See [Upgrading](UPGRADING.md).
 
 # SEE ALSO
 
