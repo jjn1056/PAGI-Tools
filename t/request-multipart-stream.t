@@ -109,15 +109,33 @@ subtest 'validate before claiming and claim only once' => sub {
     like dies { $req->multipart_stream }, qr/claimed/;
 };
 
+subtest 'the affected part read fails while the file is still arriving' => sub {
+    my $pending = Future->new;
+    my @reads = (Future->done({type => 'http.request', body => $first.$second.('x' x 512), more => 1}), $pending);
+    my $parts = request($type, sub { shift(@reads) // die 'extra receive' })->multipart_stream;
+    $parts->next->get;
+    my $part = $parts->next->get;
+    ok length($part->next_chunk->get), 'file bytes arrived';
+    my $next = $part->next_chunk;
+    ok !$next->is_ready;
+    my @failure = ("read failed\n", 'pagi.disconnected', 'client_closed', 'extra');
+    $pending->fail(@failure);
+    is [$next->failure], \@failure;
+    is [$part->next_chunk->failure], \@failure;
+    is [$parts->next->failure], \@failure;
+};
+
 subtest 'HTTP completion and failures' => sub {
     is request($type, chunks(''))->multipart_stream->next->get, undef, 'normal empty body';
     for my $before ('', $first, $body) {
+        my @failure = ("interrupted\n", 'pagi.disconnected', 'client_closed', 'extra');
         my @events = (Future->done({type => 'http.request', body => $before, more => 1}),
-            Future->done({type => 'http.disconnect'}));
+            Future->fail(@failure));
         my $parts = request($type, sub { shift(@events) // die 'extra receive' })->multipart_stream;
-        my $error = dies { 1 while defined $parts->next->get };
-        isa_ok $error, ['PAGI::Exception::ClientDisconnect'];
-        is dies { $parts->next->get }, exact_ref($error), 'same disconnect on retry';
+        my $next = $parts->next;
+        $next = $parts->next while $next->is_done && defined $next->get;
+        is [$next->failure], \@failure, 'the HTTP read must finish even after the closing boundary';
+        is [$parts->next->failure], \@failure, 'same failure on the next pull';
     }
     my $final = Future->new;
     my @events = (Future->done({type => 'http.request', body => $body, more => 1}), $final);

@@ -126,7 +126,13 @@ subtest 'disconnect and cancellation release unpublished tempfiles' => sub {
         my @tempfiles = glob("$dir/*");
         is scalar(@tempfiles), 2, 'one completed file and one partial file';
         if ($cancel) { $b->cancel; ok $pending->is_cancelled }
-        else { $pending->done({type=>'http.disconnect'}); isa_ok dies { $a->get }, ['PAGI::Exception::ClientDisconnect'] }
+        else {
+            my @failure = ("interrupted\n", 'pagi.disconnected', 'client_closed', 'extra');
+            $pending->fail(@failure);
+            is [$a->failure], \@failure, 'uploads retain the receive failure';
+            is [$b->failure], \@failure, 'form parameters see the same failure';
+            is [$r->upload('avatar')->failure], \@failure, 'a later upload lookup fails too';
+        }
         ok $a->is_ready && $b->is_ready;
         ok dies { $r->uploads->get };
         is [glob("$dir/*")], [];

@@ -45,22 +45,24 @@ my $bytes = "\x00\x85\xA0\xC3\xA0\xC9";
     is $_->get, $bytes . '0', "$type buffered bytes" for $a, $b, $req->body;
     is $calls, 2, 'cached result';
 
-    my $state = PAGI::Test::ConnectionState->new;
-    $state->_mark_disconnected('client_closed');
-    my @partial = (
-        { type => "$type.request", body => '0', more => 1 },
-        { type => "$type.disconnect" },
-    );
-    my $partial = PAGI::Request->new(scope => { %$scope, 'pagi.connection' => $state },
-        receive => sub { die 'read after disconnect' unless @partial; Future->done(shift @partial) });
-    for (1 .. 2) {
-        my $error = dies { $partial->body->get };
-        isa_ok $error, ['PAGI::Exception::ClientDisconnect'];
-        is $error->reason, 'client_closed', 'buffered read retains the disconnect reason' if ref $error;
+    my @failure = ("upload interrupted\n", 'pagi.disconnected', 'client_closed', 'extra');
+    for my $prefix ('', 'part') {
+        my $last = Future->new;
+        my @reads = ($last);
+        unshift @reads, Future->done({ type => 'http.request', body => $prefix, more => 1 })
+            if length $prefix;
+        my $partial = PAGI::Request->new(scope => $scope,
+            receive => sub { shift(@reads) // die 'read after disconnect' });
+        my $call = $partial->body;
+        ok !$call->is_ready, 'still waiting for the final request event';
+        $last->fail(@failure);
+        is [$call->failure], \@failure, 'an interruption fails the affected read';
+        is [$partial->body->failure], \@failure, 'buffered read retains the whole failure';
     }
     for my $end ({ type => "$type.disconnect" }, undef) {
         my $lost = PAGI::Request->new(scope => $scope, receive => sub { Future->done($end) });
-        isa_ok dies { $lost->body->get }, ['PAGI::Exception::ClientDisconnect'], 'disconnect before the first byte';
+        my $expected = defined $end ? qr/Incomplete HTTP body/ : qr/unexpected request-body event/;
+        like dies { $lost->body->get }, $expected, 'clean end or missing event before the first byte';
     }
     my @end = ({ type => "$type.request" }, { type => "$type.disconnect" });
     my $empty = PAGI::Request->new(scope => $scope, receive => sub { Future->done(shift @end) });
@@ -95,6 +97,33 @@ my $broken = PAGI::Request->new(scope => { type => 'http' }, receive => sub {
 });
 like dies { $broken->body->get }, qr/receive failed/, 'receive failure propagates' for 1 .. 2;
 is $calls, 1, 'failed input is not consumed again';
+
+subtest 'the interrupted upload recipe passes every detail to its caller' => sub {
+    skip_all 'examples use Perl 5.40' if $] < 5.040;
+    open my $fh, '<', $INC{'PAGI/Request.pm'} or die $!;
+    my $pod = do { local $/; <$fh> };
+    my ($code) = $pod =~ /^    (async sub read_upload .*?^    \})/ms;
+    ok $code, 'found the upload recipe' or return;
+    my $read = eval "use feature 'signatures'; use Future::AsyncAwait;\n$code\n" . '\&read_upload';
+    die $@ unless $read;
+    my @failure = ("upload interrupted\n", 'pagi.disconnected', 'client_closed', 'extra');
+    my $warnings = warnings {
+        for my $failure (undef, \@failure, ["parse error\n", 'parse_error']) {
+            my $held = Future->new;
+            my $req = PAGI::Request->new(scope => {type => 'http'}, receive => sub { $held });
+            my $call = $read->($req);
+            ok !$call->is_ready, 'the recipe waits for the read';
+            if ($failure) {
+                $held->fail(@$failure);
+                is [$call->failure], $failure;
+            } else {
+                $held->done({type => 'http.request', body => '0'});
+                is $call->get, '0';
+            }
+        }
+    };
+    is $warnings, ["Upload interrupted (client_closed)\n"], 'only the interrupted read is logged';
+};
 
 subtest 'binary echo example' => sub {
     skip_all 'examples use Perl 5.40' if $] < 5.040;
