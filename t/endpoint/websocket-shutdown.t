@@ -24,9 +24,15 @@ use PAGI::Lifespan;
 {
     package Local::AuditedSocket;
     use parent 'PAGI::App::Endpoint::WebSocket';
-    use Class::Tiny qw(entered release trace);
+    use Class::Tiny qw(entered release trace working reply);
 
-    async sub on_receive { die "invalid command\n" }
+    async sub on_receive {
+        my ($self, $ws) = @_;
+        die "invalid command\n" unless $self->working;
+        $self->working->done;
+        await $self->reply;
+        await $ws->send_text('ready');
+    }
     async sub on_disconnect {
         my ($self, $ws, $code) = @_;
         $self->entered->done($code);
@@ -46,21 +52,27 @@ sub wait_for {
     return $bounded->get;
 }
 
-for my $mode (qw(handler_error peer_close)) {
+for my $mode (qw(handler_error peer_close failed_write)) {
     subtest $mode => sub {
         my $dir = tempdir(CLEANUP => 1);
         my $path = "$dir/audit.log";
         my $audit;
         my ($ended, $entered, $release) = map { Future->new } 1 .. 3;
         my (@trace, @errors, $application);
+        my $lost = $mode eq 'failed_write';
+        my $working = $lost ? Future->new : undef;
+        my $reply_gate = Future->new;
         my $endpoint = Local::AuditedSocket->new(
+            working => $working, reply => $reply_gate,
             entered => $entered, release => $release, trace => \@trace);
         my $dispatch = sub {
             my ($scope, $receive, $send) = @_;
             $scope->{'pagi.connection'}->on_end(sub { $ended->done(@_) });
             $application = $endpoint->call(@_);
             $application->on_ready(sub {
-                push @trace, $application->is_failed ? $application->failure : 'returned';
+                push @trace, $application->is_failed
+                    ? ($lost ? [($application->failure)[1,2]] : scalar $application->failure)
+                    : 'returned';
             });
             return $application;
         };
@@ -99,9 +111,17 @@ for my $mode (qw(handler_error peer_close)) {
         like wait_for($reply, 'upgrade'), qr{^HTTP/1\.1 101 };
         my $failing = $mode eq 'handler_error';
         my $frame = Protocol::WebSocket::Frame->new(masked => 1,
-            type => $failing ? 'text' : 'close', buffer => $failing ? 'bad' : pack('n', 1000));
+            type => $failing || $lost ? 'text' : 'close',
+            buffer => $failing || $lost ? 'command' : pack('n', 1001) . 'server_error');
         $stream->write($frame->to_bytes);
-        is wait_for($entered, 'cleanup entry'), $failing ? 1011 : 1000;
+        if ($lost) {
+            wait_for($working, 'handler entry');
+            $stream->close_now;
+            wait_for($ended, 'client departure');
+            ok !$entered->is_ready, 'the handler still owns its work';
+            $reply_gate->done;
+        }
+        is wait_for($entered, 'cleanup entry'), $failing ? 1011 : $lost ? 1006 : 1001;
         ok !$ended->is_ready, 'handler failed before transport end' if $failing;
 
         my $shutdown = $server->shutdown;
@@ -110,12 +130,14 @@ for my $mode (qw(handler_error peer_close)) {
         ok defined fileno($audit), 'lifespan resources are still open';
         $release->done;
         wait_for($shutdown, 'graceful shutdown');
-        is \@trace, ['wrote audit', $failing ? "invalid command\n" : 'returned', 'closed audit'];
+        my $result = $failing ? "invalid command\n" : $lost ? ['pagi.disconnected', 'client_closed'] : 'returned';
+        is \@trace, ['wrote audit', $result, 'closed audit'];
+        is \@errors, [], 'no error for a peer departure' unless $failing;
         my @handler_errors = grep { /invalid command/ } @errors;
         is scalar(@handler_errors), $failing ? 1 : 0, 'server observed original handler error';
         open my $check, '<', $path or die "read audit: $!";
         is [<$check>], ["visit ended\n"], 'visit recorded exactly once';
-        $stream->close_now;
+        $stream->close_now unless $lost;
         $loop->remove($server);
     };
 }

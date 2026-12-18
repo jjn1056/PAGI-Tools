@@ -99,10 +99,14 @@ Call C<< await $sse->start >> before sending events or registering a
 subscription. To refuse the request, return C<< await $sse->decline($response) >>.
 See L<PAGI::SSE/REQUEST AND HANDSHAKE>.
 
-An override must start or decline a live request. Returning from the hook
-with a started stream keeps it open until the client
-leaves. For a finite stream, await the final event and C<< await $sse->close >>
-in the hook.
+An override must start or decline a live request. Middleware that
+answers with HTTP in place of C<sse.start> must stop dispatch or fail
+the wrapped start send. Returning success would tell the endpoint a
+session exists.
+
+Returning from the hook with a started stream keeps it open until the
+client leaves. For a finite stream, await the final event and
+C<< await $sse->close >> in the hook.
 
 Dispatch waits for the hook to finish if the subscriber leaves. Give
 external work a timeout. After a successful start, use
@@ -111,22 +115,26 @@ For named events, get the item with
 C<< my $item = await $subscription->next_item >>,
 check C<is_started> and await the send separately. Keep each subscription
 with its own stream. If a read can wait indefinitely, arrange to wake it
-on C<on_end> as shown in L<PAGI::SSE/Follow a live feed>. Release it in C<on_disconnect> after the last send
-settles. See L<PAGI::SSE/Follow a live feed>.
+on C<on_end> as shown in L<PAGI::SSE/Follow a live feed>. Release it
+in C<on_disconnect> after the last send settles.
 
 =head2 on_disconnect($sse, $reason, $detail)
 
 After a successful start, dispatch awaits this hook once when the client
 leaves, the endpoint closes the stream, or the handler fails. The default
-is an async no-op. A declined request or failed start has no subscription
-to clean up. Setup that acquires resources before starting owns their cleanup.
+is an async no-op. A refusal or a failed C<sse.start> send creates no
+session. Setup owns any resources acquired before that send succeeds.
+A failed initial keepalive comes after the session starts, so dispatch
+still awaits the hook.
 
 The last two arguments come from the connection. A client disconnect can
 supply C<client_closed> and diagnostic detail. Both can be undefined on a
 clean close or when a handler fails while the peer is still connected.
-A handler error propagates after cleanup. If cleanup alone fails, its
-exception propagates. If both fail, dispatch warns about the cleanup error
-and preserves the handler error.
+An interrupted write propagates after cleanup, including its
+C<pagi.disconnected> category and all details. If cleanup fails on a
+normal exit or while handling a disconnect, the cleanup error reaches
+the caller. If a handler fault and cleanup both fail independently,
+dispatch warns about cleanup and preserves the handler error.
 
 The application Future includes this hook, so graceful shutdown can wait
 for an asynchronous unsubscribe within the server's shutdown deadline.

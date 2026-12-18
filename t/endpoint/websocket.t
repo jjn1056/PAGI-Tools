@@ -233,15 +233,18 @@ subtest 'terminal delivery can precede settlement of the accept send' => sub {
         });
         $conn->_mark_disconnected('read_error');
         ok !$call->is_ready, 'awaits the actual handshake result';
-        $handshake->done;
         if ($admitted) {
+            $handshake->done;
             is \@codes, [1006], 'a successfully admitted session runs its hook';
             ok !$call->is_ready;
             $cleanup->done;
+            ok $call->is_done;
         } else {
-            is \@codes, [], 'a send discarded by the server established no session';
+            my @lost = ("lost\n", 'pagi.disconnected', 'read_error', 'upgrade');
+            $handshake->fail(@lost);
+            is \@codes, [], 'a failed send established no session';
+            is [$call->failure], \@lost;
         }
-        ok $call->is_done;
     }
 };
 
@@ -425,6 +428,83 @@ subtest 'a standalone cleanup failure propagates' => sub {
     my $endpoint = Local::Socket->new(disconnect => async sub { die "unsubscribe failed\n" });
     my $peer = PAGI::Test::Client->new(app => $endpoint->to_app)->websocket('/');
     is dies { $peer->close }, "unsubscribe failed\n";
+};
+
+for my $case (qw(receive before_write during_write cleanup_error audit_error wrong_reason)) {
+    subtest "accepted socket ends during $case" => sub {
+        my $scope = ws_scope();
+        my $conn = $scope->{'pagi.connection'};
+        my ($write, $cleanup) = (Future->new, Future->new);
+        my (@sent, @hooks, @warnings);
+        local $SIG{__WARN__} = sub { push @warnings, @_ };
+        my $ep = Local::Reader->new(
+            receive => async sub {
+                my ($ws, $text) = @_;
+                $conn->_mark_disconnected('client_closed') if $case eq 'before_write';
+                await $ws->send_text($text);
+            },
+            disconnect => async sub {
+                my ($ws, $code) = @_;
+                push @hooks, [$code, $ws->close_code, $ws->close_reason];
+                await $cleanup;
+            },
+        );
+        my $input = $case eq 'receive'
+            ? {type => 'websocket.disconnect', code => 1006, reason => 'client_closed'}
+            : {type => 'websocket.receive', text => 'hello'};
+        my $app = $ep->to_app->($scope, receive_from($scope, $input), sub {
+            push @sent, $_[0]{type};
+            return $write unless $_[0]{type} eq 'websocket.accept';
+            $conn->_mark_response_started;
+            return Future->done;
+        });
+        my @failure = ("lost peer\n", 'pagi.disconnected', 'client_closed', 'trace');
+        $failure[1] = 'audit' if $case eq 'audit_error';
+        $failure[2] = 'app_abort' if $case eq 'wrong_reason';
+        if ($case ne 'receive') {
+            $conn->_mark_disconnected('client_closed') if $conn->is_connected;
+            is \@hooks, [], 'send settles before cleanup';
+            $write->fail(@failure);
+        }
+        my $code = $case eq 'audit_error' || $case eq 'wrong_reason' ? 1011 : 1006;
+        is \@hooks, [[$code, 1006, undef]], 'only handler faults use 1011';
+        ok !$app->is_ready, 'dispatch awaits the hook';
+        if ($case eq 'cleanup_error') {
+            @failure = ("audit storage failed\n", 'storage', 'session');
+            $cleanup->fail(@failure);
+        } else {
+            $cleanup->done;
+        }
+        if ($case eq 'receive') {
+            ok $app->is_done, 'receive consumed the disconnect event';
+            is \@sent, ['websocket.accept'];
+        } else {
+            is [$app->failure], \@failure;
+            is \@sent, [qw(websocket.accept websocket.send)], 'no second close';
+        }
+        is scalar @hooks, 1;
+        is \@warnings, [];
+    };
+}
+
+subtest 'a handler fault preserves peer Close metadata' => sub {
+    my $scope = ws_scope();
+    my $blocked = Future->new;
+    my @ended;
+    my $ep = Local::Reader->new(
+        receive => sub { $blocked },
+        disconnect => async sub {
+            my ($ws, $code) = @_;
+            push @ended, [$code, $ws->close_code, $ws->close_reason];
+        },
+    );
+    my $read = receive_from($scope, {type => 'websocket.receive', text => 'work'});
+    my $app = $ep->to_app->($scope, $read, send_to($scope, []));
+    $scope->{'pagi.connection'}->_set_peer_close(1001, 'server_error');
+    $scope->{'pagi.connection'}->_mark_complete;
+    $blocked->fail("client_closed\n", 'audit');
+    is [$app->failure], ["client_closed\n", 'audit'];
+    is \@ended, [[1011, 1001, 'server_error']];
 };
 
 alarm 0;
