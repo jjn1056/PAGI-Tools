@@ -112,6 +112,18 @@ subtest 'filehandle events normalize omitted and explicit zero offsets' => sub {
     }
 };
 
+subtest 'only an actual start supplies the default status' => sub {
+    my $empty = PAGI::Test::Response->new(events => []);
+    is $empty->status, undef;
+    is warnings {
+        ok !$empty->is_success;
+        ok !$empty->is_redirect;
+        ok !$empty->is_error;
+    }, [], 'an absent status is safe to inspect';
+    my $started = PAGI::Test::Response->new(events => [{type => 'http.response.start'}]);
+    is $started->status, 200;
+};
+
 subtest 'basic response accessors' => sub {
     my $res = captured_response(
         status  => 200,

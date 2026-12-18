@@ -37,9 +37,7 @@ sub from_items {
     my $code = async sub {
         my ($writer) = @_;
         while ($writer->is_connected) {
-            my $item = await $writer->connection->cancel_on_end(sub {
-                $items->next_item
-            });
+            my $item = await $items->next_item;
             last unless $writer->is_connected && defined $item;
             await $writer->write_item($item);
         }
@@ -123,8 +121,9 @@ of an already-open cursor. See L<PAGI::Response::Stream/When cleanup starts>.
 A producer holding an open cursor belongs to one request. To reuse a
 response with a byte source, open a fresh source inside the producer
 and pass it to L<PAGI::Response::Writer/pipe_from>. The producer owns
-the borrowed source and must release it. A pending cursor read can be
-cancelled on disconnect. Give each request its own operation.
+the borrowed source and must release it. A pending read settles before cleanup, even
+on disconnect. Give an idle cursor a deadline or use a custom producer
+to register a wakeup on its private subscription.
 
 =head1 WRITING YOUR OWN PRODUCER
 
@@ -144,7 +143,7 @@ can read the cursor directly and let the NDJSON response encode each order.
 
         async sub produce ($self, $writer) {
             while ($writer->is_connected) {
-                my $order = await $writer->connection->cancel_on_end(sub { $self->{cursor}->next_order });
+                my $order = await $self->{cursor}->next_order;
                 last unless $writer->is_connected && defined $order;
                 await $writer->write_item($order);
             }

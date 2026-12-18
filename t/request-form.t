@@ -152,8 +152,9 @@ subtest 'one buffered upload in either order' => sub {
 };
 
 subtest 'body failures propagate' => sub {
-    my $req = request('', receive => sub { Future->done({type => 'http.disconnect'}) });
-    isa_ok dies { $req->form_params->get }, ['PAGI::Exception::ClientDisconnect'];
+    my @failure = ("interrupted\n", 'pagi.disconnected', 'client_closed', 'extra');
+    my $req = request('', receive => sub { Future->fail(@failure) });
+    is [$req->form_params->failure], \@failure;
     like dies { request('', receive => sub { Future->fail('receive failed') })->form_params->get }, qr/receive failed/;
     $req = request('');
     $req->body_stream;

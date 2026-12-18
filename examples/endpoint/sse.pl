@@ -43,10 +43,11 @@ package Presence {
 package Bulletin {
     use Future::AsyncAwait;
     use Future::IO;
+    use PAGI::Utils qw(elapsed);
 
-    sub subscribe ($class) { bless { number => 0 }, $class }
+    sub subscribe ($class, $end) { bless { number => 0, end => $end }, $class }
     async sub next_item ($self) {
-        await Future::IO->sleep(2) if $self->{number};
+        return undef if $self->{number} && !await elapsed(sub { Future::IO->sleep(2) }, until => $self->{end});
         return 'bulletin ' . ++$self->{number};
     }
     async sub unsubscribe ($self) { warn "bulletin unsubscribed\n" }
@@ -61,9 +62,9 @@ package Bulletins {
     async sub on_connect ($self, $sse) {
         await $sse->start;
         return unless $sse->is_started;
-        my $feed = $self->subscriptions->{refaddr($sse)} = Bulletin->subscribe;
+        my $feed = $self->subscriptions->{refaddr($sse)} = Bulletin->subscribe($sse->connection->end_future);
         await $sse->pipe_from($feed);
-        await $sse->close if $sse->is_started;
+        await $sse->close;
     }
 
     async sub on_disconnect ($self, $sse, $reason, $detail) {

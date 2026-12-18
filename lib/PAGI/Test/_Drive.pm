@@ -4,6 +4,7 @@ use strict;
 use warnings;
 use Future;
 use Time::HiRes ();
+use PAGI::Test::ConnectionState ();
 
 # Internal to PAGI's in-process test client. Not public API.
 
@@ -31,12 +32,44 @@ sub drive {
     return $future->is_ready ? 1 : 0;
 }
 
-# A Future that resolves on a later turn of Future::IO's event loop, never at
-# once. The test client settles a send it discards, once the scope has ended,
-# with it, as a server does (PAGI::Spec, "Send Completion Contract").
+# The transport may have ended while its application still has cleanup to
+# do. Drive that cleanup at the test boundary, leaving any wait the test
+# itself controls intact. A manual WebSocket Close may still be in progress.
+sub drain_cleanup {
+    my ($session) = @_;
+    return unless $session->is_closed;
+    $session->{scope}{'pagi.connection'}->_deliver_notifications;
+    return drive($session->{app_future}, $TIMEOUT);
+}
+
+# The test client must never settle a late send within the call.
 sub next_turn {
     require Future::IO;
     return Future::IO->sleep(0);
+}
+
+# A send racing a WebSocket peer Close may still be pending when the
+# transport fails. The recorded outcome at settlement covers both cases.
+sub send_after_close {
+    my ($connection) = @_;
+    return next_turn()->then(sub {
+        my $reason = $connection->disconnect_reason;
+        return Future->done unless defined $reason;
+        return Future->fail(PAGI::Test::ConnectionState::_disconnect_failure($reason));
+    });
+}
+
+# At the dispatch boundary only an ordinary departure on this exchange
+# is quiet. Let Future rethrow the original exception with all details.
+sub app_failure {
+    my ($app, $connection) = @_;
+    return undef unless $app->is_failed;
+    my (undef, $category, $reason) = $app->failure;
+    return undef if ($category // '') eq 'pagi.disconnected'
+        && ($reason // '') eq 'client_closed'
+        && ($connection->disconnect_reason // '') eq 'client_closed';
+    eval { $app->get };
+    return $@;
 }
 
 # A sentence for a timeout message, or '' when Future::IO runs on a real

@@ -4,6 +4,7 @@ use Test2::V0;
 $SIG{ALRM} = sub { die "session test timed out\n" };
 alarm 30;
 use Future::AsyncAwait;
+use Future::Interest;
 use lib 't/lib';
 use PAGITest::SSE qw(sse_scope);
 
@@ -20,7 +21,7 @@ subtest 'the caller observes the pending send and its failure' => sub {
     ok $sse->is_started, 'a send error does not fabricate a disconnect';
 };
 
-subtest 'disconnect stops the subscription read and the application awaits unsubscribe' => sub {
+subtest 'disconnect detaches the subscriber and the application awaits unsubscribe' => sub {
     my ($next, $cleanup) = (Future->new, Future->new);
     my (@wire, @closed);
     my $sse = PAGI::SSE->new(scope => sse_scope(), receive => sub { die 'unexpected read' },
@@ -28,12 +29,14 @@ subtest 'disconnect stops the subscription read and the application awaits unsub
     my $app = (async sub {
         await $sse->start;
         $sse->connection->on_end(sub { push @closed, [@_] });
-        my $item = await $sse->connection->cancel_on_end(sub { $next });
+        my $interest = Future::Interest->new(until => $sse->connection->end_future);
+        my $item = await $interest->observe($next);
         await $sse->send($item) if $sse->is_started;
         await $cleanup;
     })->();
     $sse->connection->_mark_disconnected('client_closed');
-    ok $next->is_cancelled;
+    ok !$next->is_ready, "upstream work remains owned";
+    $next->done("late");
     is \@closed, [['client_closed', undef]];
     is \@wire, ['sse.start'];
     ok !$app->is_ready, 'application still owns the subscription';

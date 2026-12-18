@@ -212,4 +212,25 @@ subtest 'each_bytes delivers "0" and "" and runs until disconnect' => sub {
     ok($ws->is_closed, 'iteration ended at the disconnect');
 };
 
+{
+    package Local::SigningOut;
+    use parent 'PAGI::WebSocket';
+    sub is_connected { !$_[0]{signed_out} && $_[0]->SUPER::is_connected }
+}
+
+subtest 'a subclass can stop iteration on logout and still close' => sub {
+    my ($reads, @sent);
+    my $ws = Local::SigningOut->new(scope => ws_scope(),
+        receive => sub {
+            die 'read after logout' if ++$reads > 1;
+            return Future->done({type => 'websocket.receive', text => 'logout'});
+        },
+        send => sub { push @sent, $_[0]{type}; Future->done });
+    $ws->accept->get;
+    $ws->each_text(sub { $ws->{signed_out} = 1 if $_[0] eq 'logout'; return })->get;
+    is $reads, 1, 'logout prevented another receive';
+    ok $ws->close->is_done, 'a live accepted socket can still close';
+    is \@sent, [qw(websocket.accept websocket.close)];
+};
+
 done_testing;

@@ -14,7 +14,7 @@ sub new {
         unless ref($args{events}) eq 'ARRAY';
 
     my $self = bless {
-        status            => 200,
+        status            => undef,
         headers           => [],
         body              => '',
         trailers          => [],
@@ -146,9 +146,12 @@ sub _server_error_events {
     );
 }
 
-# The application's failure, recorded as it happens on a stream, which was
-# handed out before the application ended.
-sub _record_exception { $_[0]->{exception} = $_[1]; return }
+# These can arrive separately. A cleanup error after a disconnect
+# belongs to the application and leaves the recorded outcome alone.
+sub _record_disconnect { $_[0]->{disconnect_reason} = $_[1]; return }
+sub _record_exception  { $_[0]->{exception} = $_[1]; return }
+
+sub disconnect_reason { shift->{disconnect_reason} }
 
 # Status code
 sub status { shift->{status} }
@@ -236,9 +239,13 @@ sub trailer_pairs {
 }
 
 # Status helpers
-sub is_success  { my $s = shift->status; $s >= 200 && $s < 300 }
-sub is_redirect { my $s = shift->status; $s >= 300 && $s < 400 }
-sub is_error    { my $s = shift->status; $s >= 400 }
+sub is_success {
+    my ($self) = @_;
+    my $s = $self->status;
+    return defined $s && $s >= 200 && $s < 300 && !defined $self->disconnect_reason;
+}
+sub is_redirect { my $s = shift->status; defined $s && $s >= 300 && $s < 400 }
+sub is_error    { my $s = shift->status; defined $s && $s >= 400 }
 
 # Exception from app (if trapped)
 sub exception { shift->{exception} }
@@ -252,7 +259,7 @@ sub json {
     my $data = eval { JSON::MaybeXS::decode_json($body) };
 
     if (my $err = $@) {
-        my $status = $self->status;
+        my $status = $self->status // '(none)';
         my $ct = $self->content_type // '(none)';
 
         # Truncate body preview if too long
@@ -341,13 +348,20 @@ directly; it's created by L<PAGI::Test::Client> methods.
 
     my $code = $res->status;
 
-Returns the HTTP status code (e.g., 200, 404, 500).
+Returns the HTTP status code or C<undef> if the response never started.
+Without a status, C<is_success>, C<is_redirect> and C<is_error> are false.
+
+=head2 disconnect_reason
+
+Returns the recorded reason for an abnormal end, such as C<client_closed>
+or C<app_abort>, or C<undef> while the exchange is open or after a clean
+end. The status and any body bytes already captured remain available.
 
 =head2 is_success
 
     if ($res->is_success) { ... }
 
-True if status is 2xx.
+True for a 2xx status unless the response was interrupted.
 
 =head2 is_redirect
 
@@ -367,11 +381,10 @@ True if status is 4xx or 5xx.
         like $err, qr/Can't call method/;
     }
 
-Returns the exception that was thrown by the application, if any.
-This is only populated when the test client traps an exception
-(the default behavior). See L<PAGI::Test::Client/raise_app_exceptions>.
-
-Returns undef if no exception occurred.
+Returns the application's exception or C<undef>. An ordinary client
+departure leaves this undefined. A separate failure during cleanup is
+recorded even when the response is complete or the client has left.
+See L<PAGI::Test::Client/raise_app_exceptions>.
 
 =head1 HEADER METHODS
 

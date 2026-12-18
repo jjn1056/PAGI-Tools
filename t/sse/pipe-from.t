@@ -19,6 +19,7 @@ alarm 20;
         return shift(@{$self->{items}}) // Future->done(undef);
     }
     sub unsubscribe { ++$_[0]{releases}; return $_[0]{cleanup} // Future->done }
+    sub stop { die "the pipe must not stop its source\n" }
     sub close { die "the pipe must not close its source\n" }
 
     package Local::Endpoint;
@@ -98,7 +99,9 @@ subtest 'two subscribers have independent reads on the same feed' => sub {
         $pipes[$i] = $sse->pipe_from($subscribe->());
     }
     $streams[0]->connection->_mark_disconnected('client_closed');
-    ok $reads[0]->is_cancelled && $pipes[0]->is_done;
+    ok !$reads[0]->is_ready && !$pipes[0]->is_ready;
+    $reads[0]->fail("late read failure\n");
+    is scalar $pipes[0]->failure, "late read failure\n";
     ok !$reads[1]->is_ready && !$pipes[1]->is_ready;
     $_->done('next') for grep { !$_->is_ready } @reads;
     ok $pipes[1]->is_done;

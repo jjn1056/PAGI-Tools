@@ -136,7 +136,7 @@ HTTP body. Advancing drains the previous part. A retained previous part
 then yields EOF. Await one operation at a time.
 
 Drive the iterator to EOF to confirm completion. A client disconnect
-before the final HTTP request event raises L<PAGI::Exception::ClientDisconnect>,
+before the final HTTP request event fails the read with C<pagi.disconnected>,
 even if the multipart closing delimiter arrived earlier. A normally
 completed empty body has zero parts. A malformed or unfinished nonempty
 body fails with L<PAGI::Exception::RequestBody> (400, C<invalid_multipart>).

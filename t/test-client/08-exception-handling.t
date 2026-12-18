@@ -2,6 +2,7 @@
 use strict;
 use warnings;
 use Test2::V0;
+use Future;
 use Future::AsyncAwait;
 
 use PAGI::Test::Client;
@@ -148,12 +149,64 @@ subtest 'exception after response started' => sub {
     my $client = PAGI::Test::Client->new(app => $partial_app);
     my $res = $client->get('/');
 
-    # Should still get 500 since we trap before building response
-    is $res->status, 500, 'status is 500 even if response started';
+    is $res->status, 200, 'the accepted status stands';
+    is $res->body, '', 'no substitute body';
+    ok !$res->is_success;
+    is $res->disconnect_reason, 'server_error';
     like $res->exception, qr/Oops, died mid-response/, 'exception captured';
 };
 
 # =============================================================================
+# A failure after terminal state can affect the application result only.
+
+for my $method (qw(get stream)) {
+    subtest "$method never treats an app abort as a peer departure" => sub {
+        my $client = PAGI::Test::Client->new(raise_app_exceptions => 1, app => async sub {
+            my ($scope) = @_;
+            $scope->{'pagi.connection'}->abort;
+            await Future->fail("fault\n", 'pagi.disconnected', 'client_closed');
+        });
+        my $error = dies { $client->$method('/') };
+        isa_ok $error, ['Future::Exception'];
+        is [$error->category, $error->details], ['pagi.disconnected', 'client_closed'] if ref $error;
+    };
+
+    for my $case (
+        [abort    => undef, '',     'app_abort',    0],
+        [partial  => 200,   'part', 'server_error', 0],
+        [complete => 200,   'part', undef,          1],
+    ) {
+        my ($end, $status, $body, $reason, $success) = @$case;
+        subtest "$method keeps the $end outcome and the independent failure" => sub {
+            for my $raise (0, 1) {
+                my $client = PAGI::Test::Client->new(raise_app_exceptions => $raise, app => async sub {
+                    my ($scope, $receive, $send) = @_;
+                    if ($end eq 'abort') {
+                        $scope->{'pagi.connection'}->abort;
+                    } else {
+                        await $send->({type => 'http.response.start', status => 200, headers => []});
+                        await $send->({type => 'http.response.body', body => 'part', more => $end eq 'partial' ? 1 : 0});
+                    }
+                    await Future->fail("fault\n", 'audit.failed', 'client_closed', 'extra');
+                });
+                my ($result, $error);
+                my $warnings = warnings { $error = dies { $result = $client->$method('/') } };
+                if (!$raise) {
+                    is $error, undef;
+                    my $res = $method eq 'get' ? $result : $result->response;
+                    ok $res, 'the response is available' or next;
+                    is [$res->status, $res->body, $res->disconnect_reason], [$status, $body, $reason];
+                    is $res->is_success ? 1 : 0, $success;
+                    $error = $res->exception;
+                }
+                isa_ok $error, ['Future::Exception'];
+                is [$error->category, $error->details], ['audit.failed', 'client_closed', 'extra'] if ref $error;
+                is scalar @$warnings, (!$raise && $end eq 'complete' && $method eq 'get' ? 1 : 0);
+            }
+        };
+    }
+}
+
 # Test: App returns without sending response (common async mistake)
 # =============================================================================
 #

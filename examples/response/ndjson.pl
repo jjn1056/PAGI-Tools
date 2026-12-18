@@ -18,14 +18,15 @@ use PAGI::Response::NDJSON;
 # A per-request producer logs the outcome once the final send has settled.
 package PeopleExport {
     use Future::AsyncAwait;
+    use PAGI::Utils qw(elapsed);
 
     sub new ($class, %args) { return bless \%args, $class }
 
     async sub produce ($self, $writer) {
+        my $end = $writer->connection->end_future;
         for my $row (@{ $self->{rows} }) {
             await $writer->write_item($row);
-            await $writer->connection->cancel_on_end(sub { Future::IO->sleep($self->{delay}) })
-                if $self->{delay};
+            last if $self->{delay} && !await elapsed(sub { Future::IO->sleep($self->{delay}) }, until => $end);
             last unless $writer->is_connected;
         }
     }

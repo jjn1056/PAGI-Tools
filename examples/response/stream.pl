@@ -28,6 +28,7 @@ use utf8;
 use Future;
 use Future::AsyncAwait;
 use Future::IO;
+use PAGI::Utils qw(elapsed);
 use Encode ();
 use PAGI::Response::Text;
 use PAGI::Response::Stream;
@@ -98,6 +99,7 @@ package Feed::Subscription {
         my $message = @{ $self->{queue} }
             ? shift @{ $self->{queue} }
             : await ($self->{waiting} = Future->new);
+        return undef unless defined $message;
         return Encode::encode('UTF-8', "$message\n", Encode::FB_CROAK);
     }
 
@@ -106,7 +108,15 @@ package Feed::Subscription {
         warn "feed ended: $outcome\n";
     }
 
+    # Clear state first. Completing the wait can resume close immediately.
+    sub stop ($self) {
+        $self->{stopped} = 1;
+        my $waiting = delete $self->{waiting} or return;
+        $waiting->done(undef);
+    }
+
     sub deliver ($self, $message) {
+        return if $self->{stopped};
         my $waiting = delete $self->{waiting};
         return $waiting->done($message) if $waiting && !$waiting->is_ready;
         push @{ $self->{queue} }, $message;
@@ -123,6 +133,7 @@ package Feed::Producer {
 
     sub produce ($self, $writer) {
         my $source = $self->{subscription} = $self->{feed}->subscribe;
+        $self->{registration} = $writer->connection->on_end(sub { $source->stop });
         return $self->manual($writer, $source) if $self->{manual};
         return $writer->pipe_from($source);
     }
@@ -130,7 +141,7 @@ package Feed::Producer {
     # /manual spells out what /feed asks pipe_from to do.
     async sub manual ($self, $writer, $source) {
         while ($writer->is_connected) {
-            my $bytes = await $writer->connection->cancel_on_end(sub { $source->next_chunk });
+            my $bytes = await $source->next_chunk;
             last unless $writer->is_connected && defined $bytes;
             await $writer->write($bytes) if length $bytes;
         }
@@ -138,6 +149,7 @@ package Feed::Producer {
 
     async sub close ($self, $outcome) {
         return unless my $subscription = delete $self->{subscription};
+        $self->{registration}->remove;
         await $subscription->close($outcome);
     }
 }
@@ -221,10 +233,10 @@ my $app = async sub ($scope, $receive, $send) {
         $response = PAGI::Response::Stream->new(
             content_type => 'text/plain; charset=utf-8',
             body         => async sub ($writer) {
+                my $end = $writer->connection->end_future;
                 for my $n (1 .. 3) {
                     await $writer->write_text("Line $n of 3 ✔\n");
-                    await $writer->connection->cancel_on_end(sub { Future::IO->sleep(1) });
-                    last unless $writer->is_connected;
+                    last unless await elapsed(sub { Future::IO->sleep(1) }, until => $end);
                 }
             },    # returning ends the stream
         );
@@ -244,10 +256,10 @@ my $app = async sub ($scope, $receive, $send) {
         # Each item is one line of JSON: write_item encodes it.
         $response = PAGI::Response::NDJSON->new(body => async sub ($writer) {
             my $id = 0;
+            my $end = $writer->connection->end_future;
             for my $city ('Zürich', 'Kraków', 'São Paulo') {    # characters; NDJSON encodes
                 await $writer->write_item({ id => ++$id, city => $city });
-                await $writer->connection->cancel_on_end(sub { Future::IO->sleep(0.5) });
-                last unless $writer->is_connected;
+                last unless await elapsed(sub { Future::IO->sleep(0.5) }, until => $end);
             }
         });
     }
@@ -260,7 +272,21 @@ my $app = async sub ($scope, $receive, $send) {
             body => async sub ($writer) {
                 my @writes = map { $writer->write("$_\n") } qw(one two three);
                 await Future->wait_all(@writes);
-                $_->get for @writes;     # report the first failure in issue order
+                # A later audit failure takes precedence over an interrupted write.
+                my $reason = $writer->connection->disconnect_reason;
+                my ($interrupted, $error);
+                for my $write (@writes) {
+                    next if $write->is_done;
+                    my (undef, $category, $cause) = $write->is_failed ? $write->failure : ();
+                    if (($category // '') eq 'pagi.disconnected' && defined $reason
+                            && defined $cause && $cause eq $reason) {
+                        $interrupted //= $write;
+                    } else {
+                        $error //= $write;
+                    }
+                }
+                $error->get if $error;
+                $interrupted->get if $interrupted;
             },
         );
     }

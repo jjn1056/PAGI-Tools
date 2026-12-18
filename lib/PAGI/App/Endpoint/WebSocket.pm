@@ -32,8 +32,8 @@ async sub _while_open {
 }
 
 sub _disconnect_args {
-    my ($self, $ws, $handled) = @_;
-    return $handled ? ($ws->close_code // 1000) : 1011;
+    my ($self, $ws, $handler_failed) = @_;
+    return $handler_failed ? 1011 : ($ws->close_code // 1000);
 }
 
 1;
@@ -100,6 +100,9 @@ The default async method accepts the connection. Override it to choose a
 subprotocol, send a welcome message or deny admission with an HTTP response.
 Await the handshake before registering session resources. If acceptance
 fails, the hook owns any resources it acquired before the handshake.
+A refusal establishes no session. Middleware that answers with HTTP in
+place of an accept must stop dispatch or fail the wrapped accept send.
+Returning success would tell the endpoint it owns a session.
 
 =head2 on_receive($ws, $message)
 
@@ -114,20 +117,26 @@ An endpoint without this hook waits for its accepted connection to end.
 After successful acceptance, dispatch calls this async hook once and awaits
 it before returning. The default completes immediately. Dispatch lets
 C<on_connect> and the current C<on_receive> finish before cleanup, even
-if the peer leaves. Bound long waits in your hooks. To cancel a lookup
-on disconnect, see
+if the peer leaves. Bound long waits in your hooks. To stop waiting for
+a shared lookup on disconnect, see
 L<PAGI::WebSocket/Stop waiting for application work when the peer leaves>.
 
 The server can wait for the application during graceful shutdown up to its
 shutdown deadline. Explicit cancellation of the application Future can
 interrupt cleanup.
 
-On ordinary exit the argument is the recorded peer close code, falling back
-to 1000 if a local close has no peer reply yet. On a handler exception the
-argument is 1011 and cleanup begins immediately, even with the peer still
-connected. Read peer metadata separately from C<< $ws->close_code >> and
-C<< $ws->close_reason >>. After cleanup the original error propagates.
-A cleanup failure alone fails the application. If both operations fail,
-dispatch warns about the cleanup failure and propagates the handler error.
+On ordinary exit the argument is the peer's close code, falling back to
+1000 if a local close has no peer reply yet. A drop without a peer Close
+gives the hook 1006, whether the reader observed it or a write failed
+with C<pagi.disconnected> and the scope's reason. Dispatch awaits cleanup
+before propagating the failed write.
+
+An independent handler exception gives the hook 1011 even if the peer
+has since left. Read the peer's code and text separately from
+C<< $ws->close_code >> and C<< $ws->close_reason >>.
+
+If cleanup fails on an ordinary exit or while handling a disconnect,
+its error reaches the caller. If a handler fault and cleanup both fail,
+dispatch warns about cleanup and propagates the original handler error.
 
 =cut

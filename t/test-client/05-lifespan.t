@@ -28,6 +28,7 @@ sub with_timeout {
     return wantarray ? @result : $result[0];
 }
 
+my $lifespan_versions;
 my $startup_called = 0;
 my $shutdown_called = 0;
 
@@ -35,6 +36,7 @@ my $lifespan_app = async sub {
     my ($scope, $receive, $send) = @_;
 
     if ($scope->{type} eq 'lifespan') {
+        $lifespan_versions = $scope->{pagi};
         my $event = await $receive->();
 
         if ($event->{type} eq 'lifespan.startup') {
@@ -82,6 +84,8 @@ subtest 'lifespan explicit start/stop' => sub {
     $client->start;
 
     ok $startup_called, 'startup called';
+    is $lifespan_versions->{version}, '0.7', 'lifespan uses Core 0.7';
+    is $lifespan_versions->{spec_version}, '0.3', 'lifespan stays at 0.3';
 
     my $res = $client->get('/');
     is $res->text, 'DB: connected', 'state available';

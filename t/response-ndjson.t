@@ -215,7 +215,8 @@ subtest 'items, a source: asked for each item until undef, each written as it co
     ($call, $sent) = recorded(PAGI::Response::NDJSON->new(items => $waiting), $connection);
     is [map { $_->{body} // 'start' } @$sent], ['start', "1\n"], 'the start goes with the first item';
     $connection->_mark_disconnected('client_closed');
-    ok $waiting->{pending}->is_cancelled, 'the client leaves: the Future the source returned is cancelled';
+    ok !$waiting->{pending}->is_ready && !$call->is_ready, 'the in-flight read remains owned';
+    $waiting->{pending}->done(2);
     is [$call->is_done, scalar @$sent, $waiting->{calls}], [1, 2, 2], 'nothing more is sent, and the source is not asked again';
 
     ($call, $sent) = recorded(PAGI::Response::NDJSON->new(items => Local::Items->new(items => [1], dies_at => 1)));
@@ -227,6 +228,52 @@ subtest 'items, a source: asked for each item until undef, each written as it co
     like [$call->failure]->[0], qr/\Aencountered object '/, 'an item JSON cannot carry fails the stream there, with the encoder\'s error';
 };
 
+{
+    package Local::Claim;
+    use Future::AsyncAwait;
+    async sub next_item {
+        my ($self) = @_;
+        push @{$self->{log}}, 'claim';
+        await $self->{gate};
+        push @{$self->{log}}, 'record';
+        return {id => 7};
+    }
+    sub stop { die "the adapter cannot stop this claim\n" }
+    sub close {
+        my ($self, $outcome) = @_;
+        push @{$self->{log}}, "close $outcome";
+        return $self->{cleanup};
+    }
+}
+
+subtest 'a cursor can finish recording a claim before cleanup on disconnect' => sub {
+    my $conn = PAGI::Test::ConnectionState->new;
+    my $cursor = bless {gate => Future->new, cleanup => Future->new}, 'Local::Claim';
+    my ($call, $sent) = recorded(PAGI::Response::NDJSON->new(items => $cursor), $conn);
+    $conn->_mark_disconnected('client_closed');
+    is $cursor->{log}, ['claim'];
+    ok !$cursor->{gate}->is_ready;
+    $cursor->{gate}->done;
+    is $cursor->{log}, ['claim', 'record', 'close disconnected'];
+    is $sent, [];
+    ok !$call->is_ready;
+    $cursor->{cleanup}->done;
+    ok $call->is_done;
+};
+
+subtest 'a late cursor failure after disconnect still reaches the owner' => sub {
+    my $conn = PAGI::Test::ConnectionState->new;
+    my $cursor = Local::ClosingItems->new(items => [1], gate => 1);
+    my ($call, $sent) = recorded(PAGI::Response::NDJSON->new(items => $cursor), $conn);
+    $conn->_mark_disconnected('client_closed');
+    ok !$call->is_ready && !$cursor->{closed};
+    $cursor->{pending}->fail("late transaction failure\n");
+    is scalar $call->failure, "late transaction failure\n";
+    is $cursor->{closed}, 1;
+    is $cursor->{given}, ['failed'];
+    is $sent, [];
+};
+
 subtest 'items, a source with a close: closed once, however the stream ends' => sub {
     my $finished = Local::ClosingItems->new(items => [1, 2]);
     my ($call) = recorded(PAGI::Response::NDJSON->new(items => $finished));
@@ -236,6 +283,8 @@ subtest 'items, a source with a close: closed once, however the stream ends' => 
     ($call) = recorded(PAGI::Response::NDJSON->new(items => $left), $connection);
     is $left->{closed}, 0, 'not while it runs';
     $connection->_mark_disconnected('client_closed');
+    ok !$call->is_ready && !$left->{closed}, 'close waits for the cursor';
+    $left->{pending}->done(2);
     is [$call->is_done, $left->{closed}, $left->{given}], [1, 1, ['disconnected']], 'the client leaves: disconnected';
     my $failed = Local::ClosingItems->new(items => [1, 2], dies_at => 2);
     ($call) = recorded(PAGI::Response::NDJSON->new(items => $failed));
@@ -350,6 +399,7 @@ subtest "format_item: the response's own, for every way the items come" => sub {
     my $left = Local::Numbered->new(from => 1, items => $waiting);
     ($call) = recorded($left, $connection);
     $connection->_mark_disconnected('client_closed');
+    $waiting->{pending}->done("late");
     Scalar::Util::weaken($left);
     undef $call;
     is $left, undef, 'and one whose client left is freed too';

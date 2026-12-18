@@ -3,6 +3,7 @@ package PAGI::Test::Client;
 use strict;
 use warnings;
 use namespace::autoclean;
+use Future;
 use Future::AsyncAwait;
 use Carp qw(croak);
 use Scalar::Util qw(blessed weaken);
@@ -21,7 +22,7 @@ use PAGI::Test::_Drive;
 # flushed to the transport" -- this mock has no transport to flush (everything
 # is captured synchronously in-process), so there is nothing genuine to honor;
 # advertising it would be decorative, not implemented (see LIMITATIONS).
-# WebSocket and SSE refusals use ordinary http.response.* events in WWW 0.6,
+# WebSocket and SSE refusals use ordinary http.response.* events,
 # so neither needs an advertised extension.
 my %HTTP_EXTENSIONS      = ();
 my %SSE_EXTENSIONS       = ();
@@ -123,25 +124,9 @@ sub _http_exchange {
     # Build scope
     my $scope = $self->_build_scope($method, $path, \%opts);
 
-    # Build receive: the request body, then -- as on a real server -- a
-    # receive that waits until the response is complete and then reports the
-    # disconnect. An application that reads a consumed body again waits, and
-    # the drive timeout below says so.
-    my $body = $opts{body} // '';
-    my $receive_called = 0;
-    my $state = { response_complete => 0, waiting_after_body => undef };
-    my $receive = async sub {
-        if (!$receive_called) {
-            $receive_called = 1;
-            return { type => 'http.request', body => $body, more => 0 };
-        }
-        # Once the response is complete or the connection has ended (the
-        # client left, or the application aborted), as on a real server.
-        return { type => 'http.disconnect' }
-            if $state->{response_complete} || defined $scope->{'pagi.connection'}->disconnect_reason;
-        $state->{waiting_after_body} //= Future->new;
-        return await $state->{waiting_after_body};
-    };
+    my $conn = $scope->{'pagi.connection'};
+    my $state = {};
+    my $receive = $conn->_request_receiver('http', $opts{body} // '');
 
     # Build send (captures response). Strict: illegal events (per
     # PAGI::Utils::_SendValidation's http rules) fail the returned Future -- a
@@ -154,6 +139,7 @@ sub _http_exchange {
         scope_type => 'http', extensions => $scope->{extensions}, http_version => $scope->{http_version},
         method => $method, lowercase_headers => $self->{lowercase_headers});
     my $response = PAGI::Test::Response->new(events => []);
+    $conn->on_disconnect(sub { $response->_record_disconnect($_[0]) });
     # Whether the response may carry content: not for HEAD, nor for a 204
     # or 304 status (PAGI::Spec::Www, "HEAD Requests" and "Statuses Without
     # Content"). The server suppresses it; so does this client.
@@ -161,16 +147,9 @@ sub _http_exchange {
     my $send = async sub {
         my ($event) = @_;
 
-        # An application's abort has already made the connection state
-        # terminal. Match a transport close by discarding later sends, each
-        # settled on a later turn of the event loop (PAGI::Spec, "Send
-        # Completion Contract").
-        if (defined $scope->{'pagi.connection'}->disconnect_reason) {
-            $scope->{'pagi.connection'}->_discarded_send;
-            await PAGI::Test::_Drive::next_turn();
-            return;
-        }
-        local $scope->{'pagi.connection'}{_defer_notifications} = 1;
+        return await PAGI::Test::_Drive::send_after_close($conn)
+            if defined $conn->disconnect_reason;
+        local $conn->{_defer_notifications} = 1;
 
         if (my $err = $sv->check($event)) {
             die $err->message . "\n";
@@ -178,7 +157,7 @@ sub _http_exchange {
 
         my %captured = %$event;
 
-        $scope->{'pagi.connection'}->_mark_response_started
+        $conn->_mark_response_started
             if ($captured{type} // '') eq 'http.response.start';
 
         if (($captured{type} // '') eq 'http.response.start') {
@@ -216,11 +195,9 @@ sub _http_exchange {
         # A stream (PAGI::Test::Stream) hears of each event as it lands.
         $state->{on_capture}->() if $state->{on_capture};
 
-        $scope->{'pagi.connection'}->_mark_complete if $sv->complete;
-        if ($sv->complete && !$state->{response_complete}) {
-            $state->{response_complete} = 1;
-            my $waiting = $state->{waiting_after_body};
-            $waiting->done({ type => 'http.disconnect' }) if $waiting && !$waiting->is_ready;
+        if ($sv->complete) {
+            $conn->_mark_complete;
+            PAGI::Test::_Drive::signal_arrival($state);
         }
     };
 
@@ -235,26 +212,25 @@ sub _request {
     my ($self, $method, $path, %opts) = @_;
     my $exchange = $self->_http_exchange($method, $path, %opts);
     my ($scope, $receive, $send) = @{$exchange}{qw(scope receive send)};
-    my ($sv, $response) = @{$exchange}{qw(validator response)};
+    my $response = $exchange->{response};
 
     # Call app (with exception handling like real server). The app may be
     # waiting on real I/O, so its Future is driven, not just ->get'ed: ->get
     # on a plain pending Future cannot block.
-    my $exception;
-    my ($app_future, $timed_out);
-    eval {
-        $app_future = $self->{app}->($scope, $receive, $send);
-        # Own the suspended application while delivering terminal signals,
-        # outside its send call. It may be awaiting one of those signals.
-        $scope->{'pagi.connection'}->_deliver_notifications;
-        $timed_out = !PAGI::Test::_Drive::drive($app_future, $PAGI::Test::_Drive::TIMEOUT);
-        $app_future->get unless $timed_out;
-    };
-    if ($timed_out) {
-        # Whether it was waiting for more body: read before the cancel, which
-        # cancels the receive it awaits too.
-        my $waiting_after_body = $exchange->{state}{waiting_after_body};
-        my $waited_after_body = $waiting_after_body && !$waiting_after_body->is_ready;
+    my $conn = $scope->{'pagi.connection'};
+    my $app_future = Future->call($self->{app}, $scope, $receive, $send);
+    # A send after an asynchronous wait can leave the app parked on its
+    # own end_future. Wake on completion of either the response or the app
+    # and deliver queued notifications only after the send has returned.
+    my $state = $exchange->{state};
+    $app_future->on_ready(sub { PAGI::Test::_Drive::signal_arrival($state) });
+    unless (PAGI::Test::_Drive::wait_for($state, $PAGI::Test::_Drive::TIMEOUT, sub {
+        $conn->_deliver_notifications;
+        return 1 if $app_future->is_ready;
+        return;
+    })) {
+        # Check before cancellation withdraws any pending receives.
+        my $waited_after_body = keys %{$conn->{receives} // {}};
         # Cancel the abandoned application so its pending wait cannot resume
         # later, in some other test, with nobody holding its Future.
         $app_future->cancel;
@@ -265,60 +241,37 @@ sub _request {
         croak "PAGI request did not complete within $PAGI::Test::_Drive::TIMEOUT seconds."
             . PAGI::Test::_Drive::loop_hint();
     }
-    my $app_error = $@;
-    $scope->{'pagi.connection'}->_deliver_notifications;
-    # An ended transport cannot acquire a backstop response on app return.
-    if (defined $scope->{'pagi.connection'}->disconnect_reason) {
-        die $app_error if $app_error && $self->{raise_app_exceptions};
-        return $self->_finish_response($response);
+    $self->_http_app_ended($exchange, $app_future);
+    my $error = $response->exception;
+    if (defined $error) {
+        die $error if $self->{raise_app_exceptions};
+        warn "exception after response completed: $error" if $conn->response_complete;
     }
-    if ($app_error) {
-        $exception = $app_error;
-        if ($self->{raise_app_exceptions}) {
-            die $exception;
-        }
-
-        if ($sv->complete) {
-            # The wire contract was already satisfied (terminal body chunk,
-            # any declared trailers) before the app threw -- mirror the
-            # server: the response stands and this is a clean completion,
-            # not a disconnect.
-            $scope->{'pagi.connection'}->_mark_complete;
-            warn "exception after response completed: $exception";
-            return $self->_finish_response($response);
-        }
-
-        # Mimic server behavior: return 500 response
-        my $conn = $scope->{'pagi.connection'};
-        $conn->_mark_response_started;            # the 500 IS a response
-        $conn->_mark_disconnected('server_error');# abnormal end — not on_complete
-        return PAGI::Test::Response->new(
-            events    => [PAGI::Test::Response::_server_error_events()],
-            exception => $exception,
-        );
-    }
-
-    # Verify the app satisfied the wire contract before returning -- mirror
-    # the server: an incomplete response (no terminal body chunk, or
-    # declared trailers never sent) is an abnormal disconnect, not a clean
-    # completion.
-    if (my $err = $sv->finalize) {
-        $scope->{'pagi.connection'}->_mark_disconnected('server_error');
-        warn "incomplete response: $err\n";
-
-        unless ($sv->started) {
-            # The app never sent http.response.start at all -- mirror the
-            # server's "Application Produced No Response" backstop: the
-            # synthesized 500, not an empty 200.
-            return PAGI::Test::Response->new(events => [PAGI::Test::Response::_server_error_events()]);
-        }
-
-        return $self->_finish_response($response);
-    }
-
-    $scope->{'pagi.connection'}->_mark_complete;
-
     return $self->_finish_response($response);
+}
+
+# Buffered requests and streams record the same application outcome.
+# Only a connection still open without a start can carry a fallback 500.
+sub _http_app_ended {
+    my ($self, $exchange, $app) = @_;
+    my $conn = $exchange->{scope}{'pagi.connection'};
+    my $response = $exchange->{response};
+    my $error = PAGI::Test::_Drive::app_failure($app, $conn);
+    $response->_record_exception($error) if defined $error;
+
+    if ($conn->is_connected) {
+        unless (defined $error) {
+            my $why = $exchange->{validator}->finalize // 'response capture failed';
+            warn "incomplete response: $why\n";
+        }
+        unless ($conn->response_started) {
+            $response->_capture_event($_) for PAGI::Test::Response::_server_error_events();
+            $conn->_mark_response_started;
+        }
+        $conn->_mark_disconnected('server_error');
+    }
+    $conn->_deliver_notifications;
+    return;
 }
 
 sub _build_scope {
@@ -345,8 +298,7 @@ sub _build_scope {
 
     my $scope = {
         type         => 'http',
-        # Fixture contract: PAGI 0.6 with Www 0.6 universal connection state.
-        pagi         => { version => '0.6', spec_version => '0.7' },
+        pagi         => { version => '0.7', spec_version => '0.8' },
         http_version => '1.1',
         method       => $method,
         scheme       => 'http',
@@ -433,8 +385,7 @@ sub websocket {
     my $connection = PAGI::Test::ConnectionState->new(websocket => 1);
     my $scope = {
         type         => 'websocket',
-        # Fixture contract: PAGI 0.6 with Www 0.6 universal connection state.
-        pagi         => { version => '0.6', spec_version => '0.7' },
+        pagi         => { version => '0.7', spec_version => '0.8' },
         http_version => '1.1',
         scheme       => 'ws',
         path         => $path,
@@ -471,6 +422,7 @@ sub websocket {
             $ws->_close;
             $ws->_complete_close;
         }
+        PAGI::Test::_Drive::drain_cleanup($ws);
         die $err if $err;
         $ws->_raise_app_failure;
         return;
@@ -548,8 +500,7 @@ sub sse {
     my $connection = PAGI::Test::ConnectionState->new;
     my $scope = {
         type         => 'sse',
-        # Fixture contract: PAGI 0.6 with Www 0.6 universal connection state.
-        pagi         => { version => '0.6', spec_version => '0.7' },
+        pagi         => { version => '0.7', spec_version => '0.8' },
         http_version => '1.1',
         method       => $method,
         scheme       => 'http',
@@ -584,6 +535,7 @@ sub sse {
         # stream -- mirror the server: hand back the real HTTP response it
         # sent, not an SSE connection object. There is no stream to hand a
         # callback either, so the callback (if any) is never invoked.
+        $sse->_raise_app_failure;
         return $sse->response;
     }
 
@@ -591,6 +543,7 @@ sub sse {
         eval { $callback->($sse) };
         my $err = $@;
         $sse->_transport_closed(reason => 'client_closed') unless $sse->is_closed;
+        PAGI::Test::_Drive::drain_cleanup($sse);
         die $err if $err;
         $sse->_raise_app_failure;
         return;
@@ -637,8 +590,7 @@ sub start {
 
     my $scope = {
         type          => 'lifespan',
-        # as PAGI::Server advertises it: core 0.6, lifespan 0.3
-        pagi          => { version => '0.6', spec_version => '0.3' },
+        pagi          => { version => '0.7', spec_version => '0.3' },
         state  => $self->{state},
     };
 
@@ -1072,8 +1024,9 @@ cookies, and basic protocol flows. For behavior that depends on real socket I/O,
 HTTP framing, backpressure, or server lifecycle semantics, prefer testing
 against L<PAGI::Server>.
 
-HTTP, WebSocket, and SSE fixtures advertise Www C<spec_version 0.7> and carry
-the complete per-scope C<pagi.connection> interface. A manual WebSocket/SSE
+All scopes advertise Core 0.7. HTTP, WebSocket and SSE use WWW 0.8.
+Lifespan stays at 0.3. Each WWW scope carries the complete
+C<pagi.connection> interface. A manual WebSocket/SSE
 test-side C<close> records the peer outcome; application terminal sends record
 clean completion. The streaming test objects' C<pump> method advances queued
 application work and deferred terminal notifications when a test is holding
@@ -1103,15 +1056,11 @@ reports it, C<pagi.connection> fires C<on_disconnect('server_error')>
 instead of C<on_complete>, and a warning is issued, mirroring how a real
 server logs an incomplete response.
 
-An exception the app throws is likewise judged against how much of the
-wire contract was already satisfied: if it happens before the response
-reached a legal terminal state, the existing synthetic 500 +
-C<server_error> disconnect behavior applies (see L</raise_app_exceptions>
-below). If it happens B<after> the response is already complete, the real
-response stands, C<on_complete> fires (not C<on_disconnect>), and a
-warning documents the stray post-completion exception -- the response the
-app actually sent to the wire is not retroactively invalidated by a bug in
-cleanup code that runs after it.
+When the application fails before starting a response on an open
+connection, the client supplies a 500. Once a response starts, the client
+keeps its status and any body bytes captured. An unfinished response ends
+with C<server_error> unless the connection already ended. An exception
+after completion leaves the successful completion intact.
 
 =head1 RESPONSE HEADERS (http)
 
@@ -1165,7 +1114,7 @@ there is nothing genuine to honor. Sending C<http.fullflush> through this
 mock always fails as an unadvertised extension.
 
 =item * C<websocket> -- empty (C<{}>). Ordinary C<http.response.start>
-and C<http.response.body> refusal events are core WWW 0.6 behavior.
+and C<http.response.body> refusal events are part of WWW.
 
 =back
 
@@ -1259,15 +1208,10 @@ the request headers your test sends are not checked.
 
 =item raise_app_exceptions
 
-Controls how application exceptions are handled. Default is B<false>.
-
-When B<false> (default): Exceptions are trapped. If the response had not yet
-reached a legal terminal state, this converts to a 500 response, mimicking
-how a real server behaves; the exception is available via
-C<< $response->exception >>. If the response had B<already> completed (see
-L</SEND STRICTNESS (http)> above), the real response is returned instead --
-the exception did not corrupt anything already sent to the wire, so
-inventing a 500 in its place would misreport what happened.
+Controls how HTTP application exceptions are handled. By default the
+client returns the captured response and stores the exception in
+C<< $response->exception >>. The client can supply a 500 only if the
+application failed before starting a response on an open connection.
 
     my $res = $client->get('/broken');
     is $res->status, 500;
@@ -1288,7 +1232,10 @@ L<Test2::V0>'s C<warning>, so the test output stays clean:
     );
     is $res->status, 500;
 
-When B<true>: Exceptions propagate to the test, useful for debugging:
+When true, application exceptions propagate to the test. With either
+setting, a C<pagi.disconnected> failure whose first detail and recorded
+disconnect reason are both C<client_closed> is an ordinary departure.
+It leaves C<< $response->exception >> undefined.
 
     my $client = PAGI::Test::Client->new(
         app => $app,
@@ -1341,12 +1288,11 @@ The loop driven is L<Future::IO>'s. An application that waits on an event
 loop of its own needs one line in its test; see L</TESTING AN APPLICATION
 THAT COMMITS TO AN EVENT LOOP>.
 
-The request body is delivered once. A receive after the whole body has been
-delivered waits, as on a real server, until the response is complete, and
-then reports C<http.disconnect>; an application that waits for the client to
-go after answering is told at once. So an application that reads a consumed
-body again -- a second Request over the same receive -- fails here as it
-hangs on a server: the request dies with C<PAGI request did not complete
+The request body is delivered once. A later receive waits until the scope
+ends. A clean response gives C<http.disconnect>. An abnormal end fails the
+receive with C<pagi.disconnected> and the recorded reason. An application
+that reads a consumed body again while the connection is still open can
+hang on a server. Here the request dies with C<PAGI request did not complete
 within 5 seconds: the application waited for more of the request body after
 receiving all of it>. Pass the one Request on instead.
 
@@ -1650,12 +1596,12 @@ In callback style the client leaves when the code returns, or dies, unless
 the response is already over; C<stream> then returns nothing. How a stream
 ends is under L</SEMANTICS>.
 
-Once the client leaves, the test client's bare send discards output
-and succeeds on a later turn. The third discarded send warns once per
-scope. Check C<is_connected> before sending again. Use C<cancel_on_end>
-for the next read or timer on HTTP, SSE and WebSocket connections.
-Await sends and cleanup separately. Middleware can still return a failure
-after disconnect. See L<PAGI::Test::ConnectionState/cancel_on_end>.
+Once the client leaves, pending and later HTTP and SSE receives fail with
+C<pagi.disconnected> and the recorded reason. Sends made after an abnormal
+end fail on a later turn. An ordinary C<client_closed> failure on this
+connection is quiet. An independent application or cleanup failure still
+reaches the test. To wake a private subscription, see
+L<PAGI::Test::ConnectionState/on_end>.
 
 =head1 SEMANTICS
 
@@ -1714,8 +1660,8 @@ Then C<is_closed> is true, and what was sent before the end stays readable:
 
 Unlike C<sse> and C<websocket>, a failing app doesn't make C<stream> die: the
 failure is on C<< $stream->response->exception >>, as C<get> reports one,
-unless the client was built with C<raise_app_exceptions>: then C<stream>, or
-the next C<receive_chunk>, raises it.
+unless the client was built with C<raise_app_exceptions>. In that case
+C<stream>, C<receive_chunk> or C<close> raises it.
 
 =head1 LIFESPAN
 

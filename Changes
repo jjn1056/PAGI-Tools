@@ -2,15 +2,24 @@
 
 Unreleased
 
-  - The test client implements WWW 0.7 cancel_on_end. Use it for one
-    pending read or timer. The third discarded send warns once per scope.
+  - Requires Core 0.7 and WWW 0.8. Upgrade Server and Tools together.
+    Lost connections fail sends and HTTP or SSE reads with the original
+    pagi.disconnected details. WebSocket reads retain the close event.
+    Interrupted test responses retain any status and partial body.
+  - The WWW 0.8 test connection returns removable registrations from
+    on_complete, on_disconnect and on_end. Streaming helpers await borrowed
+    reads through disconnect. Owners wake idle readers.
+  - Experimental Future::Interest lets one viewer withdraw from shared
+    work. was_withdrawn distinguishes that from an empty result.
+    PAGI::Utils exports elapsed on request for private timers.
+    The Report room example exercises these lifetimes with SSE and SQLite.
   - HTTP Writer awaits the producer, its final sends and optional cleanup.
-    A new write after disconnect stops production. An issued send can
-    still fail. Use is_connected before starting the next operation.
+    Failed writes reach the caller after cleanup. Check is_connected
+    before starting optional work.
   - Stream bodies, produce, optional close, next_chunk and next_item
     return Futures. NDJSON still accepts an array of items.
-  - Response skips empty fallback output and pending body events when
-    the connection ends during a lookup or a delayed start.
+  - Middleware preserves interrupted reads and writes. Independent audit
+    and cleanup failures remain visible after a client leaves.
   - Writer and SSE pipe_from borrow sources. Writer reads byte chunks
     with next_chunk. SSE reads items with next_item and sends each as
     event data. The producer or handler releases the source.

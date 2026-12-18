@@ -5,7 +5,9 @@ $SIG{ALRM} = sub { die "session test timed out\n" };
 alarm 30;
 use Future;
 use Future::AsyncAwait;
+use Future::Interest;
 use PAGI::WebSocket;
+use PAGI::Test::_Drive ();
 use lib 't/lib';
 use PAGITest::Connected qw(ws_scope send_to receive_from);
 
@@ -29,7 +31,7 @@ subtest 'the loop awaits a data send through middleware after peer close' => sub
     is scalar $loop->failure, "audit failed\n";
 };
 
-subtest 'a handler can cancel just its lookup when the client leaves' => sub {
+subtest 'a handler can leave a shared lookup when the client leaves' => sub {
     my $scope = ws_scope();
     my $lookup = Future->new;
     my @sent;
@@ -38,13 +40,15 @@ subtest 'a handler can cancel just its lookup when the client leaves' => sub {
     $ws->accept->get;
     my $finished;
     my $loop = $ws->each_text(async sub {
-        my $product = await $ws->connection->cancel_on_end(sub { $lookup });
+        my $interest = Future::Interest->new(until => $ws->connection->end_future);
+        my $product = await $interest->observe($lookup);
         await $ws->send_json($product) if $ws->is_connected && defined $product;
         ++$finished;
     });
     $ws->connection->_mark_disconnected('client_closed');
-    ok $lookup->is_cancelled;
-    ok $finished, 'the handler resumes after the cancelled lookup';
+    ok !$lookup->is_ready, "upstream work remains owned";
+    $lookup->done("late");
+    ok $finished, 'the handler resumes without cancelling the lookup';
     ok $loop->is_done;
 };
 

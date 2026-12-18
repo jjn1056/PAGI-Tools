@@ -22,7 +22,9 @@ async sub call {
     my $done = eval { await $app->($scope, $receive, $send); 1 };
     return if $done;
     my $error = $@;
-    die $error if $scope->{'pagi.connection'}->response_started;
+    my $connection = $scope->{'pagi.connection'};
+    die $error if $connection->response_started || defined $connection->disconnect_reason
+        || _disconnected($error);
 
     # The answer's status is read before it's sent, inside the eval, so an
     # answer that isn't a Response fails as C6 says, before sending anything.
@@ -35,10 +37,21 @@ async sub call {
         }
         1;
     };
-    die _answer_failed($@, $error) unless $answered;
+    unless ($answered) {
+        my $failure = $@;
+        # A lost reply must not hide an independent server error.
+        die $server_error ? $error : $failure if _disconnected($failure);
+        die _answer_failed($failure, $error);
+    }
     die $error unless $response;
     die $error if $server_error;
     return;
+}
+
+sub _disconnected {
+    my ($error) = @_;
+    return Scalar::Util::blessed($error) && $error->isa('Future::Exception')
+        && ($error->category // '') eq 'pagi.disconnected';
 }
 
 # An HTTP error as plain text: its status, its headers, and its message or
@@ -100,7 +113,13 @@ response, when it can, and leaves the rest to the server. It's
 Starlette's C<ExceptionMiddleware>: the server, not this, makes the 500 for
 an error nobody answers, and reports it.
 
-When the application dies, or its Future fails, ErrorHandler asks
+A C<pagi.disconnected> failure passes through unchanged. Once the
+connection ends, even an independent failure goes straight to the
+caller. There is no reply left to send. A transaction owner can still
+roll back an interrupted import. Put ErrorHandler outside that transaction
+so a handled error such as a 413 cannot make a partial import look successful.
+
+For other failures on a live connection, ErrorHandler asks
 L</response_for> for an answer, and:
 
 =over 4
@@ -189,6 +208,28 @@ read. See L<PAGI::Middleware::BodyLimit/Give both rejection paths the same JSON 
 
 Its answer goes out through what it was given to send with, so only the
 layers outside it can add a CORS header or a session cookie to the 413.
+
+=head2 Observe a disconnect without handling it
+
+A middleware can pass the downstream application's Future to this
+observer. C<$record> is a synchronous counter. Returning a failed
+Future keeps every detail available to the transaction owner outside
+the observer.
+
+    use v5.40;
+    use Future::AsyncAwait;
+
+    async sub observe_request ($work, $record) {
+        return await $work->catch(
+            'pagi.disconnected' => sub ($message, $category, $reason, @details) {
+                $record->($reason);
+                return Future->fail($message, $category, $reason, @details);
+            },
+        );
+    }
+
+For a passive listener that also sees a departure while no operation
+is pending, register C<on_disconnect> on the connection.
 
 =head1 SEE ALSO
 

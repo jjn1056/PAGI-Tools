@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use Future;
 use Future::AsyncAwait;
+use Future::IO;
 
 use PAGI::Test::Client;
 use Test::Lib;
@@ -169,41 +170,222 @@ subtest 'is_closed is true once the stream is over; sent events stay readable' =
 
 for my $protocol (qw(sse websocket stream)) {
     subtest "$protocol can interrupt a read without losing a later failure" => sub {
-        my ($app, $conn, $values, $held);
+        my ($app, $conn, $held);
         my $read = Future->new;
         my $gate = Future->new;
         my $handler = async sub {
             my ($scope, $receive, $send) = @_;
             $conn = $scope->{'pagi.connection'};
-            my $discard = $conn->cancel_on_end(sub { Future->new });
+            my $discard = $conn->end_future;
             $discard->cancel;
             my $opening = await $receive->();
             is $opening->{type}, $protocol eq 'stream' ? 'http.request'
                 : $protocol eq 'sse' ? 'sse.request' : 'websocket.connect';
-            $values = [await $conn->cancel_on_end(sub { Future->done(7, 'seven') })];
             await $send->($protocol eq 'stream' ? {type => 'http.response.start', status => 200, headers => []}
                 : $protocol eq 'sse' ? {type => 'sse.start', status => 200} : {type => 'websocket.accept'});
-            await $conn->cancel_on_end(sub { $read });
+            $conn->on_end(sub { $read->done(undef) });
+            await $read;
             $held = !$gate->is_ready && !$app->is_ready && !$conn->is_connected;
             await $gate;
         };
         my $client = PAGI::Test::Client->new(app => sub { $app = $handler->(@_) });
         my $peer = $client->$protocol('/');
-        is $values, [7, 'seven'];
         if ($protocol eq 'stream') {
             # HTTP close drives the handler to its bounded deadline.
-            require Future::IO;
             my $release = Future::IO->sleep(0)->on_done(sub { $gate->fail("late\n") });
             $peer->close;
             is $peer->response->exception, "late\n";
         } else {
+            local $PAGI::Test::_Drive::TIMEOUT = 0; # the test holds the gate
             $peer->close;
             ok !$app->is_ready && !$gate->is_ready;
             $gate->fail("late\n");
             like dies { $peer->close }, qr/late/;
         }
-        ok $held && $read->is_cancelled;
+        ok $held && $read->is_done;
         is scalar $app->failure, "late\n";
     };
 }
+
+for my $method (qw(get stream sse)) {
+    my $type = $method eq 'sse' ? 'sse' : 'http';
+    for my $end (qw(complete abort)) {
+        subtest "$method $end settles pending and later reads" => sub {
+            my ($body, $cancelled, $callback, @reads);
+            my $client = PAGI::Test::Client->new(app => async sub {
+                my ($scope, $receive, $send) = @_;
+                await $send->($type eq 'sse' ? {type => 'sse.start'}
+                    : {type => 'http.response.start', status => 200, headers => []});
+                $body = $receive->();
+                @reads = map { $receive->() } 1 .. 2;
+                $receive->()->on_ready(sub { $callback = shift });
+                $cancelled = $receive->();
+                $cancelled->cancel;
+                if ($end eq 'abort') {
+                    $scope->{'pagi.connection'}->abort('stop');
+                } else {
+                    await $send->($type eq 'sse' ? {type => 'sse.close'}
+                        : {type => 'http.response.body', body => 'ok'});
+                }
+                push @reads, $receive->(), $receive->();
+            });
+            $client->$method('/', body => 'bytes', $method eq 'sse' ? (method => 'POST') : ());
+            is $body->result, {type => "$type.request", body => 'bytes', more => 0},
+                'already delivered final body survives';
+            ok $cancelled->is_cancelled, 'only the cancelled read is cancelled';
+            is scalar @reads, 4;
+            ok $callback, 'a receive held only by the channel reaches its callback';
+            push @reads, $callback if $callback;
+            for my $read (@reads) {
+                if ($end eq 'abort') {
+                    ok $read->is_failed, 'aborted read failed' or next;
+                    is [($read->failure)[1,2]], ['pagi.disconnected', 'app_abort'];
+                } else {
+                    ok $read->is_done, 'clean read completed' or next;
+                    is $read->result, {type => "$type.disconnect"};
+                }
+            }
+        };
+
+        subtest "$method $end before first receive cannot deliver buffered input" => sub {
+            my @reads;
+            my $client = PAGI::Test::Client->new(app => async sub {
+                my ($scope, $receive, $send) = @_;
+                if ($end eq 'abort') {
+                    $scope->{'pagi.connection'}->abort;
+                } else {
+                    await $send->({type => 'http.response.start', status => 403, headers => []});
+                    await $send->({type => 'http.response.body', body => 'no'});
+                }
+                @reads = ($receive->(), $receive->());
+            });
+            my $error = dies { $client->$method('/', body => 'bytes', $method eq 'sse' ? (method => 'POST') : ()) };
+            if ($type eq 'sse' && $end eq 'abort') {
+                like $error, qr/SSE connection not started/, 'aborted before starting SSE';
+            } else {
+                is $error, undef;
+            }
+            is scalar @reads, 2;
+            for my $read (@reads) {
+                if ($end eq 'abort') {
+                    ok $read->is_failed, 'aborted before the first read' or next;
+                    is [($read->failure)[1,2]], ['pagi.disconnected', 'app_abort'];
+                } else {
+                    ok $read->is_done, 'clean response ends input' or next;
+                    is $read->result, {type => "$type.disconnect"};
+                }
+            }
+        };
+    }
+}
+
+for my $method (qw(get stream)) {
+    subtest "$method rethrows an independent categorized error after abort" => sub {
+        my $client = PAGI::Test::Client->new(raise_app_exceptions => 1, app => async sub {
+            my ($scope) = @_;
+            $scope->{'pagi.connection'}->abort;
+            await Future->fail("same text\n", 'audit.failed', 'client_closed', 'extra');
+        });
+        my $error = dies { $client->$method('/') };
+        isa_ok $error, ['Future::Exception'];
+        is [$error->category, $error->details], ['audit.failed', 'client_closed', 'extra'] if ref $error;
+    };
+}
+
+for my $method (qw(stream sse websocket)) {
+    subtest "$method treats only a matching departure as ordinary" => sub {
+        for my $case (
+            ['pagi.disconnected', 'client_closed', 1],
+            ['pagi.disconnected', 'app_abort', 0],
+            ['audit.failed', 'client_closed', 0],
+        ) {
+            my ($category, $reason, $quiet) = @$case;
+            my $client = PAGI::Test::Client->new(raise_app_exceptions => 1, app => async sub {
+                my ($scope, $receive, $send) = @_;
+                await $receive->();
+                await $send->($method eq 'sse' ? {type => 'sse.start'}
+                    : $method eq 'stream' ? {type => 'http.response.start', status => 200, headers => []}
+                    : {type => 'websocket.accept'});
+                await $scope->{'pagi.connection'}->end_future;
+                await Future->fail("same text\n", $category, $reason, 'extra');
+            });
+            my $peer = $client->$method('/');
+            $peer->simulate_abnormal_close if $method eq 'websocket';
+            my $error = dies { $peer->close };
+            if ($quiet) {
+                is $error, undef;
+            } else {
+                isa_ok $error, ['Future::Exception'];
+                is [$error->category, $error->details], [$category, $reason, 'extra'] if ref $error;
+            }
+        }
+    };
+}
+
+subtest 'a buffered request delivers end observers after an asynchronous send' => sub {
+    local $PAGI::Test::_Drive::TIMEOUT = 0.2;
+    my @order;
+    my $client = PAGI::Test::Client->new(app => async sub {
+        my ($scope, $receive, $send) = @_;
+        my $conn = $scope->{'pagi.connection'};
+        my $end = $conn->end_future;
+        $conn->on_complete(sub { push @order, 'complete' });
+        $conn->on_end(sub { push @order, 'end' });
+        await Future::IO->sleep(0.001);
+        await $send->({type => 'http.response.start', status => 200, headers => []});
+        await $send->({type => 'http.response.body', body => 'ok'});
+        push @order, 'sent';
+        await $end;
+        push @order, 'resumed';
+    });
+    is dies { $client->get('/') }, undef;
+    is \@order, [qw(sent complete end resumed)];
+};
+
+for my $end (qw(complete abort)) {
+    subtest "stream close drives cleanup after $end" => sub {
+        for my $raise (0, 1) {
+            my $stream = PAGI::Test::Client->new(raise_app_exceptions => $raise, app => async sub {
+                my ($scope, $receive, $send) = @_;
+                if ($end eq 'abort') {
+                    $scope->{'pagi.connection'}->abort('bye');
+                } else {
+                    await $send->({type => 'http.response.start', status => 200, headers => []});
+                    await $send->({type => 'http.response.body', body => 'ok'});
+                }
+                await Future::IO->sleep(0.001);
+                die "cleanup failed\n";
+            })->stream('/');
+            ok $stream->is_closed;
+            is dies { $stream->close }, $raise ? "cleanup failed\n" : undef;
+            is $stream->response->exception, "cleanup failed\n";
+            is $stream->response->status, $end eq 'complete' ? 200 : undef;
+            is $stream->response->disconnect_reason, $end eq 'abort' ? 'app_abort' : undef;
+        }
+    };
+}
+
+for my $method (qw(sse websocket)) {
+    subtest "$method raises delayed cleanup failures when the test ends the session" => sub {
+        my $client = PAGI::Test::Client->new(app => async sub {
+            my ($scope, $receive, $send) = @_;
+            await $receive->();
+            await $send->({type => $method eq 'sse' ? 'sse.start' : 'websocket.accept'});
+            await $scope->{'pagi.connection'}->end_future;
+            await Future::IO->sleep(0.001);
+            die "cleanup failed\n";
+        });
+        my $peer = $client->$method('/');
+        is dies { $peer->close }, "cleanup failed\n";
+        is dies { $peer->close }, undef, 'only once';
+        is dies { $client->$method('/', sub {}) }, "cleanup failed\n", 'callback form';
+        if ($method eq 'websocket') {
+            my $manual = $client->websocket('/', close_mode => 'manual');
+            $manual->close;
+            ok !$manual->is_closed;
+            is dies { $manual->complete_close }, "cleanup failed\n";
+        }
+    };
+}
+
 done_testing;
