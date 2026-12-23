@@ -11,6 +11,20 @@ plan skip_all => 'example needs the IO::Async backend for waitpid'
 use PAGI::Test::ConnectionState;
 
 my $app = do './examples/report-room/app.pl' or die $@ || $!;
+
+subtest 'the ledger runs in a fresh child and returns after collection' => sub {
+    plan skip_all => 'install the report room worker dependencies'
+        unless eval { require Future::IO::Function; Future::IO::Function->VERSION('0.002000'); 1 };
+
+    # Exercise the worker without SQLite or the six-second pause.
+    no warnings qw(redefine once);
+    local *Batch::ledger = sub { return { pid => $$, mode => $_[0] } };
+    my $reply = Batch::run_ledger('sales')->get;
+    ok $reply->{pid} && $reply->{pid} != $$, 'ledger ran outside the server' or return;
+    is $reply->{mode}, 'sales', 'worker received the selected report';
+    is waitpid($reply->{pid}, 0), -1, 'child was already reaped';
+};
+
 my ($ledger, $timer);
 no warnings qw(redefine once);
 local *Batch::run_ledger = sub { $ledger = Future->new };
@@ -145,7 +159,7 @@ subtest 'shutdown joins an unobserved worker even if the child fails' => sub {
         sub { push @sent, $_[0]{type}; Future->done });
     is \@sent, ['lifespan.startup.complete'];
     ok !$shutdown->is_ready;
-    like warnings { $ledger->fail("pipe failed\n") }, [qr/pipe failed/];
+    like warnings { $ledger->fail("worker failed\n") }, [qr/worker failed/];
     ok $shutdown->is_done;
     is $sent[-1], 'lifespan.shutdown.complete';
 };

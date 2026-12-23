@@ -5,7 +5,7 @@ Try closing a tab between the first insert and the second.
 
 ## Run it
 
-Use a system with `fork`, Perl 5.24 or later and the sibling PAGI-Server
+Use a system with `fork`, Perl 5.26 or later and the sibling PAGI-Server
 checkout supporting Core 0.7 and WWW 0.8. Run from the repository root.
 
 ```sh
@@ -52,11 +52,13 @@ rows or failed. Read the result from `$work` and await each send separately.
 
 For the smallest HTTP version, see [shared-report.pl](../response/shared-report.pl).
 
-[Batch.pm](Batch.pm) starts [ledger.pl](ledger.pl) in a child process.
-SQLite and the six-second pause run there. The parent reads the small JSON
-result asynchronously, reaps the child and logs failures even when the
-last viewer has left. Graceful shutdown waits for that work within the
-server's shutdown deadline.
+[Batch.pm](Batch.pm) uses `Future::IO::Function->call_once` to run the
+whole SQLite transaction in a fresh child. During the six-second pause
+between inserts, the server can still answer `GET /state` and accept
+new viewers. `call_once` reaps the child before returning the rows or
+reporting an error. The server logs the outcome even if every viewer
+has left. Graceful shutdown waits for the batch within the server's
+shutdown deadline.
 
 One worker keeps the latest batch in memory. A second POST while busy
 returns 409 with the current batch. The page polls `GET /state` to show

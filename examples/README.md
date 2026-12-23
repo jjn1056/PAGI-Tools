@@ -39,10 +39,11 @@ each send and cleanup outside that wait.
 ## Try it in a browser
 
 Run `run_example report-room/app.pl` and open [Report room](http://127.0.0.1:5000/).
-This [SQLite example](report-room/README.md) needs DBI and DBD::SQLite. Close
-one or both SSE streams while the batch is running. Rejoin to see whether it
-committed or rolled back. One viewer has a two-second deadline so you can
-compare withdrawal with an empty search result.
+This [SQLite example](report-room/README.md) uses `Future::IO::Function`,
+DBI and DBD::SQLite. Close one or both SSE streams while the batch is
+running. Rejoin to see whether it committed or rolled back. One viewer
+has a two-second deadline so you can compare withdrawal with an empty
+search result.
 
 ## 1. Raw PAGI
 

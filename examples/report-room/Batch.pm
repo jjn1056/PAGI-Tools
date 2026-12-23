@@ -1,12 +1,7 @@
 package Batch;
 use v5.24;
 use warnings;
-use File::Basename qw(dirname);
 use Future::AsyncAwait;
-use Future::IO;
-use IO::Handle;
-use JSON::PP qw(decode_json);
-use POSIX ();
 
 # The worker owns one batch. Each viewer borrows its result.
 sub start {
@@ -34,27 +29,45 @@ async sub report {
     return @rows;
 }
 
-# Read the small JSON result asynchronously and reap the child even on a
-# pipe error. A viewer leaving has no authority to interrupt either step.
-async sub run_ledger {
+sub run_ledger {
     my ($mode) = @_;
-    pipe(my $read, my $write) or die "pipe: $!";
-    defined $read->blocking(0) or die "nonblocking read: $!";
-    my $pid = fork() // die "fork: $!";
-    if (!$pid) {
-        close $read;
-        open STDOUT, '>&', $write or POSIX::_exit(126);
-        close $write;
-        exec { $^X } $^X, dirname(__FILE__) . '/ledger.pl', $mode or POSIX::_exit(127);
+    require Future::IO::Function;
+    return Future::IO::Function->call_once(code => \&ledger, args => [$mode]);
+}
+
+# Only the child opens SQLite and sleeps between inserts.
+sub ledger {
+    my ($mode) = @_;
+    alarm 20;
+    require DBI;
+    my $db = DBI->connect('dbi:SQLite:dbname=:memory:', '', '',
+        { RaiseError => 1, PrintError => 0 });
+    $db->do('CREATE TABLE sales (ticket INTEGER PRIMARY KEY, cents INTEGER)');
+
+    $db->begin_work;
+    my $ok = eval {
+        $db->do('INSERT INTO sales VALUES (101, 1200)');
+        sleep 6;
+        my $ticket = $mode eq 'fail' ? 101 : 102;
+        $db->do('INSERT INTO sales VALUES (?, 1850)', undef, $ticket);
+        $db->commit;
+        1;
+    };
+    unless ($ok) {
+        my $error = $@;
+        $db->rollback;
+        die $error unless $mode eq 'fail' && $error =~ /UNIQUE constraint failed/;
+        my ($left) = $db->selectrow_array('SELECT COUNT(*) FROM sales');
+        die "Rollback left $left rows\n" if $left;
+        return { rolled_back => 1 };
     }
-    close $write;
-    my $reap = Future::IO->waitpid($pid);
-    my $bytes = eval { await Future::IO->read_until_eof($read) };
-    my $error = $@;
-    my $status = await $reap;
-    die $error if $error;
-    die "Ledger child exited with status $status\n" if $status;
-    return decode_json($bytes);
+
+    # The same two sales commit in both cases. Only the report filter changes.
+    my $minimum = $mode eq 'empty' ? 2000 : 0;
+    my $rows = $db->selectall_arrayref(
+        'SELECT ticket, cents FROM sales WHERE cents >= ? ORDER BY ticket',
+        { Slice => {} }, $minimum);
+    return { rows => $rows };
 }
 
 1;
