@@ -2,6 +2,10 @@
 
 Unreleased
 
+  - Text and HTML content, file paths, redirect URLs, WebSocket text,
+    bytes and close reasons use ordinary Perl stringification. A plain
+    reference can expose its address. Format structured data yourself
+    or use PAGI::Response::JSON or WebSocket's send_json.
   - PAGI::Utils exports with_cleanup on request. Writer and the SSE and
     WebSocket endpoints use it to await cleanup and preserve the original
     handler error when both the handler and cleanup fail independently.

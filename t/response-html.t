@@ -46,9 +46,6 @@ subtest 'a content type of your own' => sub {
     is $res->header('content-type'), 'application/xhtml+xml', 'another type is sent as given';
 };
 
-subtest 'content that is not text dies at new' => sub {
-    like dies { PAGI::Response::HTML->new(content => []) }, qr/\Acontent must be a string, or an object that stringifies at \Q${\ __FILE__}\E line/,
-        'a plain reference says what to give';
-};
+is(PAGI::Response::HTML->new(content => 0)->body, '0', 'zero is content');
 
 done_testing;

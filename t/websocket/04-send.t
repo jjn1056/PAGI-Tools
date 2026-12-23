@@ -51,6 +51,39 @@ subtest 'send_bytes sends binary frame' => sub {
     ok(!exists $sent->[0]{text}, 'no text key');
 };
 
+{
+    package Local::Count;
+    use overload '0+' => sub { 42 }, fallback => 1;
+}
+
+{
+    package Local::Broken;
+    use overload '""' => sub { die "no text\n" };
+}
+
+subtest 'text, bytes and close reasons use Perl stringification' => sub {
+    my ($ws, $sent) = create_ws();
+    my $count = bless {}, 'Local::Count';
+    $ws->send_text($count)->get;
+    ok !ref $sent->[-1]{text}, 'text is a string';
+    is $sent->[-1]{text}, '42', 'text';
+    $ws->send_bytes($count)->get;
+    ok !ref $sent->[-1]{bytes}, 'bytes are a string';
+    is $sent->[-1]{bytes}, '42', 'bytes';
+    $ws->close(1000, $count)->get;
+    ok !ref $sent->[-1]{reason}, 'reason is a string';
+    is $sent->[-1]{reason}, '42', 'close reason';
+};
+
+subtest 'a stringification error fails the Future before sending' => sub {
+    my ($ws, $sent) = create_ws();
+    my $before = @$sent;
+    my $failed = $ws->send_text(bless {}, 'Local::Broken');
+    ok $failed->is_failed;
+    is scalar $failed->failure, "no text\n", 'original error';
+    is scalar @$sent, $before, 'no new event';
+};
+
 subtest 'send_json encodes and sends as text' => sub {
     my ($ws, $sent) = create_ws();
     @$sent = ();

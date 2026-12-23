@@ -14,13 +14,8 @@ use Scalar::Util ();
 
 our @EXPORT_OK = qw(app_home elapsed abort_after with_cleanup);
 
-# The classes that call these on your behalf, so a croak names your line,
-# not theirs: Carp skips the frames of a package this trusts. Carp's trust
-# runs up @ISA from a subclass, not down, so each calling class is named;
-# add a class here when it calls these (its tests' "at your line" checks
-# fail until it is).
-our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI::Response::Redirect
-    PAGI::Middleware PAGI::App::URLMap);
+# Point to_app errors at the caller that supplied the application.
+our @CARP_NOT = qw(PAGI::Middleware PAGI::App::URLMap);
 
 sub _decode_url_component {
     my ($bytes, $mode) = @_;
@@ -132,18 +127,6 @@ sub _string_value {
     return overload::Method($value, '""') ? "$value" : undef;
 }
 
-# A value stringified: a string as it is, an object that overloads
-# stringification as its string, undef as undef. Any other reference
-# croaks, naming the argument. For a value an object is a reasonable thing
-# to give for (a path, a URL, text).
-sub stringified {
-    my ($value, $name) = @_;
-    return undef unless defined $value;
-    return "$value" unless ref $value;
-    return _string_value($value)
-        // Carp::croak("$name must be a string, or an object that stringifies");
-}
-
 # Common file extensions and the media types they name.
 my %MEDIA_TYPE = (
     html => 'text/html', htm => 'text/html', css => 'text/css', js => 'application/javascript',
@@ -189,9 +172,9 @@ PAGI::Utils - Small functions the rest of PAGI::Tools shares
 
 =head1 SYNOPSIS
 
-    use PAGI::Utils;
+    use PAGI::Utils qw(app_home);
 
-    my $path = PAGI::Utils::stringified($args{path}, 'path');
+    my $home = app_home(__FILE__);
 
 =head1 DESCRIPTION
 
@@ -301,24 +284,6 @@ directly can skip or interrupt cleanup.
 Returns an application code reference. Accepts a code reference directly,
 or an application object whose C<to_app> returns one. Middleware and
 L<PAGI::App::URLMap> use this when an app is installed.
-
-=head2 stringified
-
-    my $string = PAGI::Utils::stringified($value, $name);
-
-C<$value> as a string: a string or a number as it is, an object that
-overloads stringification (a L<URI>, a L<Path::Tiny>) as its string, and
-C<undef> as C<undef>. Any other reference, a hash or array reference say, or
-an object that doesn't stringify, dies, naming the argument:
-
-    path must be a string, or an object that stringifies
-
-Interpolating a reference wouldn't die: it would make a string like
-C<HASH(0x7fc1ad00aca8)>, and send that.
-
-It's for values where an object is a reasonable thing to give: PAGI::Tools'
-responses use it for the text, paths and URLs you give them, and the error
-names your line.
 
 =head2 add_header_unless_present
 

@@ -28,6 +28,18 @@ sub head { my ($response, %options) = @_; PAGI::Test::Client->new(app => $respon
 
 my $report = file_with('report.pdf', 'pdf bytes here');
 
+{
+    package Local::Path;
+    use overload '""' => sub { $_[0]{path} };
+}
+
+subtest 'new takes the path from the object once' => sub {
+    my $path = bless { path => $report }, 'Local::Path';
+    my $file = PAGI::Response::File->new(path => $path);
+    $path->{path} = 'changed';
+    is get($file)->content, 'pdf bytes here', 'the response kept the original path';
+};
+
 subtest 'the whole file' => sub {
     my $res = get(PAGI::Response::File->new(path => $report));
     is $res->status, 200, 'status 200';
@@ -104,9 +116,6 @@ subtest 'an empty file' => sub {
 subtest 'what new refuses' => sub {
     like dies { PAGI::Response::File->new }, qr/\Apath is required: /, 'no path';
     like dies { PAGI::Response::File->new(path => 'report.pdf') }, qr/\Apath must be absolute: /, 'a relative path';
-    like dies { PAGI::Response::File->new(path => []) },
-        qr/\Apath must be a string, or an object that stringifies at \Q${\ __FILE__}\E line/,
-        'a reference: says what to give, at your line';
     like dies { PAGI::Response::File->new(path => "/srv/a\0b") }, qr/\Apath contains a NUL byte/, 'a NUL byte';
     like dies { PAGI::Response::File->new(path => $report, status => 206) }, qr/\Astatus 206 is File's to send/, 'status 206';
     like dies { PAGI::Response::File->new(path => $report, status => 204) }, qr/\Astatus 204 has no body/, 'status 204';

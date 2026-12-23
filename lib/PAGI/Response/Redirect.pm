@@ -11,9 +11,6 @@ my %REDIRECT = map { $_ => 1 } qw(301 302 303 307 308);
 
 sub prepare {
     my ($self, $args) = @_;
-    my $url = PAGI::Utils::stringified($args->{url}, 'url');
-    Carp::croak('url is required: where to send the client')
-        unless defined $url && length $url;
     Carp::croak('a redirect has no body: give url, not content') if exists $args->{content};
     return $self->SUPER::prepare($args);
 }
@@ -22,8 +19,10 @@ sub prepare {
 # sent instead.
 sub prepare_headers {
     my ($self, $args, %prepared) = @_;
+    my $url = defined $args->{url} ? "$args->{url}" : '';
+    Carp::croak('url is required: where to send the client') unless length $url;
     my $headers = $self->SUPER::prepare_headers($args, %prepared);
-    PAGI::Utils::add_header_unless_present($headers, location => _location(PAGI::Utils::stringified($args->{url}, 'url')));
+    PAGI::Utils::add_header_unless_present($headers, location => _location($url));
     return $headers;
 }
 
@@ -160,12 +159,12 @@ login can carry the session.
 
 =head2 prepare
 
-Checks C<url>, then does L<PAGI::Response>'s steps.
+Rejects C<content>, then calls L<PAGI::Response/prepare>.
 
 =head2 prepare_headers
 
-L<PAGI::Response>'s, then the Location, made from C<url>; one you gave is
-sent instead.
+Stringifies C<url> once and requires a nonempty result. Adds the encoded
+URL to the response headers as Location unless you supplied that header.
 
 =head2 prepare_status
 

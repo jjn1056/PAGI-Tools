@@ -7,7 +7,6 @@ use Future;
 use Future::AsyncAwait;
 use JSON::MaybeXS ();
 use PAGI::Headers ();
-use PAGI::Utils ();
 
 sub prepare {
     my ($self, $args) = @_;
@@ -63,7 +62,7 @@ async sub close {
         Carp::croak 'WebSocket close requires accept; use deny before accept' unless $self->{accepted};
         $self->{close_send} = Future->call($self->{send}, {
             type => 'websocket.close', code => $code // 1000,
-            reason => PAGI::Utils::stringified($reason, 'close reason') // '',
+            reason => defined $reason ? "$reason" : '',
         });
     }
     await $self->{close_send}->without_cancel;
@@ -81,12 +80,13 @@ async sub _emit {
 
 async sub send_text {
     my ($self, $text) = @_;
-    return await $self->_emit({type => 'websocket.send', text => PAGI::Utils::stringified($text, 'text')});
+    $text = "$text" if defined $text;
+    return await $self->_emit({type => 'websocket.send', text => $text});
 }
 
 async sub send_bytes {
     my ($self, $bytes) = @_;
-    $bytes = PAGI::Utils::stringified($bytes, 'bytes');
+    $bytes = "$bytes" if defined $bytes;
     utf8::downgrade($bytes, 1) or Carp::croak 'send_bytes requires encoded bytes';
     return await $self->_emit({type => 'websocket.send', bytes => $bytes});
 }
@@ -291,9 +291,10 @@ L<PAGI::App::Endpoint::WebSocket>.
 
 =head2 send_text, send_bytes, send_json
 
-Await one send. C<send_text> takes a Perl character string. C<send_bytes>
-takes octets. C<send_json> serializes the supplied Perl value to characters
-in a WebSocket text event. The server handles UTF-8 on the wire.
+Await each send. C<send_text> takes characters and C<send_bytes> takes
+octets. Both use ordinary Perl stringification, as does the reason you
+give to C<close>. For structured data, use C<send_json> to encode the
+value as a JSON text message. The server handles UTF-8 on the wire.
 
 =head2 json_codec
 
