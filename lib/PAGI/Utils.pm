@@ -7,11 +7,12 @@ use Encode ();
 use Exporter 'import';
 use File::Basename ();
 use File::Spec ();
+use Future ();
 use Future::AsyncAwait;
 use overload ();
 use Scalar::Util ();
 
-our @EXPORT_OK = qw(app_home elapsed);
+our @EXPORT_OK = qw(app_home elapsed abort_after);
 
 # The classes that call these on your behalf, so a croak names your line,
 # not theirs: Carp skips the frames of a package this trusts. Carp's trust
@@ -80,6 +81,17 @@ async sub elapsed {
     });
     await $wait;
     return !$interest->was_withdrawn($wait);
+}
+
+sub abort_after {
+    my ($conn, $seconds, $code) = @_;
+    require Future::IO;
+    my $timer = Future::IO->sleep($seconds);
+    $timer->on_done(sub { $conn->abort("gave up after ${seconds}s") });
+
+    my $work = Future->call($code);
+    $work->on_ready(sub { $timer->cancel });
+    return $work;
 }
 
 sub app_home {
@@ -170,7 +182,7 @@ PAGI::Utils - Small functions the rest of PAGI::Tools shares
 =head1 DESCRIPTION
 
 Call these functions by their full names. You can also import
-C<app_home> and C<elapsed> by name.
+C<app_home>, C<elapsed> and C<abort_after> by name.
 
 =head1 FUNCTIONS
 
@@ -206,6 +218,27 @@ factory. A failed timer or signal fails the wait. Ending the wait cancels
 a pending timer. An exception from a timer cancellation hook warns and
 the wait still settles. The factory must create a fresh, private timer. Never
 pass a shared Future, a transaction or a middleware operation here.
+
+=head2 abort_after
+
+    use PAGI::Utils qw(abort_after);
+
+    await abort_after($scope->{'pagi.connection'}, 10, sub {
+        $response->call($scope, $receive, $send);
+    });
+
+Start a timer for the given number of seconds, call the code with no
+arguments and return its Future. If the work finishes, fails or is
+cancelled first, the timer is cancelled.
+
+When time runs out, C<abort_after> calls C<< $conn->abort >>. An open
+connection ends with reason C<app_abort>. A reader listening for
+C<on_end> can wake up and release its subscription.
+
+The deadline applies to the connection. The work can take longer.
+A send already in progress can still finish or fail, and the caller
+still awaits it. Give operations that can block indefinitely their own
+timeouts. See L<PAGI::SSE/Set a deadline for a feed>.
 
 =head2 to_app
 

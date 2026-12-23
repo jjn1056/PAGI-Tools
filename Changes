@@ -13,6 +13,8 @@ Unreleased
     work. was_withdrawn distinguishes that from an empty result.
     PAGI::Utils exports elapsed on request for private timers.
     The Report room example exercises these lifetimes with SSE and SQLite.
+  - PAGI::Utils exports abort_after on request. A connection deadline
+    can wake an idle reader while the application still owns pending sends.
   - HTTP Writer awaits the producer, its final sends and optional cleanup.
     Failed writes reach the caller after cleanup. Check is_connected
     before starting optional work.

@@ -374,6 +374,31 @@ callback.
     }
     die $cleanup_error unless $released;
 
+=head2 Set a deadline for a feed
+
+Send a tick every five seconds for up to a minute. A client that leaves
+between ticks wakes the same wait as the deadline.
+
+    use PAGI::Utils qw(abort_after elapsed);
+    use Future::IO;
+
+    await $sse->start;
+    my $conn = $sse->connection;
+    await abort_after($conn, 60, async sub {
+        my $end = $conn->end_future;
+        my $tick = 0;
+        while (await elapsed(sub { Future::IO->sleep(5) }, until => $end)) {
+            last unless $sse->is_started;
+            await $sse->send_event(event => 'tick', data => ++$tick);
+        }
+    });
+
+L<PAGI::Utils/elapsed> handles each pause. L<PAGI::Utils/abort_after>
+sets one deadline for the entire loop. It aborts the connection even
+during a send. The handler still awaits the send and any middleware
+running inside it. For a normal end after a fixed number of events,
+finish the loop and call C<< $sse->close >> instead.
+
 =head2 Stop watching a shared report
 
 In F<examples/report-room/app.pl> two viewers watch the same SQLite

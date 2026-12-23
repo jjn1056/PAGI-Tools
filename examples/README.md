@@ -71,7 +71,7 @@ receives the line. The server logs `feed ended: disconnected` once per departure
 
 | Try in another terminal | What to look for |
 |---|---|
-| `curl -N "$base/feed-10s"` | The server aborts the idle stream after ten seconds. The same cleanup runs. |
+| `curl -N "$base/feed-10s"` | `abort_after` ends the connection after ten seconds, even if messages keep arriving. The subscription still gets cleaned up. |
 | `curl -N "$base/count"` | Three UTF-8 lines, one per second |
 | `curl --raw -i "$base/download"` | The source file, then `content-digest` and `x-body-length` trailers |
 | `curl -N "$base/events"` | One JSON object per city |

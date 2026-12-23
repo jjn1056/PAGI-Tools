@@ -674,16 +674,15 @@ producer's C<close>, where the writer can await it.
 
 =head1 TIMING OUT A STREAM
 
-A connection deadline wakes a reader that listens for C<on_end>.
-Required work, pending sends and cleanup can still finish. Give those operations their own deadlines.
+    use PAGI::Utils qw(abort_after);
 
-    my $timer = Future::IO->sleep(30)->on_done(sub {
-        $scope->{'pagi.connection'}->abort('timed out');
+    await abort_after($scope->{'pagi.connection'}, 30, sub {
+        $response->call($scope, $receive, $send);
     });
-    my $ok = eval { await $response->call($scope, $receive, $send); 1 };
-    my $error = $@;
-    $timer->cancel unless $timer->is_ready;
-    die $error unless $ok;
+
+L<PAGI::Utils/abort_after> ends the connection after 30 seconds.
+That wakes a reader listening for C<on_end>. Pending sends and cleanup
+can still finish. See C</feed-10s> in F<examples/response/stream.pl>.
 
 Explicitly cancelling C<call>'s Future stops the request at its current
 C<await>. That can prevent cleanup from starting or interrupt a pending close.

@@ -91,6 +91,7 @@ is $file->trailer('content-digest'), 'sha-256=:' . sha256_base64($bytes) . '=:';
     like $timed->receive_chunk, qr/Following/;
     $deadline->done;
     ok $timed->is_closed;
+    is $timed->response->disconnect_reason, 'app_abort';
     is [splice @log], ["feed ended: disconnected\n"];
     like $client->get('/count')->content, qr/Line 1.*Line 3/s;
     is [map { decode_json($_)->{id} } split /\n/, $client->get('/events')->content], [1,2,3];

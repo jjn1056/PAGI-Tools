@@ -9,7 +9,7 @@
 #   /manual     the same subscription, with the read loop written out
 #   /batch      three concurrent writes, joined before returning
 #   /combined   two reports, each released by their common producer
-#   /feed-10s   the same, given up after ten seconds
+#   /feed-10s   follow the feed with a ten-second connection deadline
 #   /publish    sends the query string, as text, to everyone following the feed
 #
 #   pagi-server --app examples/response/stream.pl --port 5000
@@ -28,7 +28,7 @@ use utf8;
 use Future;
 use Future::AsyncAwait;
 use Future::IO;
-use PAGI::Utils qw(elapsed);
+use PAGI::Utils qw(abort_after elapsed);
 use Encode ();
 use PAGI::Response::Text;
 use PAGI::Response::Stream;
@@ -217,15 +217,10 @@ my $app = async sub ($scope, $receive, $send) {
     my $path = $scope->{path};
 
     if ($path eq '/feed-10s') {
-        # Abort wakes an idle read. A pending send still belongs to the producer.
-        my $timer = Future::IO->sleep(10)->on_done(sub {
-            $scope->{'pagi.connection'}->abort('ten seconds are up');
+        # Abort wakes an idle reader. The producer still awaits any pending send.
+        return await abort_after($scope->{'pagi.connection'}, 10, sub {
+            follow_feed()->call($scope, $receive, $send);
         });
-        my $ok = eval { await follow_feed()->call($scope, $receive, $send); 1 };
-        my $error = $@;
-        $timer->cancel unless $timer->is_ready;
-        die $error unless $ok;
-        return;
     }
 
     my $response;

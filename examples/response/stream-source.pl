@@ -20,7 +20,7 @@ use v5.40;
 use utf8;
 use Future;
 use Future::AsyncAwait;
-use Future::IO;
+use PAGI::Utils qw(abort_after);
 use Encode ();
 use PAGI::Response::Text;
 use PAGI::Response::Stream;
@@ -121,16 +121,10 @@ my $app = async sub ($scope, $receive, $send) {
     my $path = $scope->{path};
 
     if ($path eq '/feed-10s') {
-        # To give up on a stream, end the connection: the source's wait is
-        # woken and it is closed, as when the client leaves.
-        my $timer = Future::IO->sleep(10)->on_done(sub {
-            $scope->{'pagi.connection'}->abort('ten seconds are up');
+        # Abort wakes an idle reader. The producer still awaits any pending send.
+        return await abort_after($scope->{'pagi.connection'}, 10, sub {
+            follow_feed()->call($scope, $receive, $send);
         });
-        my $ok = eval { await follow_feed()->call($scope, $receive, $send); 1 };
-        my $error = $@;
-        $timer->cancel unless $timer->is_ready;
-        die $error unless $ok;
-        return;
     }
 
     my $response;
