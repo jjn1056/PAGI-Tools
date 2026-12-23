@@ -128,6 +128,22 @@ subtest 'the logger records its own side of a status rewrite' => sub {
     like $lines[0], qr/" 200 3\n$/;
 };
 
+subtest 'disconnects bypass the renderer even if the connection and receive disagree' => sub {
+    my $attempts = 0;
+    my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub { ++$attempts; return });
+    my $app = $handler->wrap(async sub { await $_[1]->() });
+    my $send = sub { die 'unexpected reply' };
+    my $lost_read = $app->(scope(), sub { Future->fail(@lost) }, $send);
+    is [$lost_read->failure], \@lost;
+
+    my $scope = scope();
+    $scope->{'pagi.connection'}->_mark_disconnected('client_closed');
+    my $error = PAGI::Exception::HTTP->new(status_code => 400);
+    my $after_disconnect = $app->($scope, sub { die $error }, $send);
+    is scalar($after_disconnect->failure), exact_ref($error);
+    is $attempts, 0, 'no renderer when a reply is impossible';
+};
+
 subtest 'a failed write while rendering a 413 keeps its category' => sub {
     my $scope = scope();
     my $app = PAGI::Middleware::ErrorHandler->new->wrap(

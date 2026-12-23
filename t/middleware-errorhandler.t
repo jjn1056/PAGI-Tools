@@ -8,6 +8,7 @@ use Scalar::Util ();
 use PAGI::Test::Client;
 
 use PAGI::Exception::HTTP;
+use PAGI::Exception::RequestBody;
 use PAGI::Middleware::ErrorHandler;
 use PAGI::Response::JSON;
 use PAGI::Response::Text;
@@ -21,8 +22,9 @@ sub throws {
 sub http_error { PAGI::Exception::HTTP->new(@_) }
 
 sub get {
-    my ($app) = @_;
-    return PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap($app))->get('/');
+    my ($app, $handler) = @_;
+    $handler //= PAGI::Middleware::ErrorHandler->new;
+    return PAGI::Test::Client->new(app => $handler->wrap($app))->get('/');
 }
 
 package Local::Gone {
@@ -97,6 +99,70 @@ subtest 'a thrown HTTP error is answered as plain text, and ends there' => sub {
     is [$res->header('www-authenticate'), $res->header('retry-after')], ['Bearer', '30'], 'its headers are sent';
 };
 
+subtest 'a renderer can answer an application exception' => sub {
+    my $gone = Local::Gone->new;
+    my ($inner_scope, $context, @seen);
+    my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub {
+        $context = wantarray;
+        push @seen, [@_];
+        return PAGI::Response::JSON->new(status => 410, content => {error => 'deleted'});
+    });
+    my $res = get(async sub { $inner_scope = $_[0]; die $gone }, $handler);
+    is scalar(@seen), 1, 'one callback per error';
+    ok defined($context) && !$context, 'scalar context';
+    is $seen[0], [exact_ref($gone), exact_ref($inner_scope)], 'original error and scope';
+    is [$res->status, $res->content, $res->exception], [410, '{"error":"deleted"}', undef];
+};
+
+subtest 'declining a response keeps the default HTTP answer or propagates the error' => sub {
+    my $calls = 0;
+    my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub {
+        my ($error) = @_;
+        ++$calls;
+        return unless Scalar::Util::blessed($error) && $error->isa('PAGI::Exception::RequestBody');
+        return undef unless $error->reason eq 'too_large';
+        return PAGI::Response::JSON->new(status => 413, content => {error => 'upload_too_large'});
+    });
+    my $fields = get(throws(PAGI::Exception::RequestBody->new(
+        status_code => 413, reason => 'too_many_fields', client_message => 'Too many fields.',
+    )), $handler);
+    is [$fields->status, $fields->content], [413, 'Too many fields.'];
+    my $auth = get(throws(http_error(status_code => 401, headers => [['www-authenticate', 'Bearer']])), $handler);
+    is $auth->header('www-authenticate'), 'Bearer';
+    my $gone = Local::Gone->new;
+    is get(throws($gone), $handler)->exception, exact_ref($gone);
+    is $calls, 3;
+};
+
+package Local::Declines {
+    use parent -norequire, 'PAGI::Middleware::ErrorHandler';
+    sub response_for { return }
+}
+
+subtest 'a subclass decides when to delegate to the renderer' => sub {
+    my $calls = 0;
+    my $renderer = sub {
+        ++$calls;
+        return PAGI::Response::Text->new(status => 409, content => 'Conflict');
+    };
+    my $handler = Local::Errors->new(renderer => $renderer);
+    my $gone = Local::Gone->new;
+    is get(throws($gone), $handler)->status, 410, 'subclass answered';
+    is get(throws(http_error(status_code => 404)), $handler)->status, 409, 'SUPER delegated';
+    is get(throws($gone), Local::Declines->new(renderer => $renderer))->exception, exact_ref($gone);
+    is $calls, 1;
+};
+
+subtest 'a renderer can answer a string error without hiding a 500' => sub {
+    my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub {
+        return PAGI::Response::Text->new(status => 500, content => 'Sorry.') if $_[0] eq "boom\n";
+        return;
+    });
+    my $page;
+    like(warning { $page = get(throws("boom\n"), $handler) }, qr/exception after response completed: boom/);
+    is [$page->status, $page->content], [500, 'Sorry.'];
+};
+
 subtest 'a 5xx is answered, then goes on to the server' => sub {
     my $error = http_error(status_code => 503, client_message => 'Resting.', headers => [['retry-after', '30']],
         cause => 'database: connection refused');
@@ -150,7 +216,10 @@ subtest 'once the response started, it goes on to the server' => sub {
         await $send->({ type => 'http.response.body', body => 'part', more => 1 });
         die $error;
     };
-    my $res = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap($app))->stream('/')->response;
+    my $attempts = 0;
+    my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub { ++$attempts; return });
+    my $res = PAGI::Test::Client->new(app => $handler->wrap($app))->stream('/')->response;
+    is $attempts, 0, 'no renderer after response start';
     is [$res->status, $res->content], [200, 'part'], 'what was sent stands: no second start';
     is $res->exception, exact_ref($error), 'and the error goes on';
 };
@@ -197,6 +266,10 @@ subtest 'lifespan passes straight through' => sub {
 };
 
 subtest 'an answer that dies: one error naming both' => sub {
+    my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub { die "bad answer\n" });
+    my $failed = get(throws(http_error(status_code => 404)), $handler);
+    like $failed->exception, qr/bad answer .*while answering: 404 Not Found/;
+
     my $res = PAGI::Test::Client->new(app => Local::BadAnswer->new->wrap(throws(http_error(status_code => 404))))->get('/');
     is $res->status, 500, "the client's 500";
     is $res->exception, "the error handler's answer failed: bad answer (while answering: 404 Not Found)\n",

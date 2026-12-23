@@ -138,6 +138,35 @@ subtest 'a buffered failure releases storage and reaches all waiting readers' =>
     is [glob("$dir/*")], [], 'request still lives, partial tempfile is gone';
 };
 
+subtest 'body limit example counts bytes and gives both overflows the same plain answer' => sub {
+    skip_all 'example uses Perl 5.40' if $] < 5.040;
+    require File::Temp;
+    require JSON::PP;
+    require PAGI::Test::ConnectionState;
+    my $dir = File::Temp->newdir;
+    local $ENV{PAGI_UPLOAD_DIR} = "$dir";
+    my $app = do './examples/middleware/body-limit.pl' or die $@ || $!;
+    my $post = sub {
+        my ($headers, @events) = @_;
+        my $scope = {type => 'http', method => 'POST', headers => $headers,
+            'pagi.connection' => PAGI::Test::ConnectionState->new};
+        my $receive = @events ? sub { Future->done(shift @events // die 'extra read') } : $unexpected;
+        my @out;
+        $app->($scope, $receive, sub { push @out, $_[0]; Future->done })->get;
+        return ($out[0]{status}, $out[1]{body});
+    };
+
+    for my $body ("hello\n", 'x' x 65_536) {
+        my ($status, $json) = $post->([['content-length', length $body]], body_event($body));
+        is [$status, JSON::PP::decode_json($json)], [200, {bytes => length $body}];
+    }
+    my @declared = $post->([['content-length', 65_537]]);
+    my @streamed = $post->([], body_event('x' x 65_536, 1), body_event('x'));
+    is \@declared, [413, 'Request body exceeds 65536 bytes.'];
+    is \@streamed, \@declared, 'same default response for both paths';
+    is [glob("$dir/*")], [], 'the byte counter saves no files';
+};
+
 subtest 'upload example publishes only a complete body' => sub {
     skip_all 'example uses Perl 5.40' if $] < 5.040;
     require File::Temp;
@@ -146,11 +175,16 @@ subtest 'upload example publishes only a complete body' => sub {
     require PAGI::Middleware::ErrorHandler;
     my $dir = File::Temp->newdir;
     local $ENV{PAGI_UPLOAD_DIR} = "$dir";
-    my $app = do './examples/middleware/body-limit.pl' or die $@ || $!;
+    my $app = do './examples/request/limited-upload.pl' or die $@ || $!;
     my $scope = {type => 'http', method => 'POST', headers => [],
         'pagi.connection' => PAGI::Test::ConnectionState->new};
     my @out;
-    my $send = sub { push @out, $_[0]; Future->done };
+    my $send = sub {
+        my ($event) = @_;
+        is [glob("$dir/*")], [], 'cleanup precedes the 413' if ($event->{status} // 0) == 413;
+        push @out, $event;
+        return Future->done;
+    };
     my $final = Future->new;
     my @events = (Future->done(body_event('abcd', 1)), $final);
     my $running = $app->($scope, sub { shift @events // die 'extra read' }, $send);
@@ -167,6 +201,11 @@ subtest 'upload example publishes only a complete body' => sub {
     is $out[0]{status}, 413;
     is JSON::PP::decode_json($out[1]{body}), {error => 'upload_too_large'};
     is [glob("$dir/*")], [];
+
+    @out = ();
+    $app->({%$scope, method => 'GET'}, $unexpected, $send)->get;
+    my ($allow) = grep { lc($_->[0]) eq 'allow' } @{$out[0]{headers}};
+    is [$out[0]{status}, $allow->[1]], [405, 'POST'], 'declined errors keep their headers';
 
     @out = ();
     my $data = "ok\0\xff";

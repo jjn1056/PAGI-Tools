@@ -3,6 +3,7 @@ package PAGI::Middleware::ErrorHandler;
 use v5.24;
 use warnings;
 use parent 'PAGI::Middleware';
+use Class::Tiny qw(renderer);
 use Future::AsyncAwait;
 use Scalar::Util ();
 use PAGI::Exception::HTTP;
@@ -54,10 +55,13 @@ sub _disconnected {
         && ($error->category // '') eq 'pagi.disconnected';
 }
 
-# An HTTP error as plain text: its status, its headers, and its message or
-# else the status's reason phrase. Anything else: nothing.
+# Give the renderer first choice, then answer HTTP errors in plain text.
 sub response_for {
     my ($self, $error, $scope) = @_;
+    if (my $renderer = $self->renderer) {
+        my $response = $renderer->($error, $scope);
+        return $response if defined $response;
+    }
     return unless Scalar::Util::blessed($error) && $error->isa('PAGI::Exception::HTTP');
     my $status = $error->status_code;
     return PAGI::Response::Text->new(
@@ -151,16 +155,33 @@ its status, its headers, and its C<client_message>, or else the status's
 reason phrase (C<Not Found>). The message is sent from 500 up too: it's
 meant for the client, and what isn't goes in the error's C<cause>.
 
+Pass a L</renderer> to C<new> to customize an answer inline. A subclass
+can also override L</response_for>.
+
 =head1 METHODS
+
+=head2 renderer
+
+    my $renderer = $self->renderer;
+
+The optional callback supplied to C<new>. The base L</response_for> calls
+it once in scalar context with the original exception (an object or a
+string) and the scope that reached this middleware.
+
+Return a L<PAGI::Response> or leave the choice to the default handler
+with a bare C<return> or C<undef>. The callback runs synchronously.
+ErrorHandler sends the response and awaits the send. Include the status
+and any required headers in your response, such as C<Allow> for a 405.
+See L</Give one error a JSON response>.
 
 =head2 response_for
 
     my $response = $self->response_for($error, $scope);
 
-The answer to C<$error>: a L<PAGI::Response>, or nothing to let the error go
-on to the server. It's called for every error thrown before the response
-starts, so a subclass can answer its own exceptions, and send JSON or a page
-for HTTP errors, then leave the rest to this one:
+Return a L<PAGI::Response> to answer C<$error>. Returning nothing from
+this method lets the error go on to the server. A subclass can answer its
+own exceptions and call C<SUPER::response_for> for the rest. Only that
+call reaches the configured L</renderer> and the default HTTP answer.
 
     package MyApp::Errors {
         use v5.40;
@@ -208,6 +229,32 @@ read. See L<PAGI::Middleware::BodyLimit/Give both rejection paths the same JSON 
 
 Its answer goes out through what it was given to send with, so only the
 layers outside it can add a CORS header or a session cookie to the 413.
+
+=head1 COOKBOOK
+
+=head2 Give one error a JSON response
+
+An API can give a deleted note a JSON response and keep the usual
+plain-text answers for other HTTP errors. Here C<$app> throws
+C<MyApp::Gone> when the note has been deleted.
+
+    use v5.40;
+    use PAGI::Middleware::ErrorHandler;
+    use PAGI::Response::JSON;
+
+    my $api = PAGI::Middleware::ErrorHandler->new(
+        renderer => sub ($error, $scope) {
+            return unless $error isa MyApp::Gone;
+            return PAGI::Response::JSON->new(
+                status => 410, content => {error => 'deleted'},
+            );
+        },
+    )->wrap($app);
+
+Here a bare C<return> lets the base method handle the error. It keeps
+the status and headers of an HTTP exception and passes any other error
+on to the server. See F<examples/exceptions/notes.pl> for the subclass
+version.
 
 =head2 Observe a disconnect without handling it
 
