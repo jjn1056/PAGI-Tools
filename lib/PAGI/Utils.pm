@@ -12,7 +12,7 @@ use Future::AsyncAwait;
 use overload ();
 use Scalar::Util ();
 
-our @EXPORT_OK = qw(app_home elapsed abort_after);
+our @EXPORT_OK = qw(app_home elapsed abort_after with_cleanup);
 
 # The classes that call these on your behalf, so a croak names your line,
 # not theirs: Carp skips the frames of a package this trusts. Carp's trust
@@ -21,14 +21,6 @@ our @EXPORT_OK = qw(app_home elapsed abort_after);
 # fail until it is).
 our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI::Response::Redirect
     PAGI::Middleware PAGI::App::URLMap);
-
-sub _interrupted {
-    my ($error, $reason) = @_;
-    return unless defined $reason && Scalar::Util::blessed($error)
-        && $error->isa('Future::Exception') && ($error->category // '') eq 'pagi.disconnected';
-    my ($cause) = $error->details;
-    return defined $cause && $cause eq $reason;
-}
 
 sub _decode_url_component {
     my ($bytes, $mode) = @_;
@@ -85,6 +77,35 @@ sub abort_after {
     my $work = Future->call($code);
     $work->on_ready(sub { $timer->cancel });
     return $work;
+}
+
+sub _interrupted {
+    my ($error, $reason) = @_;
+    return unless defined $reason && Scalar::Util::blessed($error)
+        && $error->isa('Future::Exception') && ($error->category // '') eq 'pagi.disconnected';
+    my ($cause) = $error->details;
+    return defined $cause && $cause eq $reason;
+}
+
+async sub with_cleanup {
+    my ($conn, $work, $cleanup, $label) = @_;
+    my @result;
+    my $ok = eval { @result = await $work->(); 1 };
+    my $error = $@;
+    my $reason = $conn->disconnect_reason;
+    my $failed = !$ok && !_interrupted($error, $reason);
+    my $outcome = $failed ? 'failed' : defined $reason ? 'disconnected' : 'finished';
+
+    # A routine disconnect must not hide a broken cleanup operation.
+    my $cleaned = eval { await $cleanup->($outcome); 1 };
+    unless ($cleaned) {
+        my $cleanup_error = $@;
+        die $cleanup_error unless $failed;
+        $label //= 'cleanup';
+        warn "$label failed: $cleanup_error";
+    }
+    die $error unless $ok;
+    return @result;
 }
 
 sub app_home {
@@ -175,7 +196,7 @@ PAGI::Utils - Small functions the rest of PAGI::Tools shares
 =head1 DESCRIPTION
 
 Call these functions by their full names. You can also import
-C<app_home>, C<elapsed> and C<abort_after> by name.
+C<app_home>, C<elapsed>, C<abort_after> and C<with_cleanup> by name.
 
 =head1 FUNCTIONS
 
@@ -233,6 +254,47 @@ The deadline applies to the connection. The work can take longer.
 A send already in progress can still finish or fail, and the caller
 still awaits it. Give operations that can block indefinitely their own
 timeouts. See L<PAGI::SSE/Set a deadline for a feed>.
+
+=head2 with_cleanup
+
+    use PAGI::Utils qw(with_cleanup);
+
+    await $sse->start;
+    return unless $sse->is_started;
+    my $conn = $sse->connection;
+    my $sub = $feed->subscribe;
+    my $registration = $conn->on_end(sub { $sub->stop });
+
+    await with_cleanup($conn, async sub {
+        await $sse->pipe_from($sub);
+        await $sse->close if $sse->is_started;
+    }, async sub ($outcome) {
+        $registration->remove;
+        await $sub->unsubscribe;
+        warn "Feed ended early\n" if $outcome eq 'disconnected';
+    });
+
+Use this when you own a resource and releasing it takes an C<await>.
+Both callbacks return Futures. C<with_cleanup> calls the first one with
+no arguments. Once that work succeeds or fails, it calls the second
+one exactly once and awaits it. A synchronous exception from the first
+callback starts cleanup too. On success the caller gets the first
+callback's results, including an empty list.
+
+The cleanup callback receives C<finished> on success, C<disconnected>
+if the connection ended abnormally, or C<failed> for an independent
+error, even if the client also left. A C<pagi.disconnected> failure
+counts as a disconnect only when its reason matches this connection.
+
+Successful cleanup preserves any original failure. If cleanup fails
+after success or a disconnect, the cleanup error reaches the caller.
+If two independent operations fail, the work error reaches the caller
+and the cleanup error produces a warning. An optional fourth argument
+names the cleanup operation in that warning.
+
+Here C<stop> wakes an idle reader. C<with_cleanup> waits for the work
+to settle even if the connection ends. Cancelling the returned Future
+directly can skip or interrupt cleanup.
 
 =head2 to_app
 

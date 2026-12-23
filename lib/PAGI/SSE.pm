@@ -309,25 +309,25 @@ C<stop> wakes a pending read with C<undef>. C<pipe_from> never stops
 a borrowed feed. The application awaits unsubscribe after a disconnect,
 a send failure, or the final item.
 
+    use PAGI::Utils qw(with_cleanup);
+
     await $sse->start;
     return unless $sse->is_started;
+    my $conn = $sse->connection;
     my $sub = $feed->subscribe;
-    my $registration = $sse->connection->on_end(sub { $sub->stop });
-    my $ok = eval {
+    my $registration = $conn->on_end(sub { $sub->stop });
+    await with_cleanup($conn, async sub {
         await $sse->pipe_from($sub);
         await $sse->send_event(event => 'done', data => 'complete') if $sse->is_started;
         await $sse->close if $sse->is_started;
-        1;
-    };
-    my $error = $@;
-    $registration->remove;
-    my $released = eval { await $sub->unsubscribe; 1 };
-    my $cleanup_error = $@;
-    if (!$ok) {
-        warn $cleanup_error unless $released;
-        die $error;
-    }
-    die $cleanup_error unless $released;
+    }, async sub {
+        $registration->remove;
+        await $sub->unsubscribe;
+    });
+
+L<PAGI::Utils/with_cleanup> waits for the current send before it calls
+the second callback. If the client leaves and unsubscribe fails, the
+caller sees the unsubscribe error.
 
 For updates to report 7, the report ID can stay the same for thousands
 of events. A browser resuming after update 4200 needs that sequence
@@ -350,6 +350,7 @@ the send and unsubscribe. C<subscribe> here returns an async unsubscribe
 callback.
 
     use Future::Ready qw(select_ready);
+    use PAGI::Utils qw(with_cleanup);
 
     await $sse->start;
     return unless $sse->is_started;
@@ -358,23 +359,14 @@ callback.
         $next->done($item) unless $next->is_ready;
         return;
     });
-    my $ok = eval {
+    await with_cleanup($sse->connection, async sub {
         await select_ready($next, owned => [$sse->connection->end_future]);
         if ($sse->is_started) {
             my $item = $next->get;
             await $sse->send_event(event => 'update', data => $item) if defined $item;
         }
         await $sse->close if $sse->is_started;
-        1;
-    };
-    my $error = $@;
-    my $released = eval { await $unsubscribe->(); 1 };
-    my $cleanup_error = $@;
-    if (!$ok) {
-        warn $cleanup_error unless $released;
-        die $error;
-    }
-    die $cleanup_error unless $released;
+    }, sub { $unsubscribe->() });
 
 =head2 Set a deadline for a feed
 

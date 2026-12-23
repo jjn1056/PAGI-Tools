@@ -450,9 +450,10 @@ The feed uses L<PAGI::Utils/elapsed> for each private interval.
     }
     await $command;
 
-This shows the normal path for a feed that runs until stopped. The full
-example also handles output failure, joins the receive even when middleware
-is still processing C<bye> and awaits unsubscribe before returning.
+This shows the normal path for a feed that runs until stopped. In the
+full example C<send_ticks> uses L<PAGI::Utils/with_cleanup> to wait for
+the command reader even if a send fails while middleware handles C<bye>.
+The handler then releases the subscription, even if the reader failed.
 
 =head2 One reader, several senders
 
@@ -473,20 +474,18 @@ Other producers can send through the same socket. Here the room's
 C<publish> method awaits the Futures returned by its subscribers, and
 C<subscribe> returns an asynchronous unsubscribe callback.
 
+    use PAGI::Utils qw(with_cleanup);
+
     my $unsubscribe = $room->subscribe(async sub ($notice) {
         return unless $ws->is_connected;
         await $ws->send_json($notice);
     });
-    my $ok = eval {
+    await with_cleanup($ws->connection, async sub {
         await $ws->each_text(async sub ($notice) {
             await $room->publish($notice);
         });
         await $ws->close if $ws->is_connected;
-        1;
-    };
-    my $error = $@;
-    await $unsubscribe->();
-    die $error unless $ok;
+    }, sub { $unsubscribe->() });
 
 For a publisher that ignores callback results, hand notifications to an
 awaited consumer. L<PAGI::SSE/Follow a live feed> shows how to do this.

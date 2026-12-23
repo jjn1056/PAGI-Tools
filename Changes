@@ -2,6 +2,9 @@
 
 Unreleased
 
+  - PAGI::Utils exports with_cleanup on request. Writer and the SSE and
+    WebSocket endpoints use it to await cleanup and preserve the original
+    handler error when both the handler and cleanup fail independently.
   - Requires Core 0.7 and WWW 0.8. Upgrade Server and Tools together.
     Lost connections fail sends and HTTP or SSE reads with the original
     pagi.disconnected details. WebSocket reads retain the close event.

@@ -4,6 +4,7 @@
 use v5.40;
 use Future::Ready qw(select_ready);
 use Future::AsyncAwait;
+use PAGI::Utils qw(with_cleanup);
 use PAGI::WebSocket;
 
 package Ticks {
@@ -25,48 +26,32 @@ async sub wait_for_bye ($ws) {
     }
 }
 
-async sub ($scope, $receive, $send) {
-    my $ws = PAGI::WebSocket->new(scope => $scope, receive => $receive, send => $send);
-    await $ws->accept;
-    return unless $ws->is_connected;
-    my $feed = Ticks->subscribe;
-    # One reader owns the command, including any middleware still processing it.
+async sub send_ticks ($ws, $feed) {
+    my $conn = $ws->connection;
     my $command = wait_for_bye($ws);
-    my $stop = select_ready($command, owned => [$ws->connection->end_future]);
-    # Join both directions and release the subscription before reporting
-    # an error. A failed audit or unsubscribe takes priority over peer loss.
-    my ($interrupted, $failure);
-    my $record = sub ($error) {
-        my $reason = $ws->connection->disconnect_reason;
-        if (defined $reason && $error isa Future::Exception
-                && ($error->category // '') eq 'pagi.disconnected'
-                && (($error->details)[0] // '') eq $reason) {
-            $interrupted //= $error;
-        } elsif (defined $failure) {
-            warn $error;
-        } else {
-            $failure = $error;
-        }
-    };
-    try {
+    my $stop = select_ready($command, owned => [$conn->end_future]);
+    await with_cleanup($conn, async sub {
         while ($ws->is_connected && !$stop->is_ready) {
             my $item = await $feed->next_item($stop);
             last unless $ws->is_connected && defined $item;
             await $ws->send_json($item);
         }
-    } catch ($error) {
-        $record->($error);
-        # An output failure can leave the command read waiting.
-        $ws->connection->abort('feed failed') if $ws->is_connected && !$command->is_ready;
-    }
-    try {
+    }, async sub ($outcome) {
+        # Wake a blocked read if output failed. Middleware may still be handling bye.
+        $conn->abort('feed failed')
+            if $outcome eq 'failed' && $ws->is_connected && !$command->is_ready;
         await $command;
-        await $ws->close(1000) unless defined $failure || defined $interrupted;
-    } catch ($error) {
-        $record->($error);
-    }
-    try { await $feed->unsubscribe }
-    catch ($error) { $record->($error) }
-    die $failure if defined $failure;
-    die $interrupted if defined $interrupted;
+    });
+    await $ws->close(1000) if $ws->is_connected;
+}
+
+async sub ($scope, $receive, $send) {
+    my $ws = PAGI::WebSocket->new(scope => $scope, receive => $receive, send => $send);
+    await $ws->accept;
+    return unless $ws->is_connected;
+    my $feed = Ticks->subscribe;
+    await with_cleanup($ws->connection,
+        sub { send_ticks($ws, $feed) },
+        sub { $feed->unsubscribe },
+    );
 };

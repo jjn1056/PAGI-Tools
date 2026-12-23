@@ -24,26 +24,15 @@ async sub call {
     my ($self, $scope, $receive, $send) = @_;
     my $stream = $self->_new_stream($scope, $receive, $send);
     return unless $stream->connection->is_connected;
-    my $handled = eval {
+    await PAGI::Utils::with_cleanup($stream->connection, async sub {
         await $self->on_connect($stream);
         await $self->_while_open($stream) if $stream->is_connected;
-        1;
-    };
-    my $handler_error = $@;
-    if ($stream->_was_accepted) {
-        my $handler_failed = !$handled
-            && !PAGI::Utils::_interrupted($handler_error, $stream->disconnect_reason);
-        my $cleaned = eval {
-            await $self->on_disconnect($stream, $self->_disconnect_args($stream, $handler_failed));
-            1;
-        };
-        unless ($cleaned) {
-            my $cleanup_error = $@;
-            die $cleanup_error unless $handler_failed;
-            warn ref($self) . " on_disconnect failed: $cleanup_error";
-        }
-    }
-    die $handler_error unless $handled;
+    }, async sub {
+        my ($outcome) = @_;
+        return unless $stream->_was_accepted;
+        my @args = $self->_disconnect_args($stream, $outcome eq 'failed');
+        await $self->on_disconnect($stream, @args);
+    }, ref($self) . ' on_disconnect');
     return;
 }
 

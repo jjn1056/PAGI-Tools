@@ -5,6 +5,7 @@
 use v5.40;
 use Future::AsyncAwait;
 use PAGI::SSE;
+use PAGI::Utils qw(with_cleanup);
 use PAGI::Response::Text;
 
 package ReportFeed {
@@ -50,17 +51,13 @@ async sub ($scope, $receive, $send) {
     await $sse->start;
     return unless $sse->is_started;
     my $feed = ReportFeed->subscribe;
-    my $ok = eval {
+    await with_cleanup($sse->connection, async sub {
         if ($path eq '/piped') {
             await $sse->pipe_from($feed);
         } else {
             await manual($sse, $feed, $path eq '/json');
         }
         await $sse->send_event(event => 'done', data => 'complete') if $sse->is_started;
-        await $sse->close;
-        1;
-    };
-    my $error = $@;
-    await $feed->unsubscribe;
-    die $error unless $ok;
+        await $sse->close if $sse->is_started;
+    }, sub { $feed->unsubscribe });
 };

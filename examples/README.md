@@ -113,9 +113,10 @@ In both cases the response encodes each value once.
 
 ## 5. SSE payload and metadata
 
-Run `run_example sse/feed.pl`. The [three handlers](sse/feed.pl) each borrow a
-fresh subscription. All send a final `done` event after EOF, close while live
-and log `report unsubscribed` once.
+Run `run_example sse/feed.pl`. The [three handlers](sse/feed.pl) each use a
+fresh subscription. They send a final `done` event after EOF and close while
+live. `with_cleanup` waits for the handler to unsubscribe even if the last
+send fails. Look for one `report unsubscribed` in the log per request.
 
 ```sh
 curl -N -H 'Accept: text/event-stream' "$base/piped"

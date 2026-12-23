@@ -13,29 +13,18 @@ sub new {
 }
 
 # Run one request's producer and wait for its sends and cleanup.
-async sub run_body {
+sub run_body {
     my ($self, $body) = @_;
-    my $ok = eval {
-        if ($self->is_connected) {
-            await $body->produce($self);
-            await $self->_finish_response if $self->is_connected;
-        }
-        1;
-    };
-    my $error = $@;
-    my $reason = $self->connection->disconnect_reason;
-    my $failed = !$ok && !PAGI::Utils::_interrupted($error, $reason);
-    my $outcome = $failed ? 'failed' : defined $reason ? 'disconnected' : 'finished';
-    $self->{outcome} = $outcome;
-    if ($body->can('close')) {
-        my $closed = eval { await $body->close($outcome); 1 };
-        unless ($closed) {
-            die $@ unless $failed;
-            warn ref($body) . " close failed: $@";
-        }
-    }
-    die $error unless $ok;
-    return;
+    return PAGI::Utils::with_cleanup($self->connection, async sub {
+        return unless $self->is_connected;
+        await $body->produce($self);
+        await $self->_finish_response if $self->is_connected;
+        return;
+    }, async sub {
+        my ($outcome) = @_;
+        $self->{outcome} = $outcome;
+        await $body->close($outcome) if $body->can('close');
+    }, ref($body) . ' close');
 }
 
 # One body chunk. An empty one sends nothing, so not the start either: the

@@ -305,8 +305,10 @@ current send before asking for more. The producer or handler releases its
 source. EOF leaves room for trailers or a final event.
 
 A pending read settles before cleanup. Use `on_end` to wake a private
-subscription. For long private timers, see `elapsed` in
-[PAGI::Utils](lib/PAGI/Utils.pm). With [Future::Ready](https://metacpan.org/pod/Future::Ready)
+subscription and `with_cleanup` to await its release, as in the
+[SSE feed](examples/sse/feed.pl). [PAGI::Utils](lib/PAGI/Utils.pm) also
+provides `elapsed` for private timers and `abort_after` for connection deadlines.
+With [Future::Ready](https://metacpan.org/pod/Future::Ready)
 a viewer can stop waiting for a [shared report](examples/response/shared-report.pl)
 while the worker finishes it for everyone else.
 In the [Report room](examples/report-room/README.md), disconnect either
