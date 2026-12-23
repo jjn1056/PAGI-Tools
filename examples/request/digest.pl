@@ -12,14 +12,8 @@ my $app = async sub ($scope, $receive, $send) {
     my $request = PAGI::Request->new(scope => $scope, receive => $receive);
     my $digest = Digest::SHA->new(256);
     my $stream = $request->body_stream;
-    try {
-        while (defined(my $chunk = await $stream->next_chunk)) {
-            $digest->add($chunk);
-        }
-    } catch ($error) {
-        die $error unless $error isa PAGI::Exception::ClientDisconnect;
-        warn "Upload interrupted: " . $error->reason . "\n";
-        return;
+    while (defined(my $chunk = await $stream->next_chunk)) {
+        $digest->add($chunk);
     }
     await PAGI::Response::Text->new(content => $digest->hexdigest)->call($scope, $receive, $send);
 };

@@ -70,7 +70,9 @@ my $pending = Future->new;
 my $borrowed = bless { items => [$pending, 'never'] }, 'Local::Cursor';
 my $read = $class->from_items($borrowed)->produce($writer);
 $writer->connection->_mark_disconnected('client_closed');
-ok $pending->is_cancelled && $read->is_done;
+ok !$pending->is_ready && !$read->is_ready;
+$pending->done('late');
+ok $read->is_done;
 is $borrowed->{items}, ['never'];
 is $writer->{items}, ['callback', 'first', 'second'], 'no write after an interrupted read';
 

@@ -109,8 +109,11 @@ before it leaves the error to be answered with another response
 failure, an item JSON can't carry included, ends the response incomplete,
 and C<call> fails with it.
 
-Give each cursor its own disposable read. A disconnect cancels a pending
-C<next_item> and stops further pulls. An issued write settles before
+A disconnect stops further pulls. The current C<next_item> can finish,
+including any required database work. Late failures propagate. For a
+cursor that can wait indefinitely, provide a deadline or arrange a
+wakeup as in L<PAGI::Response::Stream/A BODY THAT RUNS UNTIL THE CLIENT LEAVES>.
+A pending read or write settles before
 cleanup. For arrays, elements are fetched lazily and an undefined element
 encodes as JSON null. For cursors C<undef> means EOF. The producer forwards
 the final outcome to the source's optional C<close>. For the case where

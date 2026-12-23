@@ -110,7 +110,8 @@ subtest 'decline stays HTTP, and a disconnect before start has no cleanup' => su
 
 subtest 'disconnect while start is pending honours the actual handshake' => sub {
     for my $started (0, 1) {
-        my $ep = Local::Feed->new;
+        my $cleanup = Future->new;
+        my $ep = Local::Feed->new(cleanup => $cleanup);
         my $scope = sse_scope();
         my $conn = $scope->{'pagi.connection'};
         my $sent = Future->new;
@@ -119,9 +120,18 @@ subtest 'disconnect while start is pending honours the actual handshake' => sub 
         $conn->_mark_response_started if $started;
         $conn->_mark_disconnected('client_closed');
         ok !$app->is_ready;
-        $sent->done;
-        ok $app->is_done;
-        is scalar @{$ep->ended}, $started;
+        if ($started) {
+            $sent->done;
+            is scalar @{$ep->ended}, 1, 'the delayed successful send created a session';
+            ok !$app->is_ready, 'cleanup is pending';
+            $cleanup->done;
+            ok $app->is_done;
+        } else {
+            my @lost = ("lost\n", 'pagi.disconnected', 'client_closed', 'setup');
+            $sent->fail(@lost);
+            is [$app->failure], \@lost;
+            is $ep->ended, [], 'a failed start created no session';
+        }
         is \@wire, ['sse.start'];
     }
 };
@@ -201,5 +211,50 @@ subtest 'finite producer observes its close send through middleware' => sub {
     is scalar $app->failure, "after close\n" if $app->is_failed;
     is scalar @{$ep->ended}, 1;
 };
+
+for my $case (qw(keepalive before_write during_write cleanup_error audit_error)) {
+    subtest "started stream ends during $case" => sub {
+        my $scope = sse_scope();
+        my $conn = $scope->{'pagi.connection'};
+        my ($pending, $cleanup) = (Future->new, Future->new);
+        my (@sent, @warnings);
+        local $SIG{__WARN__} = sub { push @warnings, @_ };
+        my $ep = Local::Feed->new(cleanup => $cleanup, connect => async sub {
+            my ($sse) = @_;
+            await $sse->start;
+            $conn->_mark_disconnected('client_closed', 'lost tab') if $case eq 'before_write';
+            await $sse->send('ready');
+        });
+        my $app = dispatch($ep, $scope, sub {
+            my ($type) = $_[0]{type};
+            push @sent, $type;
+            $conn->_mark_response_started if $type eq 'sse.start';
+            return $pending if $type eq ($case eq 'keepalive' ? 'sse.keepalive' : 'sse.send');
+            return Future->done;
+        });
+        $conn->_mark_disconnected('client_closed', 'lost tab') if $conn->is_connected;
+        is $ep->ended, [], 'send settles before cleanup';
+        my @failure = ("subscriber left\n", 'pagi.disconnected', 'client_closed', 'trace');
+        $failure[1] = 'audit' if $case eq 'audit_error';
+        $pending->fail(@failure);
+        ok !$app->is_ready, 'dispatch awaits the hook';
+        is [@{$ep->ended->[0]}[1,2]], ['client_closed', 'lost tab'];
+        if ($case eq 'cleanup_error' || $case eq 'audit_error') {
+            my @error = ("unsubscribe failed\n", 'storage', 'feed');
+            @failure = @error if $case eq 'cleanup_error';
+            $cleanup->fail(@error);
+        } else {
+            $cleanup->done;
+        }
+        is [$app->failure], \@failure;
+        is scalar @{$ep->ended}, 1;
+        is \@sent, $case eq 'keepalive'
+            ? [qw(sse.start sse.keepalive)]
+            : [qw(sse.start sse.keepalive sse.send)];
+        is scalar @warnings, $case eq 'audit_error' ? 1 : 0;
+        like $warnings[0], qr/unsubscribe failed/ if $case eq 'audit_error';
+        is $conn->disconnect_reason, 'client_closed', 'cleanup left the end reason alone';
+    };
+}
 
 done_testing;

@@ -43,9 +43,10 @@ subtest 'text reports decoding and receive failures separately' => sub {
     $error = dies { request_for([['Content-Type', 'text/plain; charset=unknown-example']], 'a')->text->get };
     isa_ok $error, ['PAGI::Exception::RequestBody'];
     is [$error->status_code, $error->reason], [415, 'unsupported_charset'];
+    my @failure = ("interrupted\n", 'pagi.disconnected', 'client_closed', 'extra');
     my $lost = PAGI::Request->new(scope => { type => 'http' },
-        receive => sub { Future->done({ type => 'http.disconnect' }) });
-    isa_ok dies { $lost->text->get }, ['PAGI::Exception::ClientDisconnect'];
+        receive => sub { Future->fail(@failure) });
+    is [$lost->text->failure], \@failure;
 };
 
 subtest 'is_json examines only the declared Content-Type' => sub {
@@ -78,9 +79,10 @@ subtest 'JSON over the shared bytes' => sub {
         is [$error->status_code, $error->reason], [400, 'invalid_json'], 'safe client error' if ref $error;
         ok $error->cause, 'decoder detail available for logs' if ref $error;
     }
+    my @failure = ("interrupted\n", 'pagi.disconnected', 'client_closed', 'extra');
     my $lost = PAGI::Request->new(scope => { type => 'http' },
-        receive => sub { Future->done({ type => 'http.disconnect' }) });
-    isa_ok dies { $lost->json->get }, ['PAGI::Exception::ClientDisconnect'];
+        receive => sub { Future->fail(@failure) });
+    is [$lost->json->failure], \@failure;
     my $broken = PAGI::Request->new(scope => { type => 'http' },
         receive => sub { Future->fail('receive broke') });
     like dies { $broken->json->get }, qr/receive broke/, 'receive failure propagates';

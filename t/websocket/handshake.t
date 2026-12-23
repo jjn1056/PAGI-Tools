@@ -60,14 +60,21 @@ for my $started (0, 1) {
     };
 }
 
-subtest 'a response started elsewhere cannot become admission by this helper' => sub {
-    my $scope = ws_scope();
+{
+    package Local::OtherAnswer;
+    sub to_app { ++$_[0]{conversions}; return sub { Future->done } }
+}
+
+subtest 'an answered handshake never runs another refusal app' => sub {
     my $sent = 0;
-    my $ws = PAGI::WebSocket->new(scope => $scope, receive => sub { die },
+    my $ws = PAGI::WebSocket->new(scope => ws_scope(), receive => sub { die },
         send => sub { ++$sent; Future->done });
     $ws->connection->_mark_response_started;
+    my $refusal = bless {conversions => 0}, 'Local::OtherAnswer';
+    ok $ws->deny($refusal)->is_failed;
+    is $refusal->{conversions}, 0, 'did not construct the app';
     like dies { $ws->accept->get }, qr/unanswered request/;
-    is $sent, 0;
+    is $sent, 0, 'no second handshake reached the sender';
     ok !$ws->_was_accepted;
 };
 
@@ -108,21 +115,72 @@ sub helper_with_send {
     return (PAGI::WebSocket->new(scope => $scope, receive => sub { Future->new }, send => $send), \@sent);
 }
 
-for my $admitted (0, 1) {
-    subtest "accept settles after scope end with admission=$admitted" => sub {
-        my $scope = ws_scope();
+my @lost = ("socket lost\n", 'pagi.disconnected', 'client_closed', 'trace');
+
+for my $when (qw(before during after)) {
+    subtest "peer leaves $when the bare accept" => sub {
         my $gate = Future->new;
-        my $ws = PAGI::WebSocket->new(scope => $scope, receive => sub { die },
-            send => sub { $gate });
-        my $accept = $ws->accept;
-        $ws->connection->_mark_response_started if $admitted;
-        $ws->connection->_mark_disconnected('client_closed');
-        $gate->done;
-        ok $accept->is_done, 'server can resolve a discarded send';
+        my $ws = PAGI::WebSocket->new(scope => ws_scope(), receive => sub { die }, send => sub { $gate });
+        $ws->connection->_mark_disconnected('client_closed') if $when eq 'before';
+        my $opening = $ws->accept;
+        $ws->connection->_mark_response_started if $when eq 'after';
+        $ws->connection->_mark_disconnected('client_closed') unless $when eq 'before';
+        ok !$opening->is_ready, 'wait for the wrapped send';
+        if ($when eq 'after') {
+            $gate->done;
+            ok $opening->is_done && $ws->_was_accepted, 'a delayed audit preserves the accepted session';
+        } else {
+            $gate->fail(@lost) unless $opening->is_ready;
+            is [$opening->failure], \@lost;
+            ok !$ws->_was_accepted, 'interrupted handshake created no session';
+        }
         ok $ws->is_closed;
-        is !!$ws->_was_accepted, !!$admitted, 'only an admitted handshake created a session';
     };
 }
+
+subtest 'authorization finishes after a drop' => sub {
+    my ($auth, $late) = (Future->new, Future->new);
+    my @sent;
+    my $ws = PAGI::WebSocket->new(scope => ws_scope(), receive => sub { die },
+        send => sub { push @sent, $_[0]{type}; $late });
+    my $work = (async sub {
+        return if await $auth;
+        await $ws->deny(PAGI::Response::Text->new(status => 403, content => 'No'));
+    })->();
+    $ws->connection->_mark_disconnected('client_closed');
+    $auth->done(0);
+    ok !$work->is_ready, 'await the refusal send';
+    $late->fail(@lost) unless $work->is_ready;
+    is \@sent, ['http.response.start'];
+    is [$work->failure], \@lost;
+    ok !$ws->_was_accepted;
+};
+
+for my $when (qw(before during)) {
+    subtest "drop $when a data send" => sub {
+        my $gate = Future->new;
+        my ($ws, $sent) = helper_with_send(sub { $_[0]{type} eq 'websocket.send' ? $gate : Future->done });
+        $ws->accept->get;
+        $ws->connection->_mark_disconnected('client_closed') if $when eq 'before';
+        my $write = $ws->send_text('hello');
+        $ws->connection->_mark_disconnected('client_closed') if $when eq 'during';
+        ok !$write->is_ready, 'the send owns the failure';
+        $gate->fail(@lost) unless $write->is_ready;
+        is [$write->failure], \@lost;
+        is [map { $_->{type} } @$sent], [qw(websocket.accept websocket.send)];
+        ok $ws->_was_accepted && !$ws->is_connected;
+    };
+}
+
+subtest 'a clean peer Close prevents another write' => sub {
+    my ($ws, $sent) = helper_with_send();
+    $ws->accept->get;
+    $ws->connection->_set_peer_close(1001, 'going away');
+    $ws->connection->_mark_complete;
+    like dies { $ws->send_text('late')->get }, qr/closed/i;
+    is [map { $_->{type} } @$sent], ['websocket.accept'];
+    is [$ws->close_code, $ws->close_reason], [1001, 'going away'];
+};
 
 subtest 'two close callers after accept share one close' => sub {
     my $close_gate = Future->new;
@@ -134,6 +192,8 @@ subtest 'two close callers after accept share one close' => sub {
     my $one = $ws->close;
     my $two = $ws->close;
     $one->cancel;
+    ok !$close_gate->is_ready && !$two->is_ready, 'other waiter still owns the close';
+    ok $ws->send_text('late')->is_failed, 'no data after a local close';
     ok !$ws->is_connected && !$ws->is_closed, 'closing on a live scope';
     $close_gate->done;
     ok $two->is_done;

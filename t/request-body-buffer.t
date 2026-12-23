@@ -257,12 +257,13 @@ subtest 'tempfile lifetime' => sub {
                 ok $waiter->is_failed || $waiter->is_cancelled, "$end settles the waiter";
             }
         } else {
-            $last->done({type => 'http.disconnect'}) if $end eq 'disconnect';
-            $last->fail('receive failed') if $end eq 'receive';
-            my $failure = dies { $reader->get };
-            isa_ok $failure, ['PAGI::Exception::ClientDisconnect'] if $end eq 'disconnect';
-            like $failure, qr/receive failed/ if $end eq 'receive';
-            is dies { $body->get }, $failure, 'byte reader reports the same failure';
+            my @failure = $end eq 'disconnect'
+                ? ("upload interrupted\n", 'pagi.disconnected', 'client_closed', 'extra')
+                : ("receive failed\n", 'read.failed');
+            $last->fail(@failure);
+            is [$reader->failure], \@failure, 'handle reader preserves the failure';
+            is [$body->failure], \@failure, 'byte reader sees the same failure';
+            is [$req->body->failure], \@failure, 'a retry still fails';
         }
         is files_in($dir), [], "$end releases the partial file even while Request lives";
     }

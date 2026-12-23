@@ -157,20 +157,22 @@ subtest 'receive_chunk waits up to its timeout, then dies' => sub {
 };
 
 subtest 'close before any write: the client leaves' => sub {
-    my @seen;
+    my $waiting;
     my $stream = client_for(async sub {
         my ($scope, $receive, $send) = @_;
         await $receive->();                     # the request
-        push @seen, (await $receive->())->{type};
-        my $sent = $send->(start_event());
-        push @seen, $sent->is_ready ? 'send settled at once' : 'send settles later';
-        await $sent;
-        push @seen, $sent->is_done ? 'send succeeded' : 'send did not succeed';
+        $waiting = $receive->();
+        await $waiting;
     })->stream('/');
     $stream->close;
-    is \@seen, ['http.disconnect', 'send settles later', 'send succeeded'],
-        'a waiting receive gets the disconnect; a later send succeeds, on a later turn';
-    is $stream->response, undef, 'and is not recorded';
+    is [($waiting->failure)[1,2]], ['pagi.disconnected', 'client_closed'];
+    my $response = $stream->response;
+    ok $response, 'a closed exchange is observable even before start';
+    if ($response) {
+        is [$response->status, $response->body, $response->disconnect_reason], [undef, '', 'client_closed'];
+        ok !$response->is_success;
+        is $response->exception, undef;
+    }
     is $connection->disconnect_reason, 'client_closed', 'client_closed';
     is $connection->disconnect_detail, undef, 'with no detail';
     ok $stream->is_closed, 'the stream is over';
@@ -191,6 +193,46 @@ subtest 'close mid-body: what was read stays' => sub {
     ok !$stream->response->body_complete, 'which never completed';
     is $connection->disconnect_reason, 'client_closed', 'client_closed';
 };
+
+for my $raise (0, 1) {
+    subtest "peer loss while start is delayed (raise=$raise)" => sub {
+        my $attempt;
+        my $stream = client_for(async sub {
+            my ($scope, $receive, $send) = @_;
+            await $scope->{'pagi.connection'}->end_future;
+            $attempt = $send->(start_event());
+            await $attempt;
+        }, raise_app_exceptions => $raise)->stream('/');
+        is $stream->response, undef, 'still waiting for start';
+        is warnings { $stream->close }, [];
+        is [($attempt->failure)[1,2]], ['pagi.disconnected', 'client_closed'];
+        my $res = $stream->response;
+        ok $res, 'an interrupted start has a result' or return;
+        is [$res->status, $res->body, $res->disconnect_reason], [undef, '', 'client_closed'];
+        ok !$res->is_success;
+        is $res->exception, undef;
+    };
+
+    for my $cleanup (0, 1) {
+        subtest "peer loss after one chunk (cleanup failure=$cleanup, raise=$raise)" => sub {
+            my $stream = client_for(async sub {
+                my ($scope, $receive, $send) = @_;
+                await $send->(start_event());
+                await $send->(chunk_event('first'));
+                await $scope->{'pagi.connection'}->end_future;
+                die "client_closed\n" if $cleanup;
+                await $send->(chunk_event('second', 0));
+            }, raise_app_exceptions => $raise)->stream('/');
+            my $res = $stream->response;
+            is $stream->receive_chunk, 'first';
+            my $error = dies { $stream->close };
+            is $error, $cleanup && $raise ? "client_closed\n" : undef;
+            is [$res->status, $res->body, $res->disconnect_reason], [200, 'first', 'client_closed'];
+            ok !$res->is_success;
+            is $res->exception, $cleanup ? "client_closed\n" : undef;
+        };
+    }
+}
 
 subtest 'close runs the app until it has reacted' => sub {
     require Future::IO;
@@ -292,30 +334,20 @@ subtest 'how a response ends' => sub {
     is $stream->response->status, 500, 'a 500';
     is [$connection->disconnect_reason, $connection->disconnect_detail], ['server_error', undef], 'server_error';
 
-    my @seen;
+    my $waiting;
     $stream = client_for(async sub {
         my ($scope, $receive, $send) = @_;
         await $send->(start_event());
         await $send->(chunk_event('a'));
         await $receive->();                     # the request
-        my $waiting = $receive->();             # waiting when the abort comes
+        $waiting = $receive->();
         $scope->{'pagi.connection'}->abort('enough');
-        push @seen, (await $waiting)->{type};
+        await $waiting;
     })->stream('/');
     is [$connection->disconnect_reason, $connection->disconnect_detail], ['app_abort', 'enough'], 'aborts: app_abort, its detail';
-    is \@seen, ['http.disconnect'], 'a waiting receive gets the disconnect';
+    is [($waiting->failure)[1,2]], ['pagi.disconnected', 'app_abort'];
     is $stream->receive_chunk, 'a', 'what was sent stays readable';
     is $stream->receive_chunk, undef, 'then undef, at once';
-
-    @seen = ();
-    client_for(async sub {
-        my ($scope, $receive, $send) = @_;
-        await $send->(start_event());
-        $scope->{'pagi.connection'}->abort('enough');
-        await $receive->();                     # the request
-        push @seen, (await $receive->())->{type};
-    })->stream('/');
-    is \@seen, ['http.disconnect'], 'a receive made after the abort gets the disconnect too';
 };
 
 subtest 'an ending is recorded when the app ends, not when the test next looks' => sub {

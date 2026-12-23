@@ -4,6 +4,7 @@ use Test2::V0;
 use Future;
 use PAGI::Request;
 use PAGI::Request::BodyStream ();
+use PAGI::Test::ConnectionState ();
 
 subtest 'create a live reader only when claimed' => sub {
     my $built = 0;
@@ -29,7 +30,8 @@ my @events = (
     $last,
 );
 my $calls = 0;
-my $req = PAGI::Request->new(scope => {type => 'http'}, receive => sub {
+my $conn = PAGI::Test::ConnectionState->new;
+my $req = PAGI::Request->new(scope => {type => 'http', 'pagi.connection' => $conn}, receive => sub {
     ++$calls;
     return shift(@events) // die 'read beyond final event';
 });
@@ -45,7 +47,9 @@ like dies { $stream->next_chunk->get }, qr/pending/, 'overlapping pull fails';
 is $calls, 3, 'overlap does not call receive again';
 $last->done({type => 'http.request', body => '0'});
 is $read->get, '0', 'nonempty final chunk is delivered';
-is $stream->next_chunk->get, undef, 'EOF';
+$conn->_mark_disconnected('client_closed');
+is $stream->next_chunk->get, undef, 'EOF after a later drop';
+is $calls, 3, 'the reader remembers the final event locally';
 is $stream->next_chunk->get, undef, 'EOF stays terminal';
 
 my $input = Future->new;
@@ -56,23 +60,22 @@ $input->done({type => 'http.request', body => 'abc'});
 is $body->get, 'abc', 'buffer still receives original bytes';
 like dies { $buffered->body_stream }, qr/already claimed/, 'completed buffered read owns stream';
 
-my @truncated = ({type => 'http.request', body => 'part', more => 1}, {type => 'http.disconnect'});
+my @failure = ("interrupted\n", 'pagi.disconnected', 'client_closed', 'extra');
+my @truncated = (Future->done({type => 'http.request', body => 'part', more => 1}), Future->fail(@failure));
 my $partial = PAGI::Request->new(scope => {type => 'http'}, receive => sub {
     die 'read after disconnect' unless @truncated;
-    return Future->done(shift @truncated);
+    return shift @truncated;
 })->body_stream;
 is $partial->next_chunk->get, 'part', 'partial stream delivers its bytes';
 for (1..2) {
-    my $error = dies { $partial->next_chunk->get };
-    isa_ok $error, ['PAGI::Exception::ClientDisconnect'];
-    is $error->reason, 'disconnect', 'fallback reason without a connection' if ref $error;
+    is [$partial->next_chunk->failure], \@failure, 'preserves the reason without a connection';
 }
 
 my @empty_then_lost = ({type => 'http.request', more => 1}, {type => 'http.disconnect'});
 my $lost = PAGI::Request->new(scope => {type => 'http'}, receive => sub {
     Future->done(shift @empty_then_lost)
 })->body_stream;
-isa_ok dies { $lost->next_chunk->get }, ['PAGI::Exception::ClientDisconnect'], 'empty intermediate event does not complete the body';
+like dies { $lost->next_chunk->get }, qr/Incomplete HTTP body/, 'empty intermediate event does not complete the body';
 my $empty = PAGI::Request->new(scope => {type => 'http'}, receive => sub {
     Future->done({type => 'http.request', body => '', more => 0})
 })->body_stream;
@@ -101,9 +104,9 @@ subtest 'digest example' => sub {
     my @notices;
     local $SIG{__WARN__} = sub { push @notices, @_ };
     my $work = $app->({type => 'http'}, sub { $arrival }, sub { die 'response after disconnect' });
-    $arrival->done({type => 'http.disconnect'});
-    ok $work->is_done, 'handler catches the disconnect without sending a digest';
-    like join('', @notices), qr/Upload interrupted: disconnect/, 'handler reports the reason';
+    $arrival->fail(@failure);
+    is [$work->failure], \@failure, 'handler propagates the disconnect without sending a digest';
+    is \@notices, [], 'the server handles ordinary departures';
     my $broken = $app->({type => 'http'}, sub { Future->fail('receive broke') }, sub { die 'unexpected send' });
     like dies { $broken->get }, qr/receive broke/, 'handler propagates unrelated failures';
 };

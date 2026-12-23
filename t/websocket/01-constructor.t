@@ -6,7 +6,7 @@ use Test2::V0;
 use lib 'lib';
 use lib 't/lib';
 use PAGI::WebSocket;
-use PAGITest::Connected qw(ws_scope);
+use PAGITest::Connected qw(ws_scope receive_from send_to);
 
 subtest 'constructor accepts scope, receive, send' => sub {
     my $scope = ws_scope(
@@ -51,18 +51,24 @@ subtest 'dies on non-websocket scope type' => sub {
 
     sub prepare {
         my ($self, $args) = @_;
-        push @{$args->{channels}}, @{$self}{qw(receive send)};
+        my ($receive, $send, $events) = @$args{qw(receive send events)};
+        $args->{receive} = sub { push @$events, 'read'; return $receive->() };
+        $args->{send} = sub { push @$events, $_[0]{type}; return $send->(@_) };
         $self->SUPER::prepare($args);
     }
 }
 
-subtest 'the channels are in place when a subclass starts preparation' => sub {
-    my ($receive, $send) = (sub {}, sub {});
-    my @channels;
+subtest 'a subclass can wrap both channels before SUPER::prepare' => sub {
+    my $scope = ws_scope();
+    my @events;
     my $ws = Local::Socket->new({
-        scope => ws_scope(), receive => $receive, send => $send, channels => \@channels,
+        scope => $scope, events => \@events, send => send_to($scope, []),
+        receive => receive_from($scope, {type => 'websocket.receive', text => 'hello'}),
     });
-    is \@channels, [$receive, $send];
+    $ws->accept->get;
+    is $ws->receive_text->get, 'hello';
+    $ws->close->get;
+    is \@events, [qw(websocket.accept read websocket.close)];
     ok !$ws->can('send'), 'no public setter for the send callback';
 };
 

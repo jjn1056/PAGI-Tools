@@ -20,7 +20,7 @@ use v5.40;
 use utf8;
 use Future;
 use Future::AsyncAwait;
-use Future::IO;
+use PAGI::Utils qw(abort_after);
 use Encode ();
 use PAGI::Response::Text;
 use PAGI::Response::Stream;
@@ -57,7 +57,15 @@ package Feed::Subscription {
         return $self->{waiting} = Future->new;
     }
 
+    # Clear state first. Completing the wait can resume close immediately.
+    sub stop ($self) {
+        $self->{stopped} = 1;
+        my $waiting = delete $self->{waiting} or return;
+        $waiting->done(undef);
+    }
+
     sub deliver ($self, $message) {
+        return if $self->{stopped};
         my $waiting = delete $self->{waiting};
         return $waiting->done($message) if $waiting && !$waiting->is_ready;
         push @{ $self->{queue} }, $message;
@@ -74,15 +82,18 @@ package Feed::Follower {
     }
 
     async sub produce ($self, $writer) {
+        my $sub = $self->{subscription};
+        $self->{registration} = $writer->connection->on_end(sub { $sub->stop });
         await $writer->write("Following the feed; publish with /publish?your-message\n");
         while ($writer->is_connected) {
-            my $message = await $writer->connection->cancel_on_end(sub { $self->{subscription}->next });
+            my $message = await $sub->next;
             last unless $writer->is_connected && defined $message;
             await $writer->write_text("$message\n");
         }
     }
 
     async sub close ($self, $outcome) {
+        $self->{registration}->remove if $self->{registration};
         $self->{feed}->unsubscribe($self->{subscription});
         warn "feed ended: $outcome\n";
     }
@@ -110,16 +121,10 @@ my $app = async sub ($scope, $receive, $send) {
     my $path = $scope->{path};
 
     if ($path eq '/feed-10s') {
-        # To give up on a stream, end the connection: the source's wait is
-        # cancelled and it is closed, as when the client leaves.
-        my $timer = Future::IO->sleep(10)->on_done(sub {
-            $scope->{'pagi.connection'}->abort('ten seconds are up');
+        # Abort wakes an idle reader. The producer still awaits any pending send.
+        return await abort_after($scope->{'pagi.connection'}, 10, sub {
+            follow_feed()->call($scope, $receive, $send);
         });
-        my $ok = eval { await follow_feed()->call($scope, $receive, $send); 1 };
-        my $error = $@;
-        $timer->cancel unless $timer->is_ready;
-        die $error unless $ok;
-        return;
     }
 
     my $response;

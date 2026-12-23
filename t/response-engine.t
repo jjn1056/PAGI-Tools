@@ -217,7 +217,7 @@ subtest 'a format that answers conditional requests needs no raw events' => sub 
         return async sub {
             my ($send) = @_;
             my $conn = $scope->{'pagi.connection'};
-            my $version = await $conn->cancel_on_end(sub { $scope->{'example.version'} });
+            my $version = await $scope->{'example.version'};
             return unless $conn->is_connected;
             $head->set('x-report-version', $version);
             await $sender->($send);
@@ -242,7 +242,9 @@ subtest 'a synchronous start can defer its parent sender until metadata arrives'
     $version = Future->new;
     ($call, $sent) = recorded($response, 'example.version' => $version, 'pagi.connection' => $conn);
     $conn->_mark_disconnected('client_closed');
-    ok $version->is_cancelled && $call->is_done, 'disconnect interrupts the metadata lookup';
+    ok !$version->is_ready && !$call->is_ready;
+    $version->done('late');
+    ok $call->is_done, 'the lookup finished after disconnect';
     is $sent, [], 'no fabricated start or empty body with the original length';
 
     $version = Future->new;
@@ -260,17 +262,25 @@ subtest 'a synchronous start can defer its parent sender until metadata arrives'
         subtest "a buffered response waits for a delayed start on disconnect (failure=$failed)" => sub {
             my $conn = PAGI::Test::ConnectionState->new;
             my $start = Future->new;
+            my $body = Future->new;
             my @events;
             my $call = PAGI::Response->new(content => 'abc')->call(
                 { type => 'http', method => 'GET', 'pagi.connection' => $conn },
                 sub { die 'unexpected receive' },
-                sub { push @events, $_[0]{type}; @events == 1 ? $start : Future->done });
+                sub { push @events, $_[0]{type}; @events == 1 ? $start : $body });
             $conn->_mark_disconnected('client_closed');
             ok !$call->is_ready && !$start->is_ready;
             $failed ? $start->fail("start failed\n") : $start->done;
-            if ($failed) { is scalar $call->failure, "start failed\n" }
-            else { ok $call->is_done }
-            is \@events, ['http.response.start'], 'no fresh body after the start';
+            if ($failed) {
+                is scalar $call->failure, "start failed\n";
+                is \@events, ['http.response.start'], 'failed start prevents a body';
+            } else {
+                is \@events, [qw(http.response.start http.response.body)], 'requested body reached sender';
+                ok !$call->is_ready;
+                my @failure = ("gone\n", 'pagi.disconnected', 'client_closed', 'reply');
+                $body->fail(@failure);
+                is [$call->failure], \@failure, 'body failure propagated';
+            }
         };
     }
 }
@@ -523,7 +533,8 @@ subtest q{a prepared body writes chunks through the writer} => sub {
     ($call, $sent) = recorded(PAGI::Response::Stream->new(body => $waiting), q{pagi.connection} => $connection);
     is [map { $_->{body} // q{start} } @$sent], [q{start}, "1\r\n"], q{the start goes with the first chunk};
     $connection->_mark_disconnected(q{client_closed});
-    ok $waiting->{pending}->is_cancelled, q{the client leaves: the Future the source returned is cancelled};
+    ok !$waiting->{pending}->is_ready && !$call->is_ready, 'the in-flight read remains owned';
+    $waiting->{pending}->done(2);
     is [$call->is_done, scalar @$sent, $waiting->{calls}], [1, 2, 2], q{nothing more is sent, and the source is not asked again};
 
     ($call, $sent) = recorded(PAGI::Response::Stream->new(body => Local::Rows->new(rows => [[1]], dies_at => 1)));
@@ -552,6 +563,8 @@ subtest q{close: a source that has one is closed once, however the stream ends} 
     ($call) = recorded(PAGI::Response::Stream->new(body => $left), q{pagi.connection} => $connection);
     is $left->{closed}, 0, q{not while the stream runs};
     $connection->_mark_disconnected(q{client_closed});
+    ok !$call->is_ready && !$left->{closed}, 'close waits for the borrowed read';
+    $left->{pending}->done("late");
     is [$call->is_done, $left->{closed}], [1, 1], q{the client leaves: closed once, with rows still to give};
 
     my $early = Local::Closing->new(rows => [[1]], dies_at => 1);
@@ -664,6 +677,8 @@ subtest q{close is told how the stream ended} => sub {
     my $left = Local::Closing->new(rows => [[1], [2], [3]], gate => 2);
     my ($call) = recorded(PAGI::Response::Stream->new(body => $left), q{pagi.connection} => $connection);
     $connection->_mark_disconnected(q{client_closed});
+    ok !$call->is_ready && !$left->{closed}, 'close waits for the borrowed read';
+    $left->{pending}->done("late");
     is [$call->is_done, $left->{given}], [1, [q{disconnected}]], q{the client left: disconnected};
 
     my $early = Local::Closing->new(rows => [[1]], dies_at => 1);

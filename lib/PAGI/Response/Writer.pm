@@ -4,7 +4,7 @@ use v5.24;
 use warnings;
 use Encode ();
 use Future::AsyncAwait;
-use Scalar::Util ();
+use PAGI::Utils ();
 
 # Built by PAGI::Response::Stream for one request, and given to its body.
 sub new {
@@ -13,39 +13,24 @@ sub new {
 }
 
 # Run one request's producer and wait for its sends and cleanup.
-async sub run_body {
+sub run_body {
     my ($self, $body) = @_;
-    my $ok = eval {
-        if ($self->is_connected) {
-            await $body->produce($self);
-            await $self->_finish_response if $self->is_connected;
-        }
-        1;
-    };
-    my $error = $@;
-    # Only the exact interruption raised by this writer is a normal exit.
-    my $stopped = !$ok && $self->{stop} && ref($error)
-        && Scalar::Util::refaddr($error) == Scalar::Util::refaddr($self->{stop});
-    my $failed = !$ok && !$stopped;
-    my $outcome = $failed ? 'failed'
-        : $stopped || defined $self->connection->disconnect_reason ? 'disconnected'
-        : 'finished';
-    $self->{outcome} = $outcome;
-    if ($body->can('close')) {
-        my $closed = eval { await $body->close($outcome); 1 };
-        warn ref($body) . " close failed: $@" unless $closed;
-    }
-    die $error if $failed;
-    return;
+    return PAGI::Utils::with_cleanup($self->connection, async sub {
+        return unless $self->is_connected;
+        await $body->produce($self);
+        await $self->_finish_response if $self->is_connected;
+        return;
+    }, async sub {
+        my ($outcome) = @_;
+        $self->{outcome} = $outcome;
+        await $body->close($outcome) if $body->can('close');
+    }, ref($body) . ' close');
 }
 
 # One body chunk. An empty one sends nothing, so not the start either: the
 # response sends that before the first event.
 async sub write {
     my ($self, $bytes) = @_;
-    # A loop awaiting only writes must stop even if it forgot the guard.
-    die ($self->{stop} //= bless {}, 'PAGI::Response::Writer::_Stop')
-        unless $self->is_connected;
     return unless defined $bytes && length $bytes;
     await $self->{send}->({ type => 'http.response.body', body => $bytes, more => 1 });
     return;
@@ -68,9 +53,7 @@ sub write_item {
 async sub pipe_from {
     my ($self, $source) = @_;
     while ($self->is_connected) {
-        my $chunk = await $self->connection->cancel_on_end(sub {
-            $source->next_chunk
-        });
+        my $chunk = await $source->next_chunk;
         last unless $self->is_connected && defined $chunk;
         await $self->write($chunk) if length $chunk;
     }
@@ -133,11 +116,25 @@ already in hand, join all writes before propagating an error.
 
     my @writes = map { $writer->write($_) } @chunks;
     await Future->wait_all(@writes);
-    $_->get for @writes;
+    my $reason = $writer->connection->disconnect_reason;
+    my ($interrupted, $error);
+    for my $write (@writes) {
+        next if $write->is_done;
+        my (undef, $category, $cause) = $write->is_failed ? $write->failure : ();
+        if (($category // '') eq 'pagi.disconnected' && defined $reason
+                && defined $cause && $cause eq $reason) {
+            $interrupted //= $write;
+        } else {
+            $error //= $write;
+        }
+    }
+    $error->get if $error;
+    $interrupted->get if $interrupted;
 
-This waits even if one send fails while another is still recording an
-audit. C<get> then reports the first failure in issue order. Keep the
-Futures until all settle. Writer keeps no list of outstanding writes.
+One write can fail while another is still recording an audit. Check
+every result after the join so a disconnect cannot hide a failed audit.
+If all failures are interruptions of this connection, propagate the
+first one. Writer keeps no list of outstanding writes.
 
 =head1 RUNNING A BODY
 
@@ -166,8 +163,10 @@ before entry skips production. A producer or send failure takes precedence
 over disconnect.
 
 Writer records L</outcome> and awaits the producer's optional
-C<close($outcome)> once, even when it skipped production. Cleanup failures
-warn and preserve the original error. The producer releases every resource
+C<close($outcome)> once, even when it skipped production. A cleanup
+failure propagates after success or disconnect. If production failed
+independently, Writer warns about cleanup and preserves the production
+error. The producer releases every resource
 it acquired, including when another release fails. See
 L<PAGI::Response::Stream/TIMING OUT A STREAM>.
 
@@ -178,9 +177,10 @@ L<PAGI::Response::Stream/TIMING OUT A STREAM>.
     await $writer->write($bytes);
 
 One chunk of the body. The response sends the start before the first. An empty or
-undefined chunk sends nothing, not even the start. A send in flight can still fail after
-disconnect. A new write after a known disconnect stops production without
-forwarding another event. Use L</is_connected> in custom loops.
+undefined chunk sends nothing, not even the start. A send interrupted by a
+disconnect and a new send after it both fail with C<pagi.disconnected>.
+Use L</is_connected> before starting expensive work. A true result cannot
+guarantee the next send will succeed.
 
 It sends what it's given as bytes, so encode text first, or use
 C<write_text>. A character above 255 is refused at the send, but one below,
@@ -206,13 +206,13 @@ item as it is.
 =head2 is_connected
 
     while ($writer->is_connected) {
-        my $bytes = await $writer->connection->cancel_on_end(sub { $source->next_chunk });
+        my $bytes = await $source->next_chunk;
         last unless $writer->is_connected && defined $bytes;
         await $writer->write($bytes);
     }
 
 A shortcut for C<< $writer->connection->is_connected >>. This example
-assumes the source returns a Future. Wrap only an owned, disposable read.
+assumes the source returns a Future.
 Await required work directly with its own timeout.
 
 =head2 pipe_from
@@ -220,10 +220,11 @@ Await required work directly with its own timeout.
     await $writer->pipe_from($source);
 
 Borrow a byte source. C<next_chunk> returns a Future that gives bytes.
-Only a pending read is cancelled on disconnect. Wait for each write before
+After disconnect the writer awaits a pending read, discards its bytes and
+stops pulling. It never calls C<stop> on the source. The owner of a private
+subscription can register a wakeup with C<on_end>. Wait for each write before
 pulling again. Empty chunks are skipped and C<"0"> is sent. Read and send
-errors propagate. Use an explicit loop for a shared or mandatory read or
-an item needing acknowledgement.
+errors propagate. Use an explicit loop for an item needing acknowledgement.
 
 C<undef> means EOF. The stream remains open for more writes or trailers.
 The producer owns the source and releases it on every exit. Piping twice

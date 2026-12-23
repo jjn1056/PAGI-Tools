@@ -31,12 +31,14 @@ Move resource setup into a request-local producer's `produce($writer)`
 when possible. A conditional response can bypass the producer entirely.
 Join every write before returning, including when one fails. Release
 the resources you acquired in `close($outcome)`. This can run before
-production if the peer already left. Guard custom loops with
-`$writer->is_connected` and give required work a timeout.
+production if the peer already left. Check `$writer->is_connected`
+before starting another expensive operation. Always await the write.
 
 Both `pipe_from` methods borrow the source. Use `next_chunk` for HTTP
-bytes and `next_item` for complete SSE data. Only pending reads are
-disposable. An audit in an issued send can fail after disconnect. At
+bytes and `next_item` for complete SSE data. An in-flight read or
+audit still belongs to the caller. Give a reader that can wait forever
+a deadline or an explicit wakeup, such as an `on_end` callback on its
+private subscription. At
 EOF set any HTTP trailers or send a final SSE event while still live.
 For SSE IDs and event names, use an explicit loop. For WebSocket feeds
 choose the frame type explicitly. Endpoint handlers finish before
@@ -44,11 +46,51 @@ choose the frame type explicitly. Endpoint handlers finish before
 
 ## Testing disconnects since 0.002002
 
-The test client provides the WWW 0.7 connection on HTTP, streaming HTTP,
-SSE and WebSocket requests. Use `cancel_on_end` for a disposable read or
-timer. Check `is_connected` before sending again. The client warns once
-per scope on the third discarded send. Await the complete send even if
-the peer leaves while middleware is working.
+Use a Core 0.7 and WWW 0.8 server with this version of Tools. Upgrade
+both together. There is no runtime negotiation. An older server may
+discard writes silently. An older app can now see a failed Future
+where it expected success or a terminal event.
+
+The test client provides the WWW 0.8 connection on HTTP, streaming HTTP,
+SSE and WebSocket requests. `on_disconnect`, `on_complete` and `on_end`
+each return a registration. Ignore the result or call `$registration->remove`
+to withdraw just that callback. When using a transport with watermark
+callbacks, call `on_high_water` and `on_drain` separately. Each returns
+its own registration, so chaining the calls no longer works.
+
+An interrupted test response retains the status and bytes already seen.
+Check `disconnect_reason` even if the status was 200. An interrupted 2xx
+has a false `is_success`. Before response start the status is `undef`.
+
+## Reading and writing after peer loss
+
+Await sends and HTTP or SSE reads. A lost connection fails the Future
+with category `pagi.disconnected` and the connection reason as its first
+detail. Remove handlers that expect a separate `ClientDisconnect`
+exception from the request body. A clean early response can still end
+the input with `http.disconnect` or `sse.disconnect`. Require the final
+request chunk before committing an upload. WebSocket reads still report
+the close code and text.
+
+A handler that recovers from a failure makes its Future succeed. If
+your middleware observes the error, pass it along so the transaction
+owner can decide whether to roll back. With Perl 5.40 signatures and
+Future::AsyncAwait that looks like this.
+
+    await $app->($scope, $receive, $send)->catch(
+        'pagi.disconnected' => async sub ($message, $category, $reason, @details) {
+            warn "Import interrupted: $reason\n";
+            return await Future->fail($message, $category, $reason, @details);
+        },
+    );
+
+Commit accepted work before sending success. A failed reply can follow
+a successful commit or a partial write. Retrying either blindly can
+duplicate work.
+
+In SSE and WebSocket subclasses, wrap `$args->{send}` or
+`$args->{receive}` before calling `SUPER::prepare($args)`. The parent
+stores the private callbacks in that call.
 
 ## Lifespan
 

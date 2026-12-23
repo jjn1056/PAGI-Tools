@@ -2,8 +2,7 @@ package PAGI::Test::ConnectionState;
 use strict;
 use warnings;
 use Future;
-use Scalar::Util qw(blessed weaken);
-use PAGI::Test::_Drive;
+use Scalar::Util qw(weaken);
 
 =head1 NAME
 
@@ -20,8 +19,8 @@ before notification delivery. HTTP and SSE have no Close metadata.
 Client send calls defer terminal callbacks and Future resolution until the
 client's next scheduling boundary. The streaming clients expose C<pump> for
 tests that drive external Futures without finishing their application.
-Standalone state transitions deliver immediately. Late callbacks always run
-immediately; each Future observer is cancellation-isolated.
+Standalone state transitions deliver immediately. A late callback runs
+immediately if its outcome matches. Each Future observer is cancellation-isolated.
 
 =cut
 
@@ -57,11 +56,9 @@ sub new {
         _reason             => undef,
         _detail             => undef,
         _on_abort           => $args{on_abort},
-        _disc_cbs           => [],
-        _end_cbs            => [],
-        _comp_cbs           => [],
-        _disconnect_master  => undef,       # private lazy signal; never exposed directly
-        _until_end          => {},          # cancel_on_end calls still pending, by increasing key
+        on_disconnect => {},
+        on_complete   => {},
+        on_end        => {},
     }, $class;
 }
 
@@ -105,11 +102,8 @@ sub _set_abort_hook { $_[0]->{_on_abort} = $_[1]; return }
 
 Returns a fresh cancellation-isolated Future observer that resolves, with the
 reason, on an B<abnormal> disconnect; stays pending forever after a B<clean>
-completion (use C<end_future> to observe that case instead). One private
-master Future is created lazily on first call, exactly like production
-L<PAGI::Server::ConnectionState>, and every call returns a new
-observer. Cancelling it leaves the master alone. A dying callback on one
-observer cannot block another observer or an interrupted read.
+completion (use C<end_future> to observe that case instead). Cancelling one
+observer leaves its peers alone. A dying callback cannot block other observers.
 
 =over 4
 
@@ -130,26 +124,32 @@ disconnect.
 
 =cut
 
-sub disconnect_future {
-    my ($self) = @_;
-
-    my $master = $self->{_disconnect_master} ||= Future->new;
-
-    # Resolve immediately only for an already-abnormal end. A clean
-    # completion leaves this pending forever -- on_complete is the signal
-    # for that case.
-    if (!$self->{_connected} && !$self->{_completed} && !$self->{_notifications_pending} && !$master->is_ready) {
-        $master->done($self->{_reason});
-    }
-
-    return _observe_terminal($master);
-}
+sub disconnect_future { $_[0]->_observer('disconnect_future') }
 
 =head2 close_code / close_reason
 
 The peer's WebSocket Close metadata, undefined until observed. An empty peer
 Close is 1005 with undefined reason; an abnormal accepted WebSocket end
 without a peer Close is 1006 with undefined reason.
+
+=head2 Callback registrations
+
+C<on_disconnect>, C<on_complete> and C<on_end> return a registration.
+Ignore it to keep the callback active. To withdraw a callback early,
+keep the registration and call C<remove>.
+
+    my $registration = $conn->on_end(sub { $subscription->stop });
+    $registration->remove;   # when retiring this subscription early
+
+Removal is synchronous and safe to repeat, even while delivery is queued.
+After the scope ends, a matching callback runs immediately and any
+new registration is inert.
+
+=head2 on_complete
+
+    $conn->on_complete(sub { record_completion() });
+
+Runs once with no arguments on clean completion only.
 
 =head2 on_end
 
@@ -177,124 +177,110 @@ sub _set_peer_close {
     $self->{_close_reason} = $reason;
 }
 
-# Warn once per scope, on the third discarded send.
-sub _discarded_send {
+# Both HTTP and SSE deliver one buffered request event. Once the scope
+# ends, its outcome takes precedence even over a still-unread body.
+sub _request_receiver {
+    my ($self, $type, $body) = @_;
+    $self->{_request_type} = $type;
+    return sub {
+        return $self->_finish_receive(Future->new) unless $self->is_connected;
+        if (defined $body) {
+            my $event = { type => "$type.request", body => $body, more => 0 };
+            undef $body;
+            return Future->done($event);
+        }
+        # Each pending receive has its own removable slot. A cancelled
+        # receive cannot cancel another or consume its result.
+        return $self->_observer('receives');
+    };
+}
+
+sub _finish_receive {
+    my ($self, $future) = @_;
+    return $future->fail(_disconnect_failure($self->{_reason})) if defined $self->{_reason};
+    return $future->done({ type => $self->{_request_type} . '.disconnect' });
+}
+
+sub _disconnect_failure {
+    my ($reason) = @_;
+    return ("PAGI connection ended: $reason\n", 'pagi.disconnected', $reason);
+}
+
+sub end_future { $_[0]->_observer('end_future') }
+
+# Keep even an observer whose caller only attached an on_done callback.
+# An explicit cancel releases its slot without leaving a callback behind.
+sub _observer {
+    my ($self, $name) = @_;
+    my $future = Future->new;
+    return $future if $self->{_completed} && $name eq 'disconnect_future';
+    # A receive can already have reported the end. A new
+    # observer then sees the reason immediately. Clean completion still
+    # delivers its callbacks before resuming the application.
+    return $future->done($self->{_reason})
+        unless $self->{_connected} || ($self->{_completed} && $self->{_notifications_pending});
+
+    my $id = ++$self->{_serial};
+    $self->{$name}{$id} = $future;
+    weaken(my $pending = $self->{$name});
+    $future->on_cancel(sub { delete $pending->{$id} if $pending });
+    return $future;
+}
+
+sub _notify_observers {
+    my ($self, $name) = @_;
+    my $pending = delete $self->{$name} or return;
+    for my $id (sort { $a <=> $b } keys %$pending) {
+        my $future = delete $pending->{$id} or next;
+        next if $future->is_ready;
+        _fire(sub {
+            return $self->_finish_receive($future) if $name eq 'receives';
+            $future->done($self->{_reason});
+        });
+    }
+}
+
+sub on_end { $_[0]->_register(on_end => $_[1]) }
+
+sub _outcome { $_[0]{_completed} ? 'on_complete' : 'on_disconnect' }
+
+sub _register {
+    my ($self, $event, $cb) = @_;
+    my $registration = bless {}, __PACKAGE__ . '::_Registration';
+    if ($self->{_connected}) {
+        my $id = $registration->{id} = ++$self->{_serial};
+        $self->{$event}{$id} = $cb;
+        weaken($registration->{callbacks} = $self->{$event});
+    } elsif ($event eq 'on_end' || $event eq $self->_outcome) {
+        $self->_invoke($event, $cb);
+    }
+    return $registration;
+}
+
+sub PAGI::Test::ConnectionState::_Registration::remove {
     my ($self) = @_;
-    return if ++$self->{_discarded_sends} != 3;
-    warn "The application keeps sending after the scope ended. "
-        . "Check is_connected before sending again. "
-        . "Use cancel_on_end for the next read or timer.\n";
+    my $callbacks = delete $self->{callbacks} or return;
+    delete $callbacks->{$self->{id}};
     return;
 }
 
-# A private signal only succeeds. Isolate delivery to each observer so
-# its callbacks cannot interrupt other notifications or producer cleanup.
-sub _observe_terminal {
-    my ($signal) = @_;
-    my $observer = $signal->new;
-    $signal->on_done(sub {
-        my ($reason) = @_;
-        _fire(sub { $observer->done($reason) }) unless $observer->is_ready;
-    });
-    return $observer;
-}
-
-sub end_future {
+sub _notify_callbacks {
     my ($self) = @_;
-    my $master = $self->{_end_master} ||= Future->new;
-    $master->done($self->{_reason})
-        if !$self->{_connected} && !$self->{_notifications_pending} && !$master->is_ready;
-    return _observe_terminal($master);
+    for my $event ($self->_outcome, 'on_end') {
+        my $callbacks = $self->{$event};
+        for my $id (sort { $a <=> $b } keys %$callbacks) {
+            # A previous callback may have removed this one.
+            my $cb = delete $callbacks->{$id} or next;
+            $self->_invoke($event, $cb);
+        }
+    }
+    delete @$self{qw(on_complete on_disconnect on_end)};
 }
 
-=head2 cancel_on_end
-
-    while ($conn->is_connected) {
-        my $chunk = await $conn->cancel_on_end(sub { $source->next_chunk });
-        last unless $conn->is_connected && defined $chunk;
-        await $send->({ type => 'http.response.body', body => $chunk, more => 1 });
-    }
-
-Give the connection a factory for one disposable wait, such as a read or
-timer. On an active scope it calls the factory once with no arguments.
-The factory must return a Future owned by this caller. The distinct
-Future returned by C<cancel_on_end> preserves the full result list or
-failure, including a thrown exception. A non-Future or an independently
-cancelled operation fails the call.
-
-When end delivery finds the work pending, it cancels the work before
-resuming the caller with an empty list. Work that settles before delivery
-keeps its result even if the scope has ended. If the scope already ended,
-the factory is skipped and the empty result is deferred one turn. If the
-factory ends the scope, an already settled result survives and pending
-work is cancelled with the same deferred empty result. Cancelling the
-call cancels only its work. Settled calls release their registrations.
-
-An empty result can also mean success. Check the connection separately
-before sending or ending a response. Await sends, mandatory writes and
-cleanup outside this call so their failures reach the application.
-See L<PAGI::Spec::Www/"Connection Object Interface">.
-
-=cut
-
-my $UNTIL_END_NOT_A_FUTURE = "cancel_on_end's callback must return a Future, the work to stop when the scope ends (an async sub returns one)\n";
-my $UNTIL_END_CANCELLED    = "the work given to cancel_on_end was cancelled while the scope was still open\n";
-
-sub cancel_on_end {
-    my ($self, $code) = @_;
-    return _until_end_later() unless $self->{_connected};
-
-    my $work;
-    eval { $work = $code->(); 1 } or return Future->fail($@);
-    return Future->fail($UNTIL_END_NOT_A_FUTURE) unless blessed($work) && $work->isa('Future');
-
-    # Work already settled keeps its outcome, even when $code ended the scope.
-    return _until_end_outcome($work) if $work->is_ready;
-
-    # $code ended the scope and left the work pending: the end cancels it.
-    unless ($self->{_connected}) {
-        _fire(sub { $work->cancel });
-        return _until_end_later();
-    }
-
-    # A late callback (including one left behind by a dying hook) can
-    # never take a newer call. Neither callback retains either Future.
-    my $result = Future->new;
-    my $id = ++$self->{_next_wait};
-    $self->{_until_end}{$id} = { work => $work, result => $result };
-    weaken(my $weak_self = $self);
-    $work->on_ready(sub {
-        return unless $weak_self;
-        my $call = delete $weak_self->{_until_end}{$id} or return;
-        _until_end_outcome($call->{work})->on_ready($call->{result});
-    });
-    $result->on_cancel(sub {
-        return unless $weak_self;
-        my $call = delete $weak_self->{_until_end}{$id} or return;
-        _fire(sub { $call->{work}->cancel });
-    });
-    return $result;
-}
-
-sub _until_end_outcome {
-    my ($work) = @_;
-    return Future->fail($UNTIL_END_CANCELLED) if $work->is_cancelled;
-    return Future->fail($work->failure)        if $work->is_failed;
-    my @values = $work->get;
-    return Future->done(@values);
-}
-
-# No value, on a later turn, as a server resolves it.
-sub _until_end_later { return PAGI::Test::_Drive::next_turn()->then(sub { Future->done }) }
-
-sub on_end {
-    my ($self, $cb) = @_;
-    if (!$self->{_connected}) {
-        _fire($cb, $self->{_reason}, $self->{_detail});
-        return;
-    }
-    push @{$self->{_end_cbs}}, $cb;
-    return;
+sub _invoke {
+    my ($self, $event, $cb) = @_;
+    my @args = $event eq 'on_complete' ? () : @{$self}{qw(_reason _detail)};
+    _fire($cb, @args);
 }
 
 # Test-client scheduling: facts change immediately; client boundaries drain
@@ -304,34 +290,15 @@ sub _deliver_notifications {
     return if $self->{_defer_notifications};
     return unless delete $self->{_notifications_pending};
 
-    # Pending cancel_on_end work is cancelled before anyone resumes; the calls
-    # resolve last, with no value.
-    my @until_end = values %{ $self->{_until_end} };
-    $self->{_until_end} = {};
-    # Application code (an on_cancel on the work) may die; the rest must still
-    # be delivered, as for the other callbacks.
-    _fire(sub { $_[0]->{work}->cancel }, $_) for @until_end;
-
-    my @disc = @{delete $self->{_disc_cbs} || []};
-    my @comp = @{delete $self->{_comp_cbs} || []};
-    my @end = @{delete $self->{_end_cbs} || []};
-    if (!$self->{_completed}) {
-        $self->{_disconnect_master}->done($self->{_reason})
-            if $self->{_disconnect_master} && !$self->{_disconnect_master}->is_ready;
-        $self->{_end_master}->done($self->{_reason})
-            if $self->{_end_master} && !$self->{_end_master}->is_ready;
-        _fire($_, $self->{_reason}, $self->{_detail}) for @disc;
+    unless ($self->{_completed}) {
+        $self->_notify_observers('disconnect_future');
+        $self->_notify_observers('end_future');
     }
-    else { _fire($_) for @comp; }
-    _fire($_, $self->{_reason}, $self->{_detail}) for @end;
-    $self->{_end_master}->done($self->{_reason})
-        if $self->{_end_master} && !$self->{_end_master}->is_ready;
-    _fire(sub { $_[0]->{result}->done }, $_) for @until_end;
+    $self->_notify_callbacks;
+    $self->_notify_observers('end_future') if $self->{_completed};
     return;
 }
 
-# Late registration fires immediately for the terminal state that occurred —
-# distinguished by _completed (clean) vs a set _reason (abnormal), like production.
 # Invoke a callback the way production does: isolate failures so one bad
 # callback does not prevent the others from running.
 sub _fire {
@@ -354,25 +321,9 @@ L<PAGI::Spec::Www/"Connection Object Interface">.
 
 =cut
 
-sub on_disconnect {
-    my ($self, $cb) = @_;
-    if (!$self->{_connected}) {                       # terminal: never store, fire only if abnormal
-        _fire($cb, $self->{_reason}, $self->{_detail}) unless $self->{_completed};
-        return;
-    }
-    push @{$self->{_disc_cbs}}, $cb;                   # still in flight: register
-    return;
-}
+sub on_disconnect { $_[0]->_register(on_disconnect => $_[1]) }
 
-sub on_complete {
-    my ($self, $cb) = @_;
-    if (!$self->{_connected}) {                       # terminal: never store, fire only if clean
-        _fire($cb) if $self->{_completed};
-        return;
-    }
-    push @{$self->{_comp_cbs}}, $cb;
-    return;
-}
+sub on_complete { $_[0]->_register(on_complete => $_[1]) }
 
 # Server-internal (the test client, acting as server, calls these).
 sub _mark_response_started { $_[0]->{_response_started} = 1; return }
@@ -385,10 +336,12 @@ sub _mark_complete {
         $self->{_close_reason} = undef;
     }
     $self->{_connected} = 0;
+    delete $self->{disconnect_future};
     $self->{_completed} = 1;                 # clean completion (distinguishes from disconnect)
     delete $self->{_on_abort};
     $self->{_notifications_pending} = 1;
     $self->_deliver_notifications;
+    $self->_notify_observers('receives');
     return;
 }
 
@@ -406,6 +359,7 @@ sub _mark_disconnected {
     delete $self->{_on_abort};
     $self->{_notifications_pending} = 1;
     $self->_deliver_notifications;
+    $self->_notify_observers('receives');
     return;
 }
 

@@ -5,6 +5,7 @@
 use v5.40;
 use Future::AsyncAwait;
 use PAGI::SSE;
+use PAGI::Utils qw(with_cleanup);
 use PAGI::Response::Text;
 
 package ReportFeed {
@@ -29,7 +30,7 @@ package ReportFeed {
 # browser can send back as Last-Event-ID.
 async sub manual ($sse, $feed, $json) {
     while ($sse->is_started) {
-        my $item = await $sse->connection->cancel_on_end(sub { $feed->next_item });
+        my $item = await $feed->next_item;
         last unless $sse->is_started && defined $item;
         if ($json) {
             await $sse->send_json($item);
@@ -50,7 +51,7 @@ async sub ($scope, $receive, $send) {
     await $sse->start;
     return unless $sse->is_started;
     my $feed = ReportFeed->subscribe;
-    my $ok = eval {
+    await with_cleanup($sse->connection, async sub {
         if ($path eq '/piped') {
             await $sse->pipe_from($feed);
         } else {
@@ -58,9 +59,5 @@ async sub ($scope, $receive, $send) {
         }
         await $sse->send_event(event => 'done', data => 'complete') if $sse->is_started;
         await $sse->close if $sse->is_started;
-        1;
-    };
-    my $error = $@;
-    await $feed->unsubscribe;
-    die $error unless $ok;
+    }, sub { $feed->unsubscribe });
 };

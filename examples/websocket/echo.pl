@@ -17,5 +17,4 @@ async sub ($scope, $receive, $send) {
             await $ws->send_bytes($message->{bytes});
         }
     });
-    await $ws->close(1000) if $ws->is_connected;
 };

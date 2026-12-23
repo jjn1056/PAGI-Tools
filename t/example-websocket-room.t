@@ -95,6 +95,25 @@ my $failed = $app->websocket($welcome_scope, sub { die 'unexpected receive' }, s
 is $failed->failure, "welcome send failed\n";
 is $app->{rooms}{$new_token}->remaining_visits, 0, 'released even when the welcome send failed';
 $welcome_scope->{'pagi.connection'}->_mark_disconnected('write_error');
+subtest 'a visit survives only until the interrupted welcome settles' => sub {
+    my $scope = ws_scope(path => '/echo', headers => [['cookie', "pagi_echo_room=$new_token"]]);
+    my $welcome = Future->new;
+    my @wire;
+    my $send = send_to($scope, \@wire);
+    my $call = $app->websocket($scope, sub { die 'unexpected receive' }, sub {
+        return $welcome if $_[0]{type} eq 'websocket.send';
+        return $send->(@_);
+    });
+    $scope->{'pagi.connection'}->_mark_disconnected('client_closed');
+    ok !$call->is_ready;
+    is $app->{rooms}{$new_token}->remaining_visits, 1;
+    my @error = ("interrupted\n", 'pagi.disconnected', 'client_closed');
+    $welcome->fail(@error);
+    is [$call->failure], \@error;
+    is $app->{rooms}{$new_token}->remaining_visits, 0;
+    is [map { $_->{type} } @wire], [qw(websocket.accept websocket.keepalive)];
+};
+
 $peer->send_text('x' x 501);
 is $peer->close_code, 1009;
 is $peer->close_reason, 'Message too long';

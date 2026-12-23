@@ -33,7 +33,9 @@ async sub call {
 
     my $ok = eval { await $self->app->($scope, $receive, $observe); 1 };
     my $error = $@;
-    $status //= $ok ? 0 : 500;
+    my $connection = $conn->connection;
+    my $reason = defined $connection ? $connection->disconnect_reason : undef;
+    $status //= $ok || defined $reason ? 0 : 500;
     my $elapsed = Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC()) - $started;
     my $target = $conn->request_uri;
     my $format = $self->format;
@@ -49,8 +51,6 @@ async sub call {
         $line = sprintf('%s %s %d %.3fs', $method, $target, $status, $elapsed);
     }
 
-    my $connection = $conn->connection;
-    my $reason = defined $connection ? $connection->disconnect_reason : undef;
     $line .= " aborted=$reason" if defined $reason && length $reason;
     if (!$ok) {
         eval { $self->logger->("$line\n"); 1 } or warn $@;
@@ -100,8 +100,13 @@ The size is the sum of inline body bytes the application sent through the
 middleware. A delegated file or filehandle adds zero. The transport may
 still have bytes queued when the application returns. If the connection
 reports a disconnect reason, the line ends with C<aborted=> and that reason.
-On an exception the record uses the status already seen, or 500 if the app
-raised before sending a start event. The exception propagates to the caller.
+The status and bytes are the events seen here. An outer layer may change
+a status or fail to send a chunk. The server records what it accepted.
+Neither log can confirm receipt by the client.
+
+An interruption before a start uses status C<0>, the same as a return
+without a start. Other failures before a start use C<500>. The original
+exception propagates to the caller, including all Future failure details.
 
 =head1 CONSTRUCTOR ARGUMENTS
 

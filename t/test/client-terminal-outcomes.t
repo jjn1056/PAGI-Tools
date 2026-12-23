@@ -41,8 +41,8 @@ subtest 'abort callback cannot leak HTTP bytes' => sub {
         $c->abort('stop');
     })->get('/');
     is $response->content, '', 'no response bytes after terminal publication';
-    $callback_send->get;   # it settles on a later turn of the event loop
-    ok $callback_send->is_done, 'discarded send succeeds';
+    ok PAGI::Test::_Drive::drive($callback_send, 1);
+    is [($callback_send->failure)[1,2]], ['pagi.disconnected', 'app_abort'];
     is $c->disconnect_reason, 'app_abort', 'abort preserved';
     is \@warnings, [], 'already-ended return is not reported as incomplete';
 
@@ -71,7 +71,11 @@ for my $protocol (qw(websocket sse)) {
         $gate->done;
         is $c->disconnect_reason, 'server_error', 'actual return triggers backstop';
         ok $session->is_closed, 'client transport closed';
-        is $receive->()->get->{reason}, 'server_error', 'pending/later receive terminal event';
+        if ($protocol eq 'sse') {
+            is [($receive->()->failure)[1,2]], ['pagi.disconnected', 'server_error'];
+        } else {
+            is $receive->()->get->{reason}, 'server_error', 'WebSocket terminal event';
+        }
         is $c->disconnect_detail, 'sse.start without sse.close', 'detail as PAGI::Server records it'
             if $protocol eq 'sse';
     };
@@ -134,7 +138,15 @@ subtest 'manual close outcomes model peer and transport separately' => sub {
         my $text = $outcome =~ /^(timeout|loss|empty)$/ ? undef : 'peer';
         is $c->disconnect_reason, $reason, 'outcome token';
         is \@terminal, [[$reason, undef, $code, $text]], 'terminal metadata already populated';
-        ok $slot{send}->({type => 'websocket.send', text => 'late'})->is_failed, 'app sends after own close still fail';
+        my $late = $slot{send}->({type => 'websocket.send', text => 'late'});
+        if (defined $reason) {
+            ok !$late->is_ready, 'abnormal end takes precedence over sequencing';
+            ok PAGI::Test::_Drive::drive($late, 1);
+            is [($late->failure)[1,2]], ['pagi.disconnected', $reason];
+        } else {
+            ok $late->is_failed, 'app sends after own close still fail';
+            isnt (($late->failure)[1], 'pagi.disconnected', 'clean close remains a local sequencing error');
+        }
     }
 };
 
@@ -256,6 +268,18 @@ subtest 'manual peer Close: the app hears it when transport completes; racing da
     is $pending->get->{type}, 'websocket.disconnect', 'it is the peer Close';
     ok !$slot{conn}->is_connected, 'with the scope already ended';
     is $ws->receive_text, undef, 'post-Close application data was never delivered';
+};
+
+subtest 'a pending WebSocket send sees the transport fail during peer Close' => sub {
+    my %slot;
+    my $ws = PAGI::Test::Client->new(app => ws_app(\%slot, 0))->websocket('/', close_mode => 'manual');
+    $ws->close(1001, 'away');
+    my $racing = $slot{send}->({type => 'websocket.send', text => 'late'});
+    ok !$racing->is_ready;
+    $ws->simulate_abnormal_close(reason => 'close_incomplete');
+    ok PAGI::Test::_Drive::drive($racing, 1);
+    is [($racing->failure)[1,2]], ['pagi.disconnected', 'close_incomplete'];
+    is [$ws->close_code, $ws->close_reason], [1001, 'away'];
 };
 
 subtest 'manual peer Close: an app already waiting in receive hears it when transport completes' => sub {

@@ -17,8 +17,7 @@ async sub ($scope, $receive, $send) {
 
     await $sse->start;
     for my $i ($from .. $#steps) {
-        last unless $sse->is_started;
         await $sse->send_event(event => 'progress', id => $i + 1, data => $steps[$i]);
     }
-    await $sse->close if $sse->is_started;
+    await $sse->close;
 };

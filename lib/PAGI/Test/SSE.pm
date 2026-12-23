@@ -30,8 +30,6 @@ sub new {
         refused    => 0,
         response   => PAGI::Test::Response->new(events => []),
         close_reason => undef,
-        _end_event => undef,
-        _pending_receives => [],
     }, $class;
 }
 
@@ -50,37 +48,18 @@ sub _start {
         lowercase_headers => $self->{lowercase_headers},
     );
 
-    # Create receive coderef for the app.
-    my $receive = async sub {
-        if ($self->{_end_event}) {
-            return { %{$self->{_end_event}} };
-        }
-
-        if (!$self->{_request_sent}) {
-            $self->{_request_sent} = 1;
-            return {
-                type => 'sse.request', body => $self->{request_body}, more => 0,
-            };
-        }
-
-        # After the one request-body event, SSE receives only disconnects.
-        my $future = Future->new;
-        # This future will be resolved when close() is called
-        push @{$self->{_pending_receives}}, $future;
-        return await $future;
-    };
+    my $conn = $self->{scope}{'pagi.connection'};
+    my $receive = $conn->_request_receiver('sse', $self->{request_body});
 
     # Create send coderef for the app. Strict: illegal events (per
     # PAGI::Utils::_SendValidation's sse rules) fail the returned Future -- a
     # canonical test double must not accept what a real server would
     # reject -- and are never appended to the client's readable stream.
-    # Returns 'discarded' for a send the scope can no longer carry.
-    my $take_send = async sub {
+    my $send = async sub {
         my ($event) = @_;
-
-        my $conn = $self->{scope}{'pagi.connection'};
+        return await PAGI::Test::_Drive::send_after_close($conn)
+            if defined $conn->disconnect_reason;
         local $conn->{_defer_notifications} = 1;
-        return 'discarded' if $conn && defined $conn->disconnect_reason;
 
         if (my $err = $sv->check($event)) {
             die $err->message . "\n";
@@ -93,48 +72,31 @@ sub _start {
             PAGI::Test::_Drive::signal_arrival($self);
             $self->{status} = $event->{status} // 200;
             $self->{headers} = $event->{headers} // [];
-            $conn->_mark_response_started if $conn;
+            $conn->_mark_response_started;
         }
         elsif ($type eq 'sse.send') {
-            # If the peer (the test side) already closed, a real server
-            # just drops writes to a dead connection: tolerated no-op,
-            # nothing reaches the client's readable stream.
-            return 'discarded' if $self->{closed};
             push @{$self->{recv_queue}}, $event;
             PAGI::Test::_Drive::signal_arrival($self);
         }
         elsif ($type eq 'sse.close') {
             # Clean terminal sends also wake pending and later receives.
             $self->{closed} = 1;
-            $self->{_end_event} = { type => 'sse.disconnect' };
-            $conn->_mark_complete if $conn;
-            $self->_wake_pending_receives;
+            $conn->_mark_complete;
+            PAGI::Test::_Drive::signal_arrival($self);
         }
         elsif ($type =~ /^http\.response\./) {
             $self->{response}->_capture_event($event);
             $conn->_mark_response_started
-                if $conn && $type eq 'http.response.start';
+                if $type eq 'http.response.start';
 
             if ($sv->complete) {
                 $self->{closed} = 1;
                 $self->{refused} = 1;
-                $self->{_end_event} = { type => 'sse.disconnect' };
-                $conn->_mark_complete if $conn;
-                $self->_wake_pending_receives;
+                $conn->_mark_complete;
+                PAGI::Test::_Drive::signal_arrival($self);
             }
         }
 
-        return;
-    };
-
-    # A discarded send does no work and settles on a later turn of the event
-    # loop (PAGI::Spec, "Send Completion Contract"), awaited here, once
-    # take_send's local has been undone: an async sub cannot wait with one in
-    # effect.
-    my $send = async sub {
-        my $discarded = await $take_send->(@_);
-        $self->{scope}{'pagi.connection'}->_discarded_send if $discarded;
-        await PAGI::Test::_Drive::next_turn() if $discarded;
         return;
     };
 
@@ -189,28 +151,8 @@ sub _start {
 
 sub pump {
     my ($self) = @_;
-    $self->_pump_app;
     $self->{scope}{'pagi.connection'}->_deliver_notifications;
     return $self;
-}
-
-sub _pump_app {
-    my ($self) = @_;
-
-    $self->_wake_pending_receives if $self->{_end_event};
-}
-
-sub _wake_pending_receives {
-    my ($self) = @_;
-    # Whatever ended the scope may be what a receive awaits.
-    PAGI::Test::_Drive::signal_arrival($self);
-    return unless $self->{_end_event};
-
-    while (my $future = shift @{$self->{_pending_receives}}) {
-        $future->done({ %{$self->{_end_event}} }) unless $future->is_ready;
-    }
-
-    return;
 }
 
 # ---------------------------------------------------------------------------
@@ -266,6 +208,7 @@ sub receive_json {
 sub close {
     my ($self, $reason) = @_;
     $self->_transport_closed(reason => $reason // 'client_closed');
+    PAGI::Test::_Drive::drain_cleanup($self);
     return $self->_raise_app_failure;
 }
 
@@ -277,7 +220,9 @@ sub _raise_app_failure {
     my $app = $self->{app_future};
     return $self unless $app && $app->is_ready && $app->is_failed;
     return $self if $self->{_app_failure_raised}++;
-    $app->get;
+    my $error = PAGI::Test::_Drive::app_failure($app, $self->{scope}{'pagi.connection'});
+    die $error if defined $error;
+    return $self;
 }
 
 sub _transport_closed {
@@ -286,14 +231,9 @@ sub _transport_closed {
 
     $self->{closed} = 1;
     my $conn = $self->{scope}{'pagi.connection'};
-    if ($conn && $conn->is_connected) {
-        $conn->_mark_disconnected($opts{reason} // 'client_closed', $opts{detail});
-    }
-    my $reason = $conn ? $conn->disconnect_reason : undef;
-    $reason //= $opts{reason} // 'client_closed';
-    $self->{close_reason} = $reason;
-    $self->{_end_event} = { type => 'sse.disconnect', reason => $reason };
-    $self->_wake_pending_receives;
+    $conn->_mark_disconnected($opts{reason} // 'client_closed', $opts{detail});
+    $self->{close_reason} = $conn->disconnect_reason;
+    PAGI::Test::_Drive::signal_arrival($self);
 
     return $self;
 }
@@ -375,9 +315,8 @@ ends the stream from the server side; pending and later receives report
 C<sse.disconnect> with no reason) and is idempotent once
 C<closed>, matching the reference server.
 
-An app that sends C<sse.send> after the peer (the test side, via L</close>)
-has already closed sees the write silently dropped instead of failing: a
-real server tolerates writes racing a peer that has already gone away.
+A send after an abnormal end fails on a later turn with
+C<pagi.disconnected> and the recorded reason.
 
 =head1 CONSTRUCTOR
 
@@ -476,14 +415,11 @@ Example:
     $sse->close;
     $sse->close($reason);
 
-Closes the SSE connection from the test (peer) side. Delivers a truthful
-C<sse.disconnect> (carrying this reason, default C<client_closed>) to the
-application on pending and later receives -- whether the app is already waiting on
-C<receive> or calls it later. Idempotent: a second C<close> call is a
-no-op.
-
-It dies with the application's failure if it has failed after starting the
-stream (see L<PAGI::Test::Client/sse>); that is raised once.
+Closes the SSE connection from the test side. Pending and later receives
+fail with C<pagi.disconnected> and the supplied reason (default
+C<client_closed>). A matching C<client_closed> application failure is
+quiet. C<close> waits up to five seconds for cleanup without cancelling it.
+An independent application failure is raised once.
 
 =head2 is_closed
 
@@ -517,7 +453,7 @@ captured C<response> for an HTTP refusal.
 
     $sse->pump;
 
-Drains pending receives and deferred terminal notifications. Public client
+Drains deferred terminal notifications. Public client
 operations and application Future completion do this automatically. If a test
 resolves an external Future and the app then parks again after a terminal
 send, call C<pump> to deliver its queued notifications. Terminal facts are
@@ -535,9 +471,8 @@ declines with C<http.response.start>/C<.body> (see L</SEND STRICTNESS>)
 
 =item 2. App sends C<sse.send> events with event/data/id/retry fields
 
-=item 3. Either side ends the connection: the test via L</close> (delivering
-C<sse.disconnect> on pending and later receives to the app, carrying a truthful reason), or
-the app via C<sse.close>
+=item 3. Either side ends the connection. The test calls L</close> or
+the app sends C<sse.close>.
 
 =back
 

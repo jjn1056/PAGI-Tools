@@ -5,12 +5,11 @@ use warnings;
 use Carp ();
 use Future ();
 use Future::AsyncAwait;
-use PAGI::Exception::ClientDisconnect ();
 
 sub new {
     my ($class, %args) = @_;
     Carp::croak('BodyStream requires a receive coderef') unless ref $args{receive} eq 'CODE';
-    return bless { receive => $args{receive}, connection => $args{connection} }, $class;
+    return bless { receive => $args{receive} }, $class;
 }
 
 sub next_chunk {
@@ -32,12 +31,8 @@ async sub _read_chunk {
     my ($self) = @_;
     while (!$self->{done}) {
         my $event = await $self->{receive}->();
-        my $kind = defined $event ? ($event->{type} // '') : 'http.disconnect';
-        if ($kind eq 'http.disconnect') {
-            my $connection = $self->{connection};
-            my $reason = defined $connection ? $connection->disconnect_reason : undef;
-            die PAGI::Exception::ClientDisconnect->new(reason => $reason);
-        }
+        my $kind = $event->{type} // '';
+        die "Incomplete HTTP body\n" if $kind eq 'http.disconnect';
         Carp::croak("unexpected request-body event '$kind' on http scope") unless $kind eq 'http.request';
         $self->{done} = 1 unless $event->{more};
         my $bytes = $event->{body} // '';
@@ -69,8 +64,7 @@ PAGI::Request::BodyStream - Pull HTTP request body bytes from a PAGI receive cal
     my $stream = PAGI::Request::BodyStream->new(receive => $receive);
 
 Use L<PAGI::Request/body_stream> when you have a request. An HTTP app
-that owns the receive callback can construct a reader directly. The
-optional C<connection> supplies the disconnect reason for a truncated body.
+that owns the receive callback can construct a reader directly.
 
 =head2 next_chunk
 
@@ -79,9 +73,10 @@ line or a multibyte character. Await one pull at a time. The reader skips
 empty intermediate events. C<undef> means the reader received the final
 body event and has delivered all its bytes.
 
-A disconnect before that event fails the read with
-L<PAGI::Exception::ClientDisconnect>, even on the first pull. A receive
-failure propagates to the caller. See L<PAGI::Request/Detecting an
+A failed receive propagates to the caller, including C<pagi.disconnected>
+on the first pull. A clean C<http.disconnect> before the final request
+event fails the read with C<Incomplete HTTP body>.
+See L<PAGI::Request/Detecting an
 interrupted upload> for an example. Cancelling a pending
 pull cancels the outstanding receive. After failure or cancellation,
 subsequent pulls report the same outcome.
@@ -100,17 +95,18 @@ across two reads. This receiver needs no server or request object:
     use PAGI::Request::BodyStream;
 
     my @events = (
-        { type => 'http.request', body => '{"id":', more => 1 },
-        { type => 'http.request', body => "42}\n", more => 0 },
+        Future->done({ type => 'http.request', body => '{"id":', more => 1 }),
+        Future->done({ type => 'http.request', body => "42}\n", more => 0 }),
     );
     my $reader = PAGI::Request::BodyStream->new(receive => sub {
         die 'read past final event' unless @events;
-        return Future->done(shift @events);
+        return shift @events;
     });
 
 Pass C<$reader> to the parser under test. To exercise an interrupted
-record, replace the second event with C<< { type => 'http.disconnect' } >>.
-The next pull then fails with L<PAGI::Exception::ClientDisconnect>.
+record, replace the second Future before calling the parser.
+
+    $events[1] = Future->fail("Upload interrupted\n", 'pagi.disconnected', 'client_closed');
 
 =head2 Give a body reader to your own consumer
 

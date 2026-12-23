@@ -45,7 +45,7 @@ sub body_stream {
     my ($self) = @_;
     Carp::croak('Request body already claimed') if $self->{_body_claimed};
     require PAGI::Request::BodyStream;
-    my $reader = PAGI::Request::BodyStream->new(receive => $self->receive, connection => $self->connection);
+    my $reader = PAGI::Request::BodyStream->new(receive => $self->receive);
     $self->{_body_claimed} = 1;
     return $reader;
 }
@@ -346,7 +346,9 @@ Returns the original PAGI receive callback. Reading the accessor leaves
 input untouched. Calling the callback
 consumes raw events from the same channel as C<body> and C<body_stream>.
 Choose one reader per request. Code using the callback directly handles
-C<http.request> and C<http.disconnect> itself. For an example of wrapping the callback, see L<PAGI::Middleware::BodyLimit>.
+C<http.request> and the clean C<http.disconnect> event itself. An abnormal
+end fails the receive Future. For an example of wrapping the callback,
+see L<PAGI::Middleware::BodyLimit>.
 
 =head2 body
 
@@ -375,9 +377,10 @@ Use L<PAGI::Middleware::BodyLimit> to cap incoming bytes. The server may
 also impose its own limit before the application runs.
 
 The result contains the bytes from each request event in order. A final
-request event with zero total bytes gives the empty string. A disconnect
-before the final event fails the read with L<PAGI::Exception::ClientDisconnect>,
-including when the client leaves before sending any bytes.
+request event with zero total bytes gives the empty string. An interrupted
+receive fails the read with C<pagi.disconnected>, even before the first
+byte. If a clean response ends the scope before the final request event,
+the read fails with C<Incomplete HTTP body>.
 
 =head2 body_handle
 
@@ -602,23 +605,26 @@ See the L<PAGI::Request::BodyStream/COOKBOOK> for a consumer that writes each ch
 
 =head2 Detecting an interrupted upload
 
-Catch L<PAGI::Exception::ClientDisconnect> around the read. C<reason>
-gives the connection's reason when available. With Perl 5.40, a handler
-that wants to log abandoned uploads can write:
+Normally, just await the read. An interruption stops the handler at the
+failed read. If you keep a record of interrupted uploads, you can log the
+reason and pass the failure to the caller.
 
-    my $bytes;
-    try {
-        $bytes = await $req->body;
-    } catch ($error) {
-        die $error unless $error isa PAGI::Exception::ClientDisconnect;
-        warn "Upload interrupted: " . $error->reason . "\n";
-        return;
+    use v5.40;
+    use Future;
+    use Future::AsyncAwait;
+
+    async sub read_upload ($req) {
+        return await $req->body->catch(
+            'pagi.disconnected' => sub ($message, $category, $reason, @details) {
+                warn "Upload interrupted ($reason)\n";
+                return Future->fail($message, $category, $reason, @details);
+            },
+        );
     }
 
-For streaming, put the C<next_chunk> loop inside the same C<try> block.
-Discard any partially written upload on failure and commit it only after
-the loop reaches EOF. The example rethrows other errors so the caller
-can handle a failed receive separately.
+The caller still sees the failure and can roll back. Other errors pass
+through. When streaming, commit a staged upload only after C<next_chunk>
+reaches EOF. See F<examples/request/digest.pl> for a simple read loop.
 
 Once the final body event arrives, the upload is complete. To observe a
 later abnormal close while handling the response, register a callback

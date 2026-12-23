@@ -3,7 +3,9 @@ package PAGI::Test::_Drive;
 use strict;
 use warnings;
 use Future;
+use Future::Ready qw(select_ready);
 use Time::HiRes ();
+use PAGI::Test::ConnectionState ();
 
 # Internal to PAGI's in-process test client. Not public API.
 
@@ -11,32 +13,55 @@ use Time::HiRes ();
 # I/O before giving up, in seconds.
 our $TIMEOUT = 5;
 
-# Returns 1 once $future is ready, driving Future::IO's event loop for at most
-# $seconds, else 0. ->get on a pending Future blocks only if its class can
-# run a loop, so the wait is joined with a Future::IO sleep: wait_any builds
-# its result in the class of the first subfuture that is not a plain Future,
-# so the sleep goes first, whatever class $future has. Without Future::IO
-# nothing can be waiting on real I/O, so a pending $future cannot progress and
-# this returns 0 at once. A failed $future is the caller's to read.
+# A blocking get drives the timer's loop even when the application uses
+# another loop. Leave the application Future and its outcome to the caller.
 sub drive {
     my ($future, $seconds) = @_;
     return 1 if $future->is_ready;
     return 0 unless eval { require Future::IO; 1 };
 
-    my $waiter = Future->wait_any(
-        Future::IO->sleep($seconds),
-        $future->without_cancel,
-    );
-    eval { $waiter->get };
-    return $future->is_ready ? 1 : 0;
+    my @ready = select_ready($future, timeout => Future::IO->sleep($seconds))->get;
+    return @ready ? 1 : 0;
 }
 
-# A Future that resolves on a later turn of Future::IO's event loop, never at
-# once. The test client settles a send it discards, once the scope has ended,
-# with it, as a server does (PAGI::Spec, "Send Completion Contract").
+# The transport may have ended while its application still has cleanup to
+# do. Drive that cleanup at the test boundary, leaving any wait the test
+# itself controls intact. A manual WebSocket Close may still be in progress.
+sub drain_cleanup {
+    my ($session) = @_;
+    return unless $session->is_closed;
+    $session->{scope}{'pagi.connection'}->_deliver_notifications;
+    return drive($session->{app_future}, $TIMEOUT);
+}
+
+# The test client must never settle a late send within the call.
 sub next_turn {
     require Future::IO;
     return Future::IO->sleep(0);
+}
+
+# A send racing a WebSocket peer Close may still be pending when the
+# transport fails. The recorded outcome at settlement covers both cases.
+sub send_after_close {
+    my ($connection) = @_;
+    return next_turn()->then(sub {
+        my $reason = $connection->disconnect_reason;
+        return Future->done unless defined $reason;
+        return Future->fail(PAGI::Test::ConnectionState::_disconnect_failure($reason));
+    });
+}
+
+# At the dispatch boundary only an ordinary departure on this exchange
+# is quiet. Let Future rethrow the original exception with all details.
+sub app_failure {
+    my ($app, $connection) = @_;
+    return undef unless $app->is_failed;
+    my (undef, $category, $reason) = $app->failure;
+    return undef if ($category // '') eq 'pagi.disconnected'
+        && ($reason // '') eq 'client_closed'
+        && ($connection->disconnect_reason // '') eq 'client_closed';
+    eval { $app->get };
+    return $@;
 }
 
 # A sentence for a timeout message, or '' when Future::IO runs on a real

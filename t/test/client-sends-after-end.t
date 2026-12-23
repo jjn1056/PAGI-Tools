@@ -3,15 +3,11 @@ use warnings;
 use Test2::V0;
 use Future;
 use Future::AsyncAwait;
+use PAGI::Utils qw(elapsed);
 use Future::IO;
 use PAGI::Test::Client;
 use Test::Lib;
 use PAGITest::LowercaseHeaders;
-
-# PAGI::Spec 0.6, "Send Completion Contract": once a scope has ended, a send
-# does no work and resolves successfully on a later turn of the event loop,
-# never within the call to $send. The test client keeps that rule, as a
-# server does.
 
 # The start each kind of scope sends, and a send of its own kind.
 my %KIND = (
@@ -24,7 +20,7 @@ my %KIND = (
 );
 
 for my $type (qw(http websocket sse)) {
-    subtest "$type: a send after the scope has ended settles on a later turn" => sub {
+    subtest "$type: a send after abort fails on a later turn" => sub {
         my %seen;
         my $app = async sub {
             my ($scope, $receive, $send) = @_;
@@ -40,43 +36,36 @@ for my $type (qw(http websocket sse)) {
         if    ($type eq 'http')      { $client->get('/') }
         elsif ($type eq 'websocket') { $client->websocket('/') }
         else                         { $client->sse('/') }
-        $seen{late}->get;   # a later turn of the event loop
+        ok PAGI::Test::_Drive::drive($seen{late}, 1), 'the send settles on the loop';
         is $seen{settled_in_call}, 0, 'the send did not settle within the call';
-        ok $seen{late}->is_done, 'it settled later, successfully';
-        ok $seen{returned}, 'and the application went on';
+        is [($seen{late}->failure)[1,2]], ['pagi.disconnected', 'app_abort'];
+        ok !$seen{returned}, 'failed await stopped the application';
     };
 }
 
-subtest 'warning starts on discard three and does not repeat' => sub {
-    my $conn = PAGI::Test::ConnectionState->new;
-    $conn->_mark_disconnected('client_closed');
-    my @warnings;
-    local $SIG{__WARN__} = sub { push @warnings, @_ };
-    $conn->_discarded_send for 1 .. 2;
-    is \@warnings, [];
-    $conn->_discarded_send;
-    is \@warnings, ["The application keeps sending after the scope ended. Check is_connected before sending again. Use cancel_on_end for the next read or timer.\n"];
-    $conn->_discarded_send;
-    is scalar @warnings, 1;
-};
-
-subtest 'a stream that keeps sending after the client left is warned about, once' => sub {
-    my $naive = async sub {
+subtest 'a delayed wrapper fails before producing another chunk' => sub {
+    my (@attempted, $before, $after);
+    my $app = async sub {
         my ($scope, $receive, $send) = @_;
-        await $send->({ type => 'http.response.start', status => 200, headers => [] });
-        for my $n (1 .. 50) {
-            await $send->({ type => 'http.response.body', body => "x\n", more => 1 });
-            await Future::IO->sleep(0.001);   # made over time, as a stream is
-        }
-        await $send->({ type => 'http.response.body', body => '', more => 0 });
+        await $send->($KIND{http}[0]);
+        my $wrapped = async sub {
+            my ($n) = @_;
+            push @attempted, $n;
+            await $scope->{'pagi.connection'}->end_future if $n == 2;
+            my $sent = $send->({ type => 'http.response.body', body => "$n", more => 1 });
+            if ($n == 1) { $before = $sent } else { $after = $sent }
+            await $sent;
+        };
+        for my $n (1 .. 3) { await $wrapped->($n) }
     };
-    my $warnings = warnings {
-        my $stream = PAGI::Test::Client->new(app => $naive)->stream('/');
-        $stream->receive_chunk;
-        $stream->close;
-    };
-    is scalar @$warnings, 1, 'one warning';
-    like $warnings->[0], qr/keeps sending after the scope ended.*is_connected.*cancel_on_end/s, 'naming the fix';
+    my $stream = PAGI::Test::Client->new(app => $app, raise_app_exceptions => 1)->stream('/');
+    is $stream->receive_chunk, '1';
+    is warnings { $stream->close }, [], 'no application warning on departure';
+    is \@attempted, [1, 2], 'no third chunk';
+    ok $before->is_done, 'settled send stays successful';
+    is [($after->failure)[1,2]], ['pagi.disconnected', 'client_closed'];
+    is $stream->response->body, '1', 'no late bytes';
+    is $stream->response->exception, undef;
 };
 
 subtest 'a guarded timer is not warned about' => sub {
@@ -84,8 +73,9 @@ subtest 'a guarded timer is not warned about' => sub {
         my ($scope, $receive, $send) = @_;
         await $send->({ type => 'http.response.start', status => 200, headers => [] });
         my $conn = $scope->{'pagi.connection'};
+        my $end = $conn->end_future;
         for my $n (1 .. 50) {
-            await $conn->cancel_on_end(sub { Future::IO->sleep(0.001) });
+            last unless await elapsed(sub { Future::IO->sleep(0.001) }, until => $end);
             last unless $conn->is_connected;
             await $send->({ type => 'http.response.body', body => "x\n", more => 1 });
         }
@@ -100,7 +90,7 @@ subtest 'a guarded timer is not warned about' => sub {
     is $warnings, [], 'no warning';
 };
 
-subtest 'every scope reports PAGI core 0.6' => sub {
+subtest 'every scope reports PAGI core 0.7' => sub {
     my %version;
     my $app = async sub {
         my ($scope, $receive, $send) = @_;
@@ -113,7 +103,7 @@ subtest 'every scope reports PAGI core 0.6' => sub {
     $client->get('/');
     $client->websocket('/')->close;
     $client->sse('/')->close;
-    is \%version, { http => '0.6', websocket => '0.6', sse => '0.6' }, 'version 0.6';
+    is \%version, { http => '0.7', websocket => '0.7', sse => '0.7' }, 'version 0.7';
 };
 
 done_testing;

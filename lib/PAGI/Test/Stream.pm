@@ -29,7 +29,7 @@ sub _start {
     Scalar::Util::weaken($weak);
     $self->{state}{on_capture} = sub { $weak->_captured if $weak };
     my $connection = $self->{scope}{'pagi.connection'};
-    $connection->_set_abort_hook(sub { $weak->_wake if $weak });
+    $connection->_set_abort_hook(sub { PAGI::Test::_Drive::signal_arrival($weak) if $weak });
 
     my $app = $self->{app_future} = Future->call($args{app}, @{$self}{qw(scope receive send)});
     $app->on_ready(sub { $weak->_app_ended($_[0]) if $weak });
@@ -55,10 +55,12 @@ sub receive_chunk {
     return $got[0];
 }
 
-# Everything sent so far, as a PAGI::Test::Response; undef before the start.
+# An interrupted exchange has a result even if no status arrived.
 sub response {
     my ($self) = @_;
-    return $self->{response}{_response_started} ? $self->{response} : undef;
+    my $response = $self->{response};
+    return undef unless defined $response->status || defined $response->disconnect_reason;
+    return $response;
 }
 
 # Over: complete, left by the client, aborted, or ended by the application.
@@ -73,17 +75,18 @@ sub is_closed {
 # test, and close dies saying so.
 sub close {
     my ($self) = @_;
-    unless ($self->is_closed) {
+    my $leaving = !$self->is_closed;
+    if ($leaving) {
         my $connection = $self->{scope}{'pagi.connection'};
         $connection->_mark_disconnected('client_closed');
-        $self->_wake;
-        my $app = $self->{app_future};
-        unless (PAGI::Test::_Drive::drive($app, $PAGI::Test::_Drive::TIMEOUT)) {
-            $app->cancel;
-            Carp::croak("PAGI application did not end within $PAGI::Test::_Drive::TIMEOUT seconds after the client left."
-                . PAGI::Test::_Drive::loop_hint());
-        }
+        PAGI::Test::_Drive::signal_arrival($self);
     }
+    if (!PAGI::Test::_Drive::drain_cleanup($self) && $leaving) {
+        $self->{app_future}->cancel;
+        Carp::croak("PAGI application did not end within $PAGI::Test::_Drive::TIMEOUT seconds after the client left."
+            . PAGI::Test::_Drive::loop_hint());
+    }
+    $self->_raise_app_failure;
     return;
 }
 
@@ -99,56 +102,20 @@ sub _captured {
     return;
 }
 
-# The connection ended: a receive the application is waiting on gets the
-# disconnect, and a waiting receive_chunk looks again.
-sub _wake {
-    my ($self) = @_;
-    my $waiting = $self->{state}{waiting_after_body};
-    $waiting->done({ type => 'http.disconnect' }) if $waiting && !$waiting->is_ready;
-    PAGI::Test::_Drive::signal_arrival($self);
-    return;
-}
-
-# How the response ended. A connection still open when the application
-# ends was left by it, failed or with the response unfinished: server_error
-# (PAGI::Spec::Www, "Application Left a Response Incomplete"), as get
-# records it. One already over (complete, left by the client, aborted)
-# keeps its ending.
 sub _app_ended {
     my ($self, $app) = @_;
-    my $connection = $self->{scope}{'pagi.connection'};
-    my $validator  = $self->{validator};
-    my $error      = $app->is_failed ? scalar $app->failure : undef;
-    $self->{response}->_record_exception($error) if defined $error;
-
-    if ($connection->is_connected) {
-        warn 'incomplete response: ', $validator->finalize, "\n" unless defined $error;
-        $self->_server_error_response unless $validator->started;
-        $connection->_mark_disconnected('server_error');
-    }
-
-    $connection->_deliver_notifications;
+    $self->{client}->_http_app_ended($self, $app);
     $self->_captured;
     return;
 }
 
-# The 500 a server sends when the application fails or returns before it
-# starts a response, as get gives.
-sub _server_error_response {
-    my ($self) = @_;
-    $self->{response}->_capture_event($_) for PAGI::Test::Response::_server_error_events();
-    $self->{scope}{'pagi.connection'}->_mark_response_started;
-    return;
-}
-
 # With raise_app_exceptions, the application's failure is raised when
-# the stream is made, or from receive_chunk.
+# the stream is made, or from receive_chunk or close.
 sub _raise_app_failure {
     my ($self) = @_;
     return unless $self->{client}{raise_app_exceptions};
-    my $app = $self->{app_future};
-    return unless $app->is_ready && $app->is_failed;
-    die scalar $app->failure;
+    my $error = $self->{response}->exception;
+    die $error if defined $error;
 }
 
 1;
@@ -199,21 +166,24 @@ and every chunk has been read, it returns C<undef>.
 
 Everything sent so far, as a L<PAGI::Test::Response>: the status, headers,
 the body (read and unread), trailers, C<body_complete>, and C<exception>
-when the application failed. It doesn't wait, and it's C<undef> until the
-start has been sent.
+when the application failed. It returns C<undef> while waiting for a start.
+If the connection ends first, the response has a C<disconnect_reason> and
+its C<status> is C<undef>.
 
 =head2 close
 
     $stream->close;
 
-The client leaves. The connection ends with C<client_closed>; a C<$receive>
-the application is waiting on, and any later one, gets C<http.disconnect>;
-later sends are dropped and succeed, as on a real server. Then the
+The client leaves. The connection ends with C<client_closed>. A pending
+or later C<$receive> fails with C<pagi.disconnected> and that reason.
+A later send fails on a later turn of the event loop. Then the
 application runs until it has reacted, so whatever it does on leaving has
 happened when C<close> returns. One still running after the client's
 timeout (5 seconds) is cancelled, so it can't resume later in another
-test, and C<close> dies saying so. On a response that's already over,
-C<close> does nothing.
+test, and C<close> dies saying so. If the response has already ended,
+C<close> waits up to the same timeout for cleanup, leaving both the outcome
+and any pending cleanup intact. With C<raise_app_exceptions> enabled,
+C<close> raises any independent failure the application has reported.
 
 =head2 is_closed
 
