@@ -29,19 +29,26 @@ Click **Rejoin** on A to get the same result.
 
 ## Follow the work
 
-In [app.pl](app.pl), each `PAGI::SSE` handler gets a separate
-[Future::Interest](../../lib/Future/Interest.pm) object.
+In [app.pl](app.pl), each handler borrows the same batch Future. Only
+its end observer and optional timer belong to that viewer.
 
 ```perl
-my $display = Future::Interest->new(until => $sse->connection->end_future);
-my $view = $display->observe($job->{work});
+my $wait = select_ready($work,
+    owned   => [$sse->connection->end_future],
+    timeout => $short && !$work->is_ready ? Future::IO->sleep(2) : undef,
+);
+++$job->{state}{waiting};
+$wait->on_ready(sub { --$job->{state}{waiting} });
+
+my @ready = await $wait;
+return unless $sse->is_started;
 ```
 
-Viewer A's private timer calls `$display->withdraw`. Disconnecting
-either viewer ends its own interest. In both cases the worker retains the
-original Future. Check `$display->was_withdrawn($view)` on the original
-view to distinguish a deadline from an empty result. Await sends
-separately so middleware can still finish or report a failure.
+[Future::Ready](https://metacpan.org/pod/Future::Ready) retires the
+observer and timer when the wait ends. The counter also drops if someone
+cancels the handler while it waits. An empty `@ready` means the deadline
+expired. A completed batch appears in `@ready` even if it returned no
+rows or failed. Read the result from `$work` and await each send separately.
 
 For the smallest HTTP version, see [shared-report.pl](../response/shared-report.pl).
 

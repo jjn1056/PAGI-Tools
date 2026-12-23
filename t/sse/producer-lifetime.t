@@ -4,7 +4,7 @@ use Test2::V0;
 $SIG{ALRM} = sub { die "session test timed out\n" };
 alarm 30;
 use Future::AsyncAwait;
-use Future::Interest;
+use Future::Ready qw(select_ready);
 use lib 't/lib';
 use PAGITest::SSE qw(sse_scope);
 
@@ -29,9 +29,8 @@ subtest 'disconnect detaches the subscriber and the application awaits unsubscri
     my $app = (async sub {
         await $sse->start;
         $sse->connection->on_end(sub { push @closed, [@_] });
-        my $interest = Future::Interest->new(until => $sse->connection->end_future);
-        my $item = await $interest->observe($next);
-        await $sse->send($item) if $sse->is_started;
+        await select_ready($next, owned => [$sse->connection->end_future]);
+        await $sse->send($next->get) if $sse->is_started;
         await $cleanup;
     })->();
     $sse->connection->_mark_disconnected('client_closed');

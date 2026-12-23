@@ -5,7 +5,7 @@ $SIG{ALRM} = sub { die "session test timed out\n" };
 alarm 30;
 use Future;
 use Future::AsyncAwait;
-use Future::Interest;
+use Future::Ready qw(select_ready);
 use PAGI::WebSocket;
 use PAGI::Test::_Drive ();
 use lib 't/lib';
@@ -40,9 +40,8 @@ subtest 'a handler can leave a shared lookup when the client leaves' => sub {
     $ws->accept->get;
     my $finished;
     my $loop = $ws->each_text(async sub {
-        my $interest = Future::Interest->new(until => $ws->connection->end_future);
-        my $product = await $interest->observe($lookup);
-        await $ws->send_json($product) if $ws->is_connected && defined $product;
+        await select_ready($lookup, owned => [$ws->connection->end_future]);
+        await $ws->send_json($lookup->get) if $ws->is_connected;
         ++$finished;
     });
     $ws->connection->_mark_disconnected('client_closed');

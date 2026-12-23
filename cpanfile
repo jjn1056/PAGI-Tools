@@ -20,6 +20,8 @@ requires 'HTTP::MultiPartParser', '0.02';
 
 # Applications are written against Futures, with async/await
 requires 'Future', '0.54';
+# Shared application work, private timers and the test client's deadlines
+requires 'Future::Ready', '0.001000';
 requires 'Future::AsyncAwait', '0.66';
 # PAGI::Test::Client: runs the event loop an application waits on, and
 # settles a send made after a scope has ended on a later turn of it

@@ -2,7 +2,7 @@
 # pagi-server -Ilib --app examples/websocket/feed.pl --port 5000
 # websocat ws://localhost:5000/feed    # type bye to stop the feed
 use v5.40;
-use Future;
+use Future::Ready qw(select_ready);
 use Future::AsyncAwait;
 use PAGI::WebSocket;
 
@@ -32,10 +32,7 @@ async sub ($scope, $receive, $send) {
     my $feed = Ticks->subscribe;
     # One reader owns the command, including any middleware still processing it.
     my $command = wait_for_bye($ws);
-    my $stop = Future->new;
-    my $wake = sub { $stop->done unless $stop->is_ready };
-    $command->on_ready($wake);
-    my $registration = $ws->connection->on_end($wake);
+    my $stop = select_ready($command, owned => [$ws->connection->end_future]);
     # Join both directions and release the subscription before reporting
     # an error. A failed audit or unsubscribe takes priority over peer loss.
     my ($interrupted, $failure);
@@ -52,9 +49,9 @@ async sub ($scope, $receive, $send) {
         }
     };
     try {
-        while ($ws->is_connected && !$command->is_ready) {
+        while ($ws->is_connected && !$stop->is_ready) {
             my $item = await $feed->next_item($stop);
-            last if !$ws->is_connected || $command->is_ready || !defined $item;
+            last unless $ws->is_connected && defined $item;
             await $ws->send_json($item);
         }
     } catch ($error) {
@@ -62,7 +59,6 @@ async sub ($scope, $receive, $send) {
         # An output failure can leave the command read waiting.
         $ws->connection->abort('feed failed') if $ws->is_connected && !$command->is_ready;
     }
-    $registration->remove;
     try {
         await $command;
         await $ws->close(1000) unless defined $failure || defined $interrupted;

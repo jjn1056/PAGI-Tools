@@ -67,6 +67,29 @@ subtest 'one disconnect, one deadline and one successful empty result' => sub {
     is $again->[-2]{event}, 'result', 'rejoin after commit';
 };
 
+subtest 'cancelling a viewer retires its deadline and observer' => sub {
+    my $id = request('POST', '/run/sales', 202)->{id};
+    my ($call, $conn) = viewer("/watch/$id/short");
+    $call->cancel;
+    ok $timer->is_cancelled, 'the timer belonged to that viewer';
+    is scalar keys %{$conn->{end_future}}, 0, 'observer released';
+    is request('GET', '/state', 200)->{waiting}, 0;
+    ok !$ledger->is_ready, 'the worker still owns the batch';
+    like warnings { $ledger->done({rows => []}) }, [qr/committed/];
+};
+
+subtest 'clock failure keeps its category and detail' => sub {
+    my $id = request('POST', '/run/sales', 202)->{id};
+    my ($call, $conn) = viewer("/watch/$id/short");
+    my @failure = ("clock failed\n", 'clock', 10);
+    $timer->fail(@failure);
+    is [$call->failure], \@failure;
+    is scalar keys %{$conn->{end_future}}, 0;
+    is request('GET', '/state', 200)->{waiting}, 0;
+    ok !$ledger->is_ready;
+    like warnings { $ledger->done({rows => []}) }, [qr/committed/];
+};
+
 subtest 'a middleware send can fail after disconnect' => sub {
     my $id = request('POST', '/run/sales', 202)->{id};
     my $gate = Future->new;

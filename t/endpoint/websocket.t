@@ -5,7 +5,7 @@ $SIG{ALRM} = sub { die "session test timed out\n" };
 alarm 30;
 use Future;
 use Future::AsyncAwait;
-use Future::Interest;
+use Future::Ready qw(select_ready);
 use PAGI::App::Endpoint::WebSocket;
 use PAGI::Response::Text;
 use PAGI::Response::Stream;
@@ -176,9 +176,8 @@ subtest 'a connect hook can stop waiting for shared authentication on disconnect
     my $app = Local::Socket->new(
         connect => async sub {
             my ($ws) = @_;
-            my $interest = Future::Interest->new(until => $ws->connection->end_future);
-            my $admitted = await $interest->observe($auth);
-            await $ws->accept if $admitted && !$ws->is_closed;
+            await select_ready($auth, owned => [$ws->connection->end_future]);
+            await $ws->accept if !$ws->is_closed && $auth->get;
         },
         disconnect => async sub { push @codes, $_[1] },
     )->to_app;

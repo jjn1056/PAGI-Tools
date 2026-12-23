@@ -349,19 +349,21 @@ next update, let the callback resolve a Future. The request handler owns
 the send and unsubscribe. C<subscribe> here returns an async unsubscribe
 callback.
 
+    use Future::Ready qw(select_ready);
+
     await $sse->start;
     return unless $sse->is_started;
-    use Future::Interest;
     my $next = Future->new;
     my $unsubscribe = $feed->subscribe(sub ($item) {
         $next->done($item) unless $next->is_ready;
         return;
     });
     my $ok = eval {
-        my $interest = Future::Interest->new(until => $sse->connection->end_future);
-        my $item = await $interest->observe($next);
-        await $sse->send_event(event => 'update', data => $item)
-            if $sse->is_started && defined $item;
+        await select_ready($next, owned => [$sse->connection->end_future]);
+        if ($sse->is_started) {
+            my $item = $next->get;
+            await $sse->send_event(event => 'update', data => $item) if defined $item;
+        }
         await $sse->close if $sse->is_started;
         1;
     };
@@ -403,24 +405,29 @@ finish the loop and call C<< $sse->close >> instead.
 
 In F<examples/report-room/app.pl> two viewers watch the same SQLite
 transaction. The worker keeps the job and handles its failure even if
-both leave. Each viewer owns one L<Future::Interest>. Once the stream
-has started, the handler can deliver a completed report like this.
+both leave. Each viewer can set its own deadline.
 
-    use Future::Interest;
-    my $display = Future::Interest->new(until => $sse->connection->end_future);
-    my $view = $display->observe($job->{work});
-    my @rows = await $view;
+    use Future::Ready qw(select_ready);
+    use Future::IO;
+
+    my $work = $job->{work};
+    my @ready = await select_ready($work,
+        owned   => [$sse->connection->end_future],
+        timeout => Future::IO->sleep(2),
+    );
     return unless $sse->is_started;
-    if ($display->was_withdrawn($view)) {
+    if (!@ready) {
         await $sse->send_event(event => 'withdrawn', data => 'Stopped waiting.');
+    } elsif ($work->is_failed) {
+        await $sse->send_event(event => 'failed', data => $job->{state}{status});
     } else {
-        await $sse->send_event(event => 'result', data => \@rows);
+        await $sse->send_event(event => 'result', data => [$work->get]);
     }
     await $sse->close if $sse->is_started;
 
-A deadline can call C<< $display->withdraw >> while the viewer is still
-connected. A successful query with no matches sends an empty array.
-See the example for timer cleanup and handling a failed report.
+L<Future::Ready> borrows the job and retires the viewer's private
+observer and timer. An empty C<@ready> means the deadline expired.
+A successful query with no matches sends an empty array.
 
 =head2 Broadcast one job's progress to several tabs
 

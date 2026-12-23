@@ -66,21 +66,14 @@ sub _read_handle_bytes {
 async sub elapsed {
     my ($factory, %args) = @_;
     my $end = $args{until};
-    if ($end->is_ready) {
-        $end->get;
-        return 0;
+    unless ($end->is_ready) {
+        require Future::Ready;
+        my $timer = $factory->();
+        my @ready = await Future::Ready::select_ready($end, timeout => $timer);
+        return 1 unless @ready;
     }
-    require Future::Interest;
-    my $timer = $factory->();
-    my $interest = Future::Interest->new(until => $end);
-    my $wait = $interest->observe($timer);
-    $wait->on_ready(sub {
-        return if $timer->is_ready;
-        # A broken cancellation hook must not strand the awaiting caller.
-        eval { $timer->cancel; 1 } or warn "Timer cancellation failed: $@";
-    });
-    await $wait;
-    return !$interest->was_withdrawn($wait);
+    $end->get;
+    return 0;
 }
 
 sub abort_after {
@@ -212,6 +205,7 @@ Reuse the same end signal throughout a loop. If waiting out a short
 interval is acceptable, just await the sleep and check the connection
 before sending again.
 
+Uses L<Future::Ready> to borrow the end signal across intervals.
 Returns a Future for true when the interval expires while the signal is
 pending, false when the signal ends the wait. A ready signal skips the
 factory. A failed timer or signal fails the wait. Ending the wait cancels

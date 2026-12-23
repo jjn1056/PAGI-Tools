@@ -306,8 +306,9 @@ source. EOF leaves room for trailers or a final event.
 
 A pending read settles before cleanup. Use `on_end` to wake a private
 subscription. For long private timers, see `elapsed` in
-[PAGI::Utils](lib/PAGI/Utils.pm). [Future::Interest](lib/Future/Interest.pm)
-lets a viewer stop waiting for [shared work](examples/response/shared-report.pl).
+[PAGI::Utils](lib/PAGI/Utils.pm). With [Future::Ready](https://metacpan.org/pod/Future::Ready)
+a viewer can stop waiting for a [shared report](examples/response/shared-report.pl)
+while the worker finishes it for everyone else.
 In the [Report room](examples/report-room/README.md), disconnect either
 viewer while a SQLite transaction is in progress, then rejoin to see its
 outcome.

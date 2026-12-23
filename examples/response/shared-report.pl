@@ -5,7 +5,7 @@
 use v5.40;
 use Future::AsyncAwait;
 use Future::IO;
-use Future::Interest;
+use Future::Ready qw(select_ready);
 use PAGI::Lifespan;
 use PAGI::Response::Text;
 
@@ -29,12 +29,13 @@ my $app = async sub ($scope, $receive, $send) {
         $report->on_fail(sub { warn "Report failed: $_[0]" });
     }
 
-    my $interest = Future::Interest->new(until => $conn->end_future);
-    my $text = await $interest->observe($report);
+    my $work = $report;
+    await select_ready($work, owned => [$conn->end_future]);
     return unless $conn->is_connected;
+    my $text = $work->get;
     await PAGI::Response::Text->new(content => $text)->call($scope, $receive, $send);
 };
 
 PAGI::Lifespan->wrap($app, shutdown => async sub ($state) {
-    await $report if $report && !$report->is_ready;
+    await select_ready($report) if $report;
 });

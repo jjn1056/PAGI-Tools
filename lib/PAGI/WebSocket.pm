@@ -409,15 +409,18 @@ L<PAGI::Spec::Www/Removing a callback>.
 Here the catalog owns the lookup and observes any failure even if all
 its customers leave. Each handler can stop waiting independently.
 
-    use Future::Interest;
+    use Future::Ready qw(select_ready);
 
-    my $interest = Future::Interest->new(until => $ws->connection->end_future);
+    my $end = $ws->connection->end_future;
     await $ws->each_text(async sub ($sku) {
-        my $product = await $interest->observe($catalog->lookup($sku));
+        my $lookup = $catalog->lookup($sku);
+        await select_ready($lookup, $end);
         return unless $ws->is_connected;
-        await $ws->send_json($product);
+        await $ws->send_json($lookup->get);
     });
 
+Reuse the same end observer for every message. L<Future::Ready> borrows
+both inputs, so a completed lookup leaves that observer available.
 Check the socket before replying. Await the send separately so
 middleware can finish and report errors even after the tab closes.
 For outgoing feeds, choose C<send_text>, C<send_bytes> or C<send_json>
@@ -436,18 +439,15 @@ In F<examples/websocket/feed.pl> one reader waits for C<bye> for the
 whole session. The reader and the connection can each wake the timer.
 The feed uses L<PAGI::Utils/elapsed> for each private interval.
 
-    my $command = wait_for_bye($ws);
-    my $stop = Future->new;
-    my $wake = sub { $stop->done unless $stop->is_ready };
-    $command->on_ready($wake);
-    my $registration = $ws->connection->on_end($wake);
+    use Future::Ready qw(select_ready);
 
-    while ($ws->is_connected && !$command->is_ready) {
+    my $command = wait_for_bye($ws);
+    my $stop = select_ready($command, owned => [$ws->connection->end_future]);
+    while ($ws->is_connected && !$stop->is_ready) {
         my $item = await $feed->next_item($stop);
-        last if !$ws->is_connected || $command->is_ready || !defined $item;
+        last unless $ws->is_connected && defined $item;
         await $ws->send_json($item);
     }
-    $registration->remove;
     await $command;
 
 This shows the normal path for a feed that runs until stopped. The full

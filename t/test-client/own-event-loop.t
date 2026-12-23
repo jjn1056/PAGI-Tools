@@ -63,4 +63,22 @@ subtest 'an SSE receive' => sub {
     $sse->close;
 };
 
+{
+    package Local::Pending;
+    use parent -norequire, 'Future';
+    our $registrations = 0;
+    sub on_ready { ++$registrations; shift->SUPER::on_ready(@_) }
+}
+
+subtest 'repeated timeouts leave the application available for a later caller' => sub {
+    my $pending = Local::Pending->new;
+    for (1..20) {
+        die 'unexpected completion' if PAGI::Test::_Drive::drive($pending, 0.001);
+    }
+    is $Local::Pending::registrations, 1, 'one callback on the pending operation';
+    $pending->fail("late failure\n", 'audit', 7);
+    ok PAGI::Test::_Drive::drive($pending, 1);
+    is [$pending->failure], ["late failure\n", 'audit', 7];
+};
+
 done_testing;

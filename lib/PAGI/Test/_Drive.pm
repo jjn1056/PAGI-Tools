@@ -3,6 +3,7 @@ package PAGI::Test::_Drive;
 use strict;
 use warnings;
 use Future;
+use Future::Ready qw(select_ready);
 use Time::HiRes ();
 use PAGI::Test::ConnectionState ();
 
@@ -12,24 +13,15 @@ use PAGI::Test::ConnectionState ();
 # I/O before giving up, in seconds.
 our $TIMEOUT = 5;
 
-# Returns 1 once $future is ready, driving Future::IO's event loop for at most
-# $seconds, else 0. ->get on a pending Future blocks only if its class can
-# run a loop, so the wait is joined with a Future::IO sleep: wait_any builds
-# its result in the class of the first subfuture that is not a plain Future,
-# so the sleep goes first, whatever class $future has. Without Future::IO
-# nothing can be waiting on real I/O, so a pending $future cannot progress and
-# this returns 0 at once. A failed $future is the caller's to read.
+# A blocking get drives the timer's loop even when the application uses
+# another loop. Leave the application Future and its outcome to the caller.
 sub drive {
     my ($future, $seconds) = @_;
     return 1 if $future->is_ready;
     return 0 unless eval { require Future::IO; 1 };
 
-    my $waiter = Future->wait_any(
-        Future::IO->sleep($seconds),
-        $future->without_cancel,
-    );
-    eval { $waiter->get };
-    return $future->is_ready ? 1 : 0;
+    my @ready = select_ready($future, timeout => Future::IO->sleep($seconds))->get;
+    return @ready ? 1 : 0;
 }
 
 # The transport may have ended while its application still has cleanup to
