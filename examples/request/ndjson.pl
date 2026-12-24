@@ -49,7 +49,7 @@ package MyApp::NDJSON {
 my %totals = (yes => 0, no => 0, abstain => 0);
 my $app = async sub ($scope, $receive, $send) {
     my $request = PAGI::Request->new(scope => $scope, receive => $receive);
-    PAGI::Exception::HTTP->throw(status_code => 405, headers => [['allow', 'POST']])
+    PAGI::Exception::HTTP->throw(status_code => 405, headers => [Allow => 'POST'])
         unless $request->method eq 'POST';
     my %batch;
     await MyApp::NDJSON->each($request->body_stream, async sub ($vote) {

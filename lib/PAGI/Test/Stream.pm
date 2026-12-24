@@ -128,17 +128,21 @@ PAGI::Test::Stream - an HTTP response read as it's sent, which the client can le
 
 =head1 SYNOPSIS
 
+    use v5.40;
+    use Test2::V0;
     use PAGI::Test::Client;
 
+    my $app = do './examples/response/stream.pl' or die $@ || $!;
     my $client = PAGI::Test::Client->new(app => $app);
     my $feed = $client->stream('/feed');
 
-    is $feed->receive_chunk, "hello\n", 'the first chunk';
-    is $client->get('/publish?hi')->text, 'published', 'another request meanwhile';
+    like $feed->receive_chunk, qr/Following the feed/, 'the first chunk';
+    like $client->get('/publish?message=hi')->text, qr/to 1 follower/, 'another request meanwhile';
     is $feed->receive_chunk, "hi\n", 'which the feed sends on';
 
     $feed->close;                     # the client leaves
     ok !$feed->response->body_complete, 'the response never completed';
+    done_testing;
 
 =head1 DESCRIPTION
 

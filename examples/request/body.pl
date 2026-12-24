@@ -9,6 +9,7 @@ use PAGI::Middleware::ErrorHandler;
 use PAGI::Request;
 use PAGI::Response;
 use PAGI::Response::Text;
+use PAGI::Utils qw(with_middleware);
 
 my $app = async sub ($scope, $receive, $send) {
     die "unsupported scope type: $scope->{type}\n" unless $scope->{type} eq 'http';
@@ -19,11 +20,14 @@ my $app = async sub ($scope, $receive, $send) {
         $response = PAGI::Response->new(content => $bytes, content_type => 'application/octet-stream');
     } else {
         $response = PAGI::Response::Text->new(
-            status => 405, headers => [['allow', 'POST']], content => "Use POST to echo a body.\n",
+            status => 405, headers => [Allow => 'POST'], content => "Use POST to echo a body.\n",
         );
     }
     await $response->call($scope, $receive, $send);
 };
 
-my $limited = PAGI::Middleware::BodyLimit->new(max_bytes => 1024 * 1024)->wrap($app);
-PAGI::Middleware::ErrorHandler->new->wrap($limited);
+with_middleware(
+    $app,
+    PAGI::Middleware::ErrorHandler->new,
+    PAGI::Middleware::BodyLimit->new(max_bytes => 1024 * 1024),
+);

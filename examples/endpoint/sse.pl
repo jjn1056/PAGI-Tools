@@ -3,6 +3,8 @@
 # curl -N -H 'Accept: text/event-stream' http://127.0.0.1:5000/presence
 # Open a second curl connection to see both subscribers receive a presence
 # event with data 2. Stop one curl and the remaining subscriber receives 1.
+# Each worker has its own watchers hash. If the two connections reach
+# different workers, both see 1. See "Why run one worker?" in examples/README.md.
 # For a separate subscription per client, try:
 # curl -N -H 'Accept: text/event-stream' http://127.0.0.1:5000/feed
 use v5.40;
@@ -19,7 +21,7 @@ package Presence {
 
     async sub publish_count ($self) {
         my @streams = values %{$self->watchers};
-        my @sends = map { $_->send_event(event => 'presence', data => scalar @streams) } @streams;
+        my @sends = map { $_->send_text(scalar @streams, event => 'presence') } @streams;
         await Future->wait_all(@sends);
         for my $send (@sends) {
             warn "Presence update failed: " . $send->failure if $send->is_failed;
@@ -55,6 +57,7 @@ package Bulletin {
 
 package Bulletins {
     use parent 'PAGI::App::Endpoint::SSE';
+    # Each worker can look up its own subscriptions for on_disconnect.
     use Class::Tiny { subscriptions => sub { {} } };
     use Future::AsyncAwait;
     use Scalar::Util qw(refaddr);
@@ -73,7 +76,6 @@ package Bulletins {
     }
 }
 
-# The count is local to this worker.
 my $map = PAGI::App::URLMap->new;
 $map->mount('/presence' => Presence->new);
 $map->mount('/feed' => Bulletins->new);

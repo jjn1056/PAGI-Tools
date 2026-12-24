@@ -12,9 +12,9 @@ use PAGI::Utils ();
 # request, in call, so a file replaced on disk is served as it is now.
 sub prepare {
     my ($self, $args) = @_;
-    my $path = PAGI::Utils::stringified($args->{path}, 'path');
+    my $path = defined $args->{path} ? "$args->{path}" : '';
     Carp::croak('path is required: the absolute path of the file to send')
-        unless defined $path && length $path;
+        unless length $path;
     Carp::croak('path contains a NUL byte') if $path =~ /\0/;
     Carp::croak("path must be absolute: the server opens it, not your working directory (use File::Spec->rel2abs)")
         unless File::Spec->file_name_is_absolute($path);
@@ -256,8 +256,8 @@ sends the file, and there's no body of yours to run or cancel.
 
 Required. The file, as an absolute path: the server opens it, not your
 process's working directory, so a relative path dies (make one absolute
-with C<< File::Spec->rel2abs >>). An object that overloads stringification,
-such as L<Path::Tiny>, is its string.
+with C<< File::Spec->rel2abs >>). C<new> saves the string value of the
+path, so you can pass a L<Path::Tiny> object.
 
 =item filename
 
@@ -499,11 +499,11 @@ browser or a cache may guess, and keep using its copy for a while without
 asking, often a tenth of the time since Last-Modified (RFC 9111 4.2.2). To
 have it ask every time, and get a 304 when nothing has changed:
 
-    PAGI::Response::File->new(path => $path, headers => [['cache-control', 'no-cache']]);
+    PAGI::Response::File->new(path => $path, headers => ['Cache-Control' => 'no-cache']);
 
 To let it keep a copy for an hour without asking:
 
-    PAGI::Response::File->new(path => $path, headers => [['cache-control', 'max-age=3600']]);
+    PAGI::Response::File->new(path => $path, headers => ['Cache-Control' => 'max-age=3600']);
 
 The ETag and Last-Modified both come from the file's modification time, so
 they're the same on every server only if the file's time is: deploy with

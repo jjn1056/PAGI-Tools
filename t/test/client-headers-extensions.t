@@ -115,11 +115,8 @@ subtest "the app's own Date header is preserved, not overwritten" => sub {
 
     my $res = PAGI::Test::Client->new(app => $app)->get('/');
 
-    # header() returns the LAST matching value -- if the mock wrongly
-    # appended a second, freshly-generated Date after the app's own, this
-    # would return that fresh value instead of the fixed string below.
-    is $res->header('date'), 'Sun, 06 Nov 1994 08:49:37 GMT',
-        "app-supplied Date preserved verbatim, not superseded by a synthesized one";
+    is $res->headers->get_single('Date'), 'Sun, 06 Nov 1994 08:49:37 GMT',
+        'the application supplied the only Date field';
 };
 
 subtest 'a response carrying Upgrade gains the Connection: upgrade companion' => sub {
@@ -143,9 +140,8 @@ subtest 'a response carrying Upgrade gains the Connection: upgrade companion' =>
     # RFC 9110 obliges any Upgrade sender to pair it with Connection:
     # upgrade; per the PAGI spec the server supplies the token itself
     # after stripping the app's own Connection header.
-    my @conn = grep { lc($_->[0]) eq 'connection' } @{ $res->{headers} };
-    is scalar @conn, 1, 'exactly one Connection header';
-    is $conn[0][1], 'upgrade', 'it carries the server-supplied upgrade token';
+    is_deeply $res->headers->get_all('Connection'), ['upgrade'],
+        'exactly one Connection field with the server-supplied upgrade token';
     is $res->header('upgrade'), 'websocket', 'the Upgrade header itself survives';
     is scalar(grep { /connection-specific header/ } @warnings), 1,
         "the app's own Connection header still warned once when stripped";

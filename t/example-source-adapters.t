@@ -21,8 +21,8 @@ for my $path (qw(/feed /feed-10s)) {
     local *Future::IO::sleep = sub { $deadline };
     my $stream = $client->stream($path);
     like $stream->receive_chunk, qr/Following/;
-    like $client->get('/publish?hello')->content, qr/to 1 follower/;
-    is $stream->receive_chunk, "hello\n";
+    like $client->get('/publish?message=hi+%26+hello&other=ignored')->content, qr/to 1 follower/;
+    is $stream->receive_chunk, "hi & hello\n";
     if ($path eq '/feed') { $stream->close } else { $deadline->done }
     ok $stream->is_closed;
     is [splice @log], ["feed ended: disconnected\n"];

@@ -20,6 +20,11 @@ sub sent_headers { [grep { $_->[0] ne 'date' } @{ $_[0]->header_pairs }] }
 }
 
 {
+    package Local::Count;
+    use overload '0+' => sub { 42 }, fallback => 1;
+}
+
+{
     package Local::Broken;
     use overload q{""} => sub { die "no name today\n" };
     sub new { bless {}, shift }
@@ -65,14 +70,13 @@ subtest 'a text type you give says the body is UTF-8, as Starlette does' => sub 
 
 subtest 'an object that stringifies: its string, encoded' => sub {
     is(PAGI::Response::Text->new(content => Local::Name->new)->body, "Jos\xc3\xa9", 'the string, as UTF-8');
+    my $count = bless {}, 'Local::Count';
+    my $text = PAGI::Response::Text->as_text($count);
+    ok !ref $text, 'as_text returns a string';
+    is $text, '42', 'Perl can fall back to numeric overload';
 };
 
-subtest 'content that is not text dies at new' => sub {
-    like(dies { PAGI::Response::Text->new(content => []) },
-        qr/\Acontent must be a string, or an object that stringifies at \Q${\ __FILE__}\E line/,
-        'an array reference: says what to give, at your line');
-    like(dies { PAGI::Response::Text->new(content => bless {}, 'Local::Plain') }, qr/\Acontent must be a string/,
-        'an object that does not stringify');
+subtest 'stringification and encoding errors reach the caller at new' => sub {
     is(dies { PAGI::Response::Text->new(content => Local::Broken->new) }, "no name today\n",
         "an object whose stringification dies: its own error, untouched");
     like(dies { PAGI::Response::Text->new(content => "\x{D800}") }, qr/\A"\\x\{d800\}" does not map to UTF-8 at /,
@@ -95,7 +99,6 @@ subtest 'content that is not text dies at new' => sub {
 subtest 'as_text and encode_text: the body in two steps, a subclass overrides either' => sub {
     is(PAGI::Response::Text->as_text(undef), '', 'as_text: no content is empty');
     is(PAGI::Response::Text->as_text(Local::Name->new), "Jos\x{e9}", 'as_text: an object that stringifies, as characters');
-    like(dies { PAGI::Response::Text->as_text([]) }, qr/\Acontent must be a string/, 'as_text: any other reference dies');
     is(PAGI::Response::Text->encode_text("Jos\x{e9}"), "Jos\xc3\xa9", 'encode_text: characters as UTF-8 bytes');
     like(dies { PAGI::Response::Text->encode_text("\x{D800}") }, qr/does not map to UTF-8/,
         "encode_text: a character UTF-8 can't carry dies");

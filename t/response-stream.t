@@ -426,6 +426,7 @@ subtest 'writer_class: a subclass gives the body a writer of its own' => sub {
 subtest 'pipe_from: every chunk of a source until undef, waiting on each' => sub {
     {
         package Local::Source;
+        sub next_item { die "a writer reads chunks\n" }
         sub new { my ($class, @chunks) = @_; return bless [@chunks], $class }
         sub next_chunk { my ($self) = @_; return shift(@$self) // Future->done(undef) }
     }
@@ -441,6 +442,55 @@ subtest 'pipe_from: every chunk of a source until undef, waiting on each' => sub
     is [map { $stream->receive_chunk } 1 .. 3], ['c', '!', undef], 'until undef, then the body goes on';
     is $source, ['never'], 'nothing pulled after the undef';
 };
+
+subtest 'pipe_from via owns the write and paces the next read' => sub {
+    my $gate = Future->new;
+    my $source = Local::Source->new(map { Future->done($_) } ('', '0', "\xc3", "\xa9", undef));
+    my @seen;
+    my $stream = PAGI::Test::Client->new(app => PAGI::Response::Stream->new(body => async sub {
+        my ($writer) = @_;
+        await $writer->pipe_from($source, via => async sub {
+            my ($bytes) = @_;
+            push @seen, $bytes;
+            await $writer->write($bytes eq '0' ? 'zero' : $bytes);
+            await $gate if $bytes eq '0';
+        });
+        await $writer->write('!');
+    }))->stream('/');
+
+    is $stream->receive_chunk, 'zero', 'only the callback writes';
+    is \@seen, ['0'], 'empty chunks skipped';
+    is scalar @$source, 3, 'no read ahead while the callback is busy';
+    $gate->done;
+    is [map { $stream->receive_chunk } 1 .. 4], ["\xc3", "\xa9", '!', undef],
+        'split bytes stay intact and EOF leaves room for a final write';
+    is \@seen, ['0', "\xc3", "\xa9"];
+};
+
+for my $when (qw(immediate after_disconnect)) {
+    subtest "pipe_from via propagates a callback failure ($when)" => sub {
+        my $source = Local::Source->new(Future->done('first'), Future->done('second'));
+        my $pending = Future->new;
+        my $outcome;
+        my $body = tracked(\$outcome, sub {
+            return $_[0]->pipe_from($source, via => sub {
+                die "write failed\n" if $when eq 'immediate';
+                return $pending;
+            });
+        });
+        my ($call, $sent, $conn) = call_recorded(PAGI::Response::Stream->new(body => $body));
+        if ($when eq 'after_disconnect') {
+            $conn->_mark_disconnected('client_closed');
+            ok !$pending->is_ready && !$call->is_ready && !defined $outcome;
+            $pending->fail("write failed\n", 'archive', 42);
+        }
+        is $sent, [], 'no default write';
+        is scalar @$source, 1, 'no second read';
+        is $outcome, 'failed';
+        is $body->{closes}, 1, 'owner cleans up once';
+        is [$call->failure], $when eq 'immediate' ? ["write failed\n"] : ["write failed\n", 'archive', 42];
+    };
+}
 
 subtest 'pipe_from leaves cleanup to the source owner' => sub {
     {
@@ -925,7 +975,7 @@ subtest 'the streaming example owns the subscription while its greeting is pendi
     plan skip_all => 'example requires Perl 5.40' if $] < 5.040;
     my $app = do './examples/response/stream.pl' or die $@ || $!;
     my $client = PAGI::Test::Client->new(app => $app);
-    my $greeting = "Following the feed; publish with /publish?your-message\n";
+    my $greeting = "Following the feed. Publish with /publish?message=hello\n";
     for my $fail (0, 1) {
         my $connection = PAGI::Test::ConnectionState->new;
         my ($send, $sent) = recording_send();
@@ -938,19 +988,19 @@ subtest 'the streaming example owns the subscription while its greeting is pendi
         my $held = $sent->[1]{future};
         is warnings { $connection->_mark_disconnected('client_closed') }, [];
         ok !$held->is_ready && !$call->is_ready, 'middleware still holds the greeting';
-        like $client->get('/publish?hi')->content, qr/to 1 follower/;
+        like $client->get('/publish?message=hi')->content, qr/to 1 follower/;
         my $error = bless {}, 'Local::Greeting';
         my $warnings = warnings { $fail ? $held->fail($error) : $held->done };
         is $warnings, [$fail ? "feed ended: failed\n" : "feed ended: disconnected\n"];
         if ($fail) { is scalar $call->failure, exact_ref($error) }
         else { ok $call->is_done }
         is scalar @$sent, 2;
-        like $client->get('/publish?hi')->content, qr/to 0 follower/;
+        like $client->get('/publish?message=hi')->content, qr/to 0 follower/;
     }
 
     my $live = $client->stream('/feed');
     is $live->receive_chunk, $greeting, 'a new follower starts with the same greeting';
-    $client->get('/publish?Gr%C3%BC%C3%9Fe+%F0%9F%8C%8D');
+    $client->get('/publish?message=Gr%C3%BC%C3%9Fe+%F0%9F%8C%8D');
     is $live->receive_chunk, "Gr\xc3\xbc\xc3\x9fe \xf0\x9f\x8c\x8d\n", 'each publication is one UTF-8 line';
     is warnings { $live->close }, ["feed ended: disconnected\n"], 'the waiting subscription closes too';
 };

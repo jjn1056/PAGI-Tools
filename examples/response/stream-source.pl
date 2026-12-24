@@ -4,14 +4,14 @@
 #
 #   /feed       messages as they're published, until the client leaves
 #   /feed-10s   the same, given up after ten seconds
-#   /publish    sends the query string, as text, to everyone following the feed
+#   /publish    sends the message parameter to everyone following the feed
 #
 # For a byte source see /download in stream.pl. For an NDJSON item cursor
 # see /people in ndjson-source.pl.
 #
-#   pagi-server -I lib --app examples/response/stream-source.pl --port 5000
+#   pagi-server -I lib --workers 1 --app examples/response/stream-source.pl --port 5000
 #   curl -N http://localhost:5000/feed             # waits; leave with Ctrl-C
-#   curl 'http://localhost:5000/publish?Gr%C3%BC%C3%9Fe%20%F0%9F%8C%8D'   # from another terminal: Grüße 🌍
+#   curl -G --data-urlencode 'message=Grüße 🌍' http://localhost:5000/publish
 #   curl -N http://localhost:5000/feed-10s
 #
 # Each close logs the stream outcome to the server's STDERR.
@@ -21,12 +21,12 @@ use utf8;
 use Future;
 use Future::AsyncAwait;
 use PAGI::Utils qw(abort_after);
-use Encode ();
+use PAGI::HTTPConnection;
 use PAGI::Response::Text;
 use PAGI::Response::Stream;
 
-# One feed for the whole application. Each client that follows it gets a
-# subscription of its own, so a client leaving cancels only its own wait.
+# One feed per worker. /publish reaches only this worker's subscribers.
+# Each client has its own subscription, so leaving ends only its own wait.
 package Feed {
     use Scalar::Util ();
 
@@ -84,7 +84,7 @@ package Feed::Follower {
     async sub produce ($self, $writer) {
         my $sub = $self->{subscription};
         $self->{registration} = $writer->connection->on_end(sub { $sub->stop });
-        await $writer->write("Following the feed; publish with /publish?your-message\n");
+        await $writer->write("Following the feed. Publish with /publish?message=hello\n");
         while ($writer->is_connected) {
             my $message = await $sub->next;
             last unless $writer->is_connected && defined $message;
@@ -108,14 +108,6 @@ sub follow_feed () {
     );
 }
 
-# The query string is bytes, percent-escaped: unescape it, then decode the
-# UTF-8 to characters (a malformed byte becomes U+FFFD).
-sub message_from ($query) {
-    $query =~ tr/+/ /;
-    $query =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ge;
-    return Encode::decode('UTF-8', $query);
-}
-
 my $app = async sub ($scope, $receive, $send) {
     die "unsupported scope type: $scope->{type}\n" unless $scope->{type} eq 'http';
     my $path = $scope->{path};
@@ -132,7 +124,8 @@ my $app = async sub ($scope, $receive, $send) {
         $response = follow_feed();
     }
     elsif ($path eq '/publish') {
-        my $message = message_from($scope->{query_string} // '');
+        my $conn = PAGI::HTTPConnection->new(scope => $scope);
+        my $message = $conn->query_param('message') // '';
         my $count = $feed->publish($message);
         $response = PAGI::Response::Text->new(content => "Published “$message” to $count follower(s)\n");
     }

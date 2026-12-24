@@ -237,6 +237,12 @@ subtest 'text decoding with charset' => sub {
     );
     is $res3->text, "Héllo Wörld", 'text handles quoted charset';
 
+    my $quoted = captured_response(
+        headers => [['Content-Type', 'text/plain; note="charset=ISO-8859-1"; charset=UTF-8']],
+        body => "caf\xc3\xa9",
+    );
+    is $quoted->text, "caf\x{e9}", 'ignore charset inside another parameter';
+
     # No charset defaults to UTF-8
     my $res4 = captured_response(
         status  => 200,
@@ -258,6 +264,20 @@ subtest 'text decoding with charset' => sub {
         body   => '',
     );
     is $res6->text, '', 'empty body returns empty string';
+};
+
+subtest 'captured headers retain the values sent even if the application reuses its pairs' => sub {
+    my $pairs = [['Set-Cookie', 'a=1'], ['set-cookie', 'b=2']];
+    my $response = captured_response(headers => $pairs);
+    $pairs->[0][1] = 'changed';
+    is $response->header_pairs, [['Set-Cookie', 'a=1'], ['set-cookie', 'b=2']], 'original spelling';
+    is $response->header('set-cookie'), 'a=1', 'first value';
+    is $response->header_all('SET-COOKIE'), ['a=1', 'b=2'], 'all values';
+    my $headers = $response->headers;
+    isa_ok $headers, 'PAGI::Headers';
+    is $headers->get_all('set-cookie'), ['a=1', 'b=2'];
+    is $headers->get_single('set-cookie'), undef, 'repeated field is ambiguous';
+    is(PAGI::Test::Response->new(events => [])->headers->get_all('date'), [], 'no response start');
 };
 
 subtest 'header_pairs keeps every header, in order' => sub {

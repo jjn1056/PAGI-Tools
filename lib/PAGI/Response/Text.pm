@@ -4,7 +4,6 @@ use v5.24;
 use warnings;
 use parent 'PAGI::Response';
 use Encode ();
-use PAGI::Utils ();
 
 sub prepare {
     my ($self, $args) = @_;
@@ -18,11 +17,10 @@ sub prepare_body {
     return $self->encode_text($self->as_text($args->{content}));
 }
 
-# The content as characters: no content is empty, and an object that
-# stringifies is its string. Any other reference isn't text.
+# Subclasses can format the original value before encoding.
 sub as_text {
     my ($self, $content) = @_;
-    return PAGI::Utils::stringified($content, 'content') // '';
+    return defined $content ? "$content" : '';
 }
 
 # Encode in the charset named in the generated Content-Type.
@@ -102,13 +100,12 @@ As L<PAGI::Response>'s, with these differences.
 
 =item content
 
-Characters, encoded in the selected charset when you build the response; C<undef>, or none,
-is an empty body. An object that overloads stringification is its string.
-Any other reference dies at C<new>, as does a character the selected
-encoding cannot represent.
+Give characters. C<new> stringifies the value and encodes it in the
+selected charset. Missing or undefined content gives an empty body.
+If the charset cannot represent a character, C<new> dies.
 
-Give characters, not bytes you've encoded already: those would be encoded a
-second time. For bytes, use L<PAGI::Response>.
+For bytes you've already encoded, use L<PAGI::Response> to avoid encoding
+them twice. For structured data, use L<PAGI::Response::JSON>.
 
 =item charset
 
@@ -143,10 +140,9 @@ for turning those characters into bytes.
 
     my $text = $response->as_text($content);
 
-The content as characters: C<undef> is empty, and an object that overloads
-stringification is its string. Any other reference dies. A format whose
-content isn't a string overrides this to make the text; see
-L</A text format of your own>.
+Returns C<"$content"> for a defined value and an empty string for C<undef>.
+Override this method to format the original value before encoding.
+See L</A text format of your own>.
 
 =head2 encode_text
 

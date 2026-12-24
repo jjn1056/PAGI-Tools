@@ -476,6 +476,17 @@ subtest q{the head decides: what a subclass sets before SUPER::start is what its
     }
 }
 
+subtest 'the head matches names in any case and replaces every occurrence' => sub {
+    my $head = PAGI::Response::Head->new(status => 200, headers => [['etag', 'old']]);
+    $head->set('ETag', 'new');
+    is $head->header('ETAG'), 'new';
+    is $head->header_all('etag'), ['new'];
+    $head->add('Vary', 'Origin')->add('vary', 'Accept');
+    is $head->header_all('VARY'), ['Origin', 'Accept'];
+    $head->remove('VaRy');
+    is $head->event->{headers}, [['etag', 'new']];
+};
+
 subtest q{headers for a subclass author: one value read plainly, and no field sent twice} => sub {
     my (undef, $sent) = recorded(Local::Echo->new(content => q{hi}, headers => [[Vary => q{a}], [Vary => q{b}]]));
     is \@Local::Echo::read, [q{text/plain; charset=utf-8}, undef, [q{a}, q{b}], q{a}],

@@ -14,7 +14,7 @@ sub location { get(PAGI::Response::Redirect->new(url => $_[0]))->header('locatio
 
 {
     package Local::URL;
-    use overload '""' => sub { $_[0]{url} };
+    use overload '""' => sub { ++$_[0]{calls}; $_[0]{url} };
     sub new { my ($class, $url) = @_; bless { url => $url }, $class }
 }
 
@@ -43,7 +43,12 @@ subtest 'a valid URL is left as it is' => sub {
                  "/x;y=1/(z)!*'+,\$") {
         is location($url), $url, $url;
     }
-    is location(Local::URL->new('/from/an/object')), '/from/an/object', 'an object that stringifies';
+};
+
+subtest 'a URL object supplies the Location' => sub {
+    my $url = Local::URL->new('/a b');
+    is location($url), '/a%20b', 'the URL is escaped';
+    is $url->{calls}, 1, 'one conversion per redirect';
 };
 
 subtest 'a line break cannot start a header of its own' => sub {
@@ -53,9 +58,6 @@ subtest 'a line break cannot start a header of its own' => sub {
 subtest 'what new refuses' => sub {
     like dies { PAGI::Response::Redirect->new }, qr/\Aurl is required: /, 'no url';
     like dies { PAGI::Response::Redirect->new(url => '') }, qr/\Aurl is required: /, 'an empty url';
-    like dies { PAGI::Response::Redirect->new(url => []) },
-        qr/\Aurl must be a string, or an object that stringifies at \Q${\ __FILE__}\E line/,
-        'a plain reference';
     for my $status (200, 304, 404) {
         like dies { PAGI::Response::Redirect->new(url => '/x', status => $status) },
             qr/\Astatus $status isn't a redirect: use 301, 302, 303, 307 or 308/, "status $status";
@@ -87,6 +89,15 @@ subtest 'other headers, and cookies' => sub {
     my $res = get($response);
     is $res->header('cache-control'), 'no-store', 'yours';
     like $res->header('set-cookie'), qr/\Asession=abc;/, 'a cookie, as after a login';
+};
+
+subtest 'the search example keeps the whole search term in one parameter' => sub {
+    skip_all 'example uses Perl 5.40' if $] < 5.040;
+    my $app = do './examples/response/redirect.pl' or die $@ || $!;
+    my $client = PAGI::Test::Client->new(app => $app);
+    my $res = $client->post('/search?%71=caf%C3%A9+%26+%23perl&other=ignored');
+    is $res->status, 303;
+    is $res->header('location'), '/results?q=caf%C3%A9%20%26%20%23perl';
 };
 
 done_testing;

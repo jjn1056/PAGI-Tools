@@ -269,15 +269,18 @@ C<offset> and C<length> when you gave them.
 
 =head2 A download made in memory
 
-Build the data, encode it, open a handle on it, and send it under a name. A
-handle on a string reads bytes, so encode characters first:
+Ask L<Text::CSV> to write UTF-8 bytes into a string. It quotes the city
+containing a comma. Open a handle on those bytes and send the report
+as a download.
 
     use v5.40;
     use utf8;
+    use Text::CSV qw(csv);
+    use PAGI::Response::Filehandle;
 
-    my $csv = join '', map { join(',', @$_) . "\n" } ['name', 'city'], ['Zoë', 'Zürich'];
-    utf8::encode($csv);
-    open my $fh, '<', \$csv or die "can't open the report: $!\n";
+    my @rows = (['name', 'city'], ['Zoë', 'Zürich, Switzerland']);
+    csv(in => \@rows, out => \my $bytes, encoding => 'UTF-8');
+    open my $fh, '<:raw', \$bytes or die "can't open the report: $!\n";
     await PAGI::Response::Filehandle->new(
         fh           => $fh,
         content_type => 'text/csv; charset=utf-8',
@@ -291,7 +294,7 @@ handle on a string reads bytes, so encode characters first:
     # transfer-encoding: chunked
 
 An in-memory handle has no size to send, so the body goes chunked. If you
-want a Content-Length, give C<< length => length $csv >>, the bytes.
+want a Content-Length, give C<< length => length $bytes >>.
 
 =head2 A temporary file nobody else can see
 

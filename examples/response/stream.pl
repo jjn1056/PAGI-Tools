@@ -10,14 +10,14 @@
 #   /batch      three concurrent writes, joined before returning
 #   /combined   two reports, each released by their common producer
 #   /feed-10s   follow the feed with a ten-second connection deadline
-#   /publish    sends the query string, as text, to everyone following the feed
+#   /publish    sends the message parameter to everyone following the feed
 #
-#   pagi-server --app examples/response/stream.pl --port 5000
+#   pagi-server --workers 1 --app examples/response/stream.pl --port 5000
 #   curl -N http://localhost:5000/count
 #   curl --raw -i http://localhost:5000/download   # --raw shows the trailers
 #   curl -N http://localhost:5000/events
 #   curl -N http://localhost:5000/feed             # waits; leave with Ctrl-C
-#   curl 'http://localhost:5000/publish?Gr%C3%BC%C3%9Fe%20%F0%9F%8C%8D'   # from another terminal: Grüße 🌍
+#   curl -G --data-urlencode 'message=Grüße 🌍' http://localhost:5000/publish
 #   curl -N http://localhost:5000/feed-10s
 #
 # How each feed subscription ended is logged to the server's STDERR. Text goes out as
@@ -28,44 +28,32 @@ use utf8;
 use Future;
 use Future::AsyncAwait;
 use Future::IO;
+use Digest::SHA ();
 use PAGI::Utils qw(abort_after elapsed);
 use Encode ();
+use PAGI::HTTPConnection;
 use PAGI::Response::Text;
 use PAGI::Response::Stream;
 use PAGI::Response::NDJSON;
 
-# A file read a chunk at a time, keeping a SHA-256 and a count of what it
-# has given: pipe_from relays it, and its trailers say what was sent.
+# The source reads bytes. The /download handler decides what to do with them.
 package FileSource {
     use Future::AsyncAwait;
-    use Digest::SHA ();
 
     sub new ($class, $path) {
         open my $fh, '<:raw', $path or die "can't read $path: $!\n";
-        return bless { fh => $fh, sha => Digest::SHA->new(256), length => 0 }, $class;
+        return bless { fh => $fh }, $class;
     }
 
     async sub next_chunk ($self) {
         my $read = sysread $self->{fh}, my $chunk, 4096;
         die "can't read: $!\n" unless defined $read;
-        return undef unless $read;    # the end of the file
-        $self->{sha}->add($chunk);
-        $self->{length} += $read;
-        return $chunk;
-    }
-
-    # Content-Digest (RFC 9530) is made to be sent as a trailer. The length
-    # goes in a field of our own: Content-Length can't be a trailer.
-    sub trailers ($self) {
-        return [
-            ['content-digest', 'sha-256=:' . $self->{sha}->b64digest . '=:'],
-            ['x-body-length',  $self->{length}],
-        ];
+        return $read ? $chunk : undef;
     }
 }
 
-# One feed for the whole application. Each client that follows it gets a
-# subscription of its own, so a client leaving cancels only its own wait.
+# One feed per worker. /publish reaches only this worker's subscribers.
+# Each client has its own subscription, so leaving ends only its own wait.
 package Feed {
     use Scalar::Util ();
 
@@ -92,7 +80,7 @@ package Feed::Subscription {
 
     sub new ($class, $feed) {
         # Send the greeting first, including when a message arrives during that write.
-        return bless { feed => $feed, queue => ['Following the feed; publish with /publish?your-message'] }, $class;
+        return bless { feed => $feed, queue => ['Following the feed. Publish with /publish?message=hello'] }, $class;
     }
 
     async sub next_chunk ($self) {
@@ -204,14 +192,6 @@ package CombinedReport {
     }
 }
 
-# The query string is bytes, percent-escaped: unescape it, then decode the
-# UTF-8 to characters (a malformed byte becomes U+FFFD).
-sub message_from ($query) {
-    $query =~ tr/+/ /;
-    $query =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ge;
-    return Encode::decode('UTF-8', $query);
-}
-
 my $app = async sub ($scope, $receive, $send) {
     die "unsupported scope type: $scope->{type}\n" unless $scope->{type} eq 'http';
     my $path = $scope->{path};
@@ -242,8 +222,18 @@ my $app = async sub ($scope, $receive, $send) {
             has_trailers => 1,
             body         => async sub ($writer) {
                 my $file = FileSource->new(__FILE__);    # the request's own source
-                await $writer->pipe_from($file);
-                $writer->set_trailers($file->trailers) if $writer->is_connected;
+                my ($sha, $length) = (Digest::SHA->new(256), 0);
+                await $writer->pipe_from($file, via => sub ($bytes) {
+                    $sha->add($bytes);
+                    $length += length $bytes;
+                    return $writer->write($bytes);
+                });
+                return unless $writer->is_connected;
+                # Content-Length cannot be a trailer, so use our own field.
+                $writer->set_trailers([
+                    ['content-digest', 'sha-256=:' . $sha->b64digest . '=:'],
+                    ['x-body-length',  $length],
+                ]);
             },
         );
     }
@@ -291,7 +281,8 @@ my $app = async sub ($scope, $receive, $send) {
         );
     }
     elsif ($path eq '/publish') {
-        my $message = message_from($scope->{query_string} // '');
+        my $conn = PAGI::HTTPConnection->new(scope => $scope);
+        my $message = $conn->query_param('message') // '';
         my $count = $feed->publish($message);
         $response = PAGI::Response::Text->new(content => "Published “$message” to $count follower(s)\n");
     }

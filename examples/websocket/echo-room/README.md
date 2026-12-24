@@ -11,6 +11,11 @@ Open <http://127.0.0.1:5000/>. Type a message and press Enter. The server revers
 
 For a code walkthrough, start with `call` in [EchoRoom::App](lib/EchoRoom/App.pm). Follow `http` to see where the app sets the session cookie, or `websocket` and then `echo_socket` to follow one connection from handshake through cleanup. [EchoRoom.pm](lib/EchoRoom.pm) tracks the sockets and echo history that belong to the same browser session.
 
+The page and both session routes share a read-only `PAGI::Headers` object
+for `Cache-Control: no-store`. Each response gets its own copy. Opening a
+new room sets a cookie on the page response. Checking `/session` sends
+the same cache policy without setting the cookie again.
+
 ## Try the connection lifecycle
 
 1. Click **Test reconnect**. The browser closes its socket, reconnects automatically, and shows the same room number and history with a new socket number.
@@ -26,4 +31,15 @@ room=1 socket=1 disconnected code=1000 cause=closed remaining=1 reason="Page lea
 
 The browser tries to send a close frame on page departure. A reload can send the same reason as a tab close. The log includes the peer’s reason when supplied. If a device loses its network, that frame may never arrive. The server then detects a transport failure or a keepalive timeout. The example requests a ping every 15 seconds with a 10-second pong timeout. The connection’s end notification supplies the logged code and cause. The handler removes its visit when it exits, including when a message fails while the peer is still connected. Room numbers can be logged safely without exposing the cookie.
 
-Rooms and history live in one server process. A page visit discards rooms that have had no sockets and no activity for an hour. Restarting the server clears every room.
+## Why reconnects use one worker
+
+The cookie holds a token. The worker that served the page keeps the room
+and its history in memory. If the WebSocket handshake reaches another
+worker, that worker cannot find the token and refuses the connection
+with HTTP 403. A restart clears the rooms. A page visit also discards rooms
+that have had no sockets and no activity for an hour.
+
+To let any worker handle a reconnect, put the session and history in a
+shared store keyed by the token. Keep open sockets in the worker that
+accepted them. When a user clears a session, notify each worker so it
+can close that session's sockets.

@@ -19,10 +19,11 @@ use PAGI::Middleware::BodyLimit;
 use PAGI::Middleware::ErrorHandler;
 use PAGI::Request;
 use PAGI::Response::JSON;
+use PAGI::Utils qw(with_middleware);
 
 my $directory = $ENV{PAGI_UPLOAD_DIR} // File::Spec->tmpdir;
 my $upload = async sub ($scope, $receive, $send) {
-    PAGI::Exception::HTTP->throw(status_code => 405, headers => [['allow', 'POST']])
+    PAGI::Exception::HTTP->throw(status_code => 405, headers => [Allow => 'POST'])
         unless ($scope->{method} // '') eq 'POST';
     my $stream = PAGI::Request->new(scope => $scope, receive => $receive)->body_stream;
     # Local file operations are synchronous. File::Temp owns the partial file.
@@ -46,15 +47,18 @@ my $upload = async sub ($scope, $receive, $send) {
         ->call($scope, $receive, $send);
 };
 
-my $limited = PAGI::Middleware::BodyLimit->new(max_bytes => 65_536)->wrap($upload);
-PAGI::Middleware::ErrorHandler->new(
-    renderer => sub ($error, $scope) {
-        return unless $error isa PAGI::Exception::RequestBody
-            && $error->reason eq 'too_large';
+my $renderer = sub ($error, $scope) {
+    return unless $error isa PAGI::Exception::RequestBody
+        && $error->reason eq 'too_large';
 
-        return PAGI::Response::JSON->new(
-            status  => 413,
-            content => { error => 'upload_too_large' },
-        );
-    },
-)->wrap($limited);
+    return PAGI::Response::JSON->new(
+        status  => 413,
+        content => { error => 'upload_too_large' },
+    );
+};
+
+with_middleware(
+    $upload,
+    PAGI::Middleware::ErrorHandler->new(renderer => $renderer),
+    PAGI::Middleware::BodyLimit->new(max_bytes => 65_536),
+);

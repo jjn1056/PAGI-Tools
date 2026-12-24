@@ -10,10 +10,11 @@ use PAGI::Middleware::BodyLimit;
 use PAGI::Middleware::ErrorHandler;
 use PAGI::Request;
 use PAGI::Response::JSON;
+use PAGI::Utils qw(with_middleware);
 
 my $app = async sub ($scope, $receive, $send) {
     my $req = PAGI::Request->new(scope => $scope, receive => $receive);
-    PAGI::Exception::HTTP->throw(status_code => 405, headers => [['allow', 'POST']])
+    PAGI::Exception::HTTP->throw(status_code => 405, headers => [Allow => 'POST'])
         unless $req->method eq 'POST';
     my $content;
     if ($req->is_json) {
@@ -26,5 +27,8 @@ my $app = async sub ($scope, $receive, $send) {
     await PAGI::Response::JSON->new(content => $content)->call($scope, $receive, $send);
 };
 
-my $limited = PAGI::Middleware::BodyLimit->new(max_bytes => 65_536)->wrap($app);
-PAGI::Middleware::ErrorHandler->new->wrap($limited);
+with_middleware(
+    $app,
+    PAGI::Middleware::ErrorHandler->new,
+    PAGI::Middleware::BodyLimit->new(max_bytes => 65_536),
+);

@@ -222,13 +222,26 @@ error naming both, for the server to report:
 
 =head1 WHERE TO WRAP IT
 
-Wrap the application and any middleware whose errors you want to answer.
-In particular, place ErrorHandler outside L<PAGI::Middleware::BodyLimit>
-to handle a 413 raised before dispatch as well as one raised during a
-read. See L<PAGI::Middleware::BodyLimit/Give both rejection paths the same JSON response>.
+With L<PAGI::Utils/with_middleware>, list ErrorHandler before the layers
+whose errors it should answer.
 
-Its answer goes out through what it was given to send with, so only the
-layers outside it can add a CORS header or a session cookie to the 413.
+    use PAGI::Middleware::RequestId;
+    use PAGI::Middleware::ErrorHandler;
+    use PAGI::Middleware::BodyLimit;
+    use PAGI::Utils qw(with_middleware);
+
+    my $app = with_middleware(
+        $upload,
+        PAGI::Middleware::RequestId->new,
+        PAGI::Middleware::ErrorHandler->new,
+        PAGI::Middleware::BodyLimit->new(max_bytes => 65_536),
+    );
+
+If Content-Length is too large, BodyLimit throws before the upload runs.
+ErrorHandler sends a 413 back through RequestId, so even this reply gets
+an C<X-Request-ID> header. Putting RequestId inside ErrorHandler would
+leave it out of that reply. The same order works when a read fails partway
+through an upload. See L<PAGI::Middleware::BodyLimit/Give both rejection paths the same JSON response>.
 
 =head1 COOKBOOK
 

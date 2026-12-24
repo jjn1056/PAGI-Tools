@@ -82,8 +82,18 @@ and C<wrap> the app when it's there. C<wrap> returns the middleware as an
 application, a code reference. That's how a middleware is configured, kept
 in a list, and applied later, as a builder or a framework does:
 
-    my @middleware = (MyApp::Tag->new(tag => 'blue'), PAGI::Middleware::ErrorHandler->new);
-    $app = $_->wrap($app) for reverse @middleware;   # the first is outermost
+    use PAGI::Utils qw(with_middleware);
+    use PAGI::Middleware::ErrorHandler;
+
+    my @middleware = (
+        MyApp::Tag->new(tag => 'blue'),
+        PAGI::Middleware::ErrorHandler->new,
+    );
+    my $wrapped = with_middleware($app, @middleware);
+
+List the outermost middleware first. Here the request enters MyApp::Tag,
+then ErrorHandler, then the app. See L<PAGI::Utils/with_middleware>
+for an example that also shows the order on the way out.
 
 =back
 

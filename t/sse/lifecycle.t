@@ -80,7 +80,7 @@ subtest 'handshake in progress' => sub {
     like dies { $sse->close->get }, qr/start/i;
     my $start = $sse->start(headers => ['x-job' => 'demo']);
     ok !$sse->is_connected && !$sse->is_closed, 'awaiting start';
-    ok $sse->send('early')->is_failed, 'wait for start before writing events';
+    ok $sse->send_text('early')->is_failed, 'wait for start before writing events';
     $sse->connection->_mark_disconnected('client_closed');
     my @lost = ("lost\n", 'pagi.disconnected', 'client_closed', 'trace');
     $gate->fail(@lost);
@@ -142,7 +142,7 @@ subtest 'concurrent close callers await a single ordered send' => sub {
     is $sse->connection_state, 'closing';
     ok !$sse->is_connected && !$sse->is_closed, 'closing on a live scope';
     ok !$second->is_ready;
-    ok $sse->send('late')->is_failed, 'cannot send after local close';
+    ok $sse->send_text('late')->is_failed, 'cannot send after local close';
     $first->cancel;
     ok !$wire_close->is_cancelled;
     $sse->connection->_mark_complete;
@@ -219,7 +219,7 @@ subtest 'a subclass wraps every send before SUPER::prepare' => sub {
     my $sse = Local::ObservedFeed->new(scope => sse_scope(), events => \@events,
         keepalive_interval => 10, receive => sub { die }, send => sub { Future->done });
     $sse->start->get;
-    $sse->send('ready')->get;
+    $sse->send_text('ready')->get;
     $sse->close->get;
     is \@events, [qw(sse.start sse.keepalive sse.send sse.close)];
 };
@@ -246,7 +246,7 @@ subtest 'a clean close by another sender prevents further events' => sub {
     my $sse = feed(sse_scope(), sub { push @events, $_[0]{type}; Future->done });
     $sse->start->get;
     $sse->connection->_mark_complete;
-    ok $sse->send('late')->is_failed;
+    ok $sse->send_text('late')->is_failed;
     is \@events, ['sse.start'];
 };
 

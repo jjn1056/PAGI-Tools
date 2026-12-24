@@ -12,6 +12,7 @@ use PAGI::Exception::HTTP ();
 use PAGI::Middleware::ErrorHandler;
 use PAGI::Middleware::BodyLimit;
 use PAGI::Response::JSON;
+use PAGI::Utils qw(with_middleware);
 
 package Upload::Request {
     use parent 'PAGI::Request';
@@ -32,7 +33,7 @@ package Upload::Request {
 my $directory = $ENV{PAGI_UPLOAD_DIR} // File::Spec->tmpdir;
 my $app = async sub ($scope, $receive, $send) {
     my $req = Upload::Request->new(scope => $scope, receive => $receive);
-    PAGI::Exception::HTTP->throw(status_code => 405, headers => [['allow', 'POST']])
+    PAGI::Exception::HTTP->throw(status_code => 405, headers => [Allow => 'POST'])
         unless $req->method eq 'POST';
 
     my $source = await $req->body_handle;
@@ -50,5 +51,8 @@ my $app = async sub ($scope, $receive, $send) {
     )->call($scope, $receive, $send);
 };
 
-my $limited = PAGI::Middleware::BodyLimit->new(max_bytes => 16 * 1024 * 1024)->wrap($app);
-PAGI::Middleware::ErrorHandler->new->wrap($limited);
+with_middleware(
+    $app,
+    PAGI::Middleware::ErrorHandler->new,
+    PAGI::Middleware::BodyLimit->new(max_bytes => 16 * 1024 * 1024),
+);

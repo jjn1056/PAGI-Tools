@@ -11,9 +11,6 @@ my %REDIRECT = map { $_ => 1 } qw(301 302 303 307 308);
 
 sub prepare {
     my ($self, $args) = @_;
-    my $url = PAGI::Utils::stringified($args->{url}, 'url');
-    Carp::croak('url is required: where to send the client')
-        unless defined $url && length $url;
     Carp::croak('a redirect has no body: give url, not content') if exists $args->{content};
     return $self->SUPER::prepare($args);
 }
@@ -22,8 +19,10 @@ sub prepare {
 # sent instead.
 sub prepare_headers {
     my ($self, $args, %prepared) = @_;
+    my $url = defined $args->{url} ? "$args->{url}" : '';
+    Carp::croak('url is required: where to send the client') unless length $url;
     my $headers = $self->SUPER::prepare_headers($args, %prepared);
-    PAGI::Utils::add_header_unless_present($headers, location => _location(PAGI::Utils::stringified($args->{url}, 'url')));
+    PAGI::Utils::add_header_unless_present($headers, location => _location($url));
     return $headers;
 }
 
@@ -81,7 +80,7 @@ PAGI::Response::Redirect - a response that sends the client somewhere else
 A redirect is only a 3xx status and a Location header, and you can send one
 with L<PAGI::Response> and no help:
 
-    PAGI::Response->new(status => 303, headers => [[location => $url]]);
+    PAGI::Response->new(status => 303, headers => [Location => $url]);
 
 We provide this class because that's surprisingly easy to get wrong. A URL
 with a space, or any character outside ASCII, has to be percent-encoded, as
@@ -95,26 +94,24 @@ can never start a header of its own.
 
 =head2 Values you put in the URL are yours to encode
 
-Redirect can't tell a C<&> or C<#> you meant from one that came in a value,
-so it leaves every character a URL may contain as it is. A value you put in
-a query or a path, from the request say, you encode first, and Redirect then
-leaves your C<%XX> escapes alone. Without that, a search for C<a&admin=1>
-becomes C<?q=a&admin=1>, a second parameter, and C<x#y> is cut at the C<#>:
+Redirect leaves URL separators like C<&> and C<#> alone. If a search
+term contains C<a&admin=1>, putting it straight into C</results?q=...>
+adds a second parameter. Use C<uri_escape_utf8> from L<URI::Escape> on the
+decoded value before putting it in the URL.
 
-    use Encode ();
+    use PAGI::HTTPConnection;
+    use PAGI::Response::Redirect;
+    use URI::Escape qw(uri_escape_utf8);
 
-    # A value for a query or a path segment: UTF-8, then everything but
-    # the unreserved characters percent-encoded (RFC 3986).
-    sub escape_value ($value) {
-        my $bytes = Encode::encode('UTF-8', $value);
-        $bytes =~ s/([^A-Za-z0-9\-._~])/sprintf '%%%02X', ord $1/ge;
-        return $bytes;
-    }
+    my $conn = PAGI::HTTPConnection->new(scope => $scope);
+    my $q = uri_escape_utf8($conn->query_param('q') // '');
+    my $response = PAGI::Response::Redirect->new(url => "/results?q=$q", status => 303);
 
-    PAGI::Response::Redirect->new(url => '/results?q=' . escape_value($q), status => 303);
+The Location is C</results?q=a%26admin%3D1>. Redirect preserves the
+escapes, so the next request has one search term.
 
-The same goes for a path you take from C<< $scope->{path} >>, which the
-server has decoded: use C<< $scope->{raw_path} >>, still encoded, instead.
+Use the same function for a single path segment. To reuse the entire
+request path, C<< $conn->raw_path >> already has the escapes.
 
 The response has no body; a client follows the Location. If you'd rather
 build the Location yourself, the plain response above is all a redirect is.
@@ -160,12 +157,12 @@ login can carry the session.
 
 =head2 prepare
 
-Checks C<url>, then does L<PAGI::Response>'s steps.
+Rejects C<content>, then calls L<PAGI::Response/prepare>.
 
 =head2 prepare_headers
 
-L<PAGI::Response>'s, then the Location, made from C<url>; one you gave is
-sent instead.
+Stringifies C<url> once and requires a nonempty result. Adds the encoded
+URL to the response headers as Location unless you supplied that header.
 
 =head2 prepare_status
 

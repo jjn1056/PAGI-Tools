@@ -3,6 +3,7 @@ package PAGI::Exception::HTTP;
 use v5.24;
 use warnings;
 use Carp ();
+use PAGI::Headers ();
 use Class::Tiny;   # new, BUILDARGS and BUILD; the fields are this class's own
 use overload
     '""'     => \&_as_string,
@@ -24,7 +25,7 @@ sub BUILD {
         unless $status =~ /\A[45][0-9][0-9]\z/;
     $self->{status_code}    = 0 + $status;
     $self->{client_message} = $args->{client_message};
-    $self->{headers}        = [ map { [@$_] } @{ $args->{headers} // [] } ];
+    $self->{headers}        = PAGI::Headers->as_pairs($args->{headers} // []);
     $self->{cause}          = $args->{cause};
     return;
 }
@@ -103,7 +104,7 @@ PAGI::Exception::HTTP - An HTTP error to throw from deep in an application
     }
 
     PAGI::Exception::HTTP->throw(status_code => 401, client_message => 'Sign in first.',
-        headers => [['www-authenticate', 'Bearer']]);
+        headers => ['WWW-Authenticate' => 'Bearer']);
 
     PAGI::Exception::HTTP->throw(status_code => 503, client_message => 'Notes are resting; try again soon.',
         cause => $@);
@@ -152,9 +153,14 @@ status's reason phrase (C<Not Found>).
 
 =item headers
 
-Optional: headers the answer carries, as C<[[name, value], ...]>, the way
-L<PAGI::Response> takes them. Some statuses need one: a 401 a
-C<WWW-Authenticate>, a 405 an C<Allow>, a 429 or 503 often a C<Retry-After>.
+Optional response headers. As in L<PAGI::Response>, give a flat arrayref,
+an arrayref of pairs or a L<PAGI::Headers> object. For example, a 401
+can offer more than one authentication scheme.
+
+    PAGI::Exception::HTTP->throw(status_code => 401, headers => [
+        ['WWW-Authenticate', 'Bearer'],
+        ['WWW-Authenticate', 'Basic realm="notes"'],
+    ]);
 
 =item cause
 

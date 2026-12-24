@@ -62,7 +62,7 @@ jobs:
       - name: Install modules the tests skip without
         run: >
           cpanm --notest --mirror https://cpan.metacpan.org --mirror-only
-          Future::IO Future::IO::Impl::IOAsync MooseX::NonMoose Template Crypt::JWT
+          Future::IO Future::IO::Impl::IOAsync MooseX::NonMoose Template Crypt::JWT HTML::Escape Text::CSV
 
       # PAGI::Server needs Net::HTTP2::nghttp2 0.011. Until the CPAN mirrors
       # carry it, the pinned commit is the 0.011 tree from the binding's repo,

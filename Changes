@@ -2,6 +2,14 @@
 
 Unreleased
 
+  - PAGI::SSE replaces send with send_text. Both send_text and
+    send_json accept event, id and retry and call send_event once.
+    Pass prepared text to send_event. Use send_json for references
+    that previously triggered automatic JSON encoding. See UPGRADING.md.
+  - Text and HTML content, file paths, redirect URLs, WebSocket text,
+    bytes and close reasons use ordinary Perl stringification. A plain
+    reference can expose its address. Format structured data yourself
+    or use PAGI::Response::JSON or WebSocket's send_json.
   - PAGI::Utils exports with_cleanup on request. Writer and the SSE and
     WebSocket endpoints use it to await cleanup and preserve the original
     handler error when both the handler and cleanup fail independently.
@@ -24,9 +32,11 @@ Unreleased
     return Futures. NDJSON still accepts an array of items.
   - Middleware preserves interrupted reads and writes. Independent audit
     and cleanup failures remain visible after a client leaves.
-  - Writer and SSE pipe_from borrow sources. Writer reads byte chunks
-    with next_chunk. SSE reads items with next_item and sends each as
-    event data. The producer or handler releases the source.
+  - Writer and SSE pipe_from borrow sources and accept a via callback
+    that returns a Future for each write. Writer reads bytes with
+    next_chunk. SSE reads items with next_item and expects text by
+    default. Use via with send_json for records. The producer or
+    handler releases the source.
   - WebSocket and SSE handlers await sends through disconnect. Admitted
     endpoints await cleanup after the handler finishes.
 

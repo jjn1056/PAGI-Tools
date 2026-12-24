@@ -4,6 +4,7 @@ use strict;
 use warnings;
 use namespace::autoclean;
 use Carp 'croak';
+use PAGI::Headers ();
 
 # Maximum bytes of response body to include in JSON decode error messages
 our $JSON_ERROR_BODY_LIMIT = 1500;
@@ -15,7 +16,7 @@ sub new {
 
     my $self = bless {
         status            => undef,
-        headers           => [],
+        header_pairs      => [],
         body              => '',
         trailers          => [],
         exception         => $args{exception},
@@ -39,7 +40,9 @@ sub _capture_event {
         return if $self->{_response_started};
         $self->{_response_started} = 1;
         $self->{status} = $event->{status} // 200;
-        @{$self->{headers}} = @{$event->{headers} // []};
+        # Keep the spelling as sent for header_pairs. The reader folds names.
+        $self->{header_pairs} = [map { [@$_] } @{$event->{headers} // []}];
+        $self->{headers} = PAGI::Headers->new($self->{header_pairs});
     }
     elsif ($type eq 'http.response.body') {
         return unless $self->{_response_started};
@@ -168,59 +171,20 @@ sub text {
     my $body = $self->{body};
     return $body unless defined $body && length $body;
 
-    # Parse charset from Content-Type header
-    my $charset = $self->_extract_charset // 'UTF-8';
+    my $params = $self->headers->content_type_parameters // {};
+    my $charset = $params->{charset} // 'UTF-8';
 
     require Encode;
     return Encode::decode($charset, $body, Encode::FB_CROAK());
 }
 
-# Extract charset from Content-Type header
-sub _extract_charset {
-    my ($self) = @_;
-    my $ct = $self->content_type or return undef;
-
-    # Match charset=... (with or without quotes)
-    if ($ct =~ /charset\s*=\s*"?([^";,\s]+)"?/i) {
-        return $1;
-    }
-    return undef;
-}
-
-# Header lookup (case-insensitive)
-sub header {
-    my ($self, $name) = @_;
-    $name = lc($name);
-    for my $pair (@{$self->{headers}}) {
-        return $pair->[1] if lc($pair->[0]) eq $name;
-    }
-    return undef;
-}
-
-# All values for one header, preserving captured wire order
-sub header_all {
-    my ($self, $name) = @_;
-    $name = lc($name);
-    return [
-        map { $_->[1] }
-        grep { lc($_->[0]) eq $name }
-        @{$self->{headers}}
-    ];
-}
-
-# All headers as hashref (last value wins for duplicates)
-sub headers {
-    my ($self) = @_;
-    my %h;
-    for my $pair (@{$self->{headers}}) {
-        $h{lc($pair->[0])} = $pair->[1];
-    }
-    return \%h;
-}
+sub headers    { $_[0]{headers} // PAGI::Headers->new }
+sub header_all { $_[0]->headers->get_all($_[1]) }
+sub header     { $_[0]->header_all($_[1])->[0] }
 
 sub header_pairs {
     my ($self) = @_;
-    return [ map { [@$_] } @{ $self->{headers} } ];
+    return [ map { [@$_] } @{ $self->{header_pairs} } ];
 }
 
 # Trailers: one value by name, case-insensitive, and every pair as sent
@@ -304,7 +268,8 @@ PAGI::Test::Response - HTTP response wrapper for testing
 
     # Headers
     say $res->header('Content-Type');  # 'application/json'
-    say $res->headers->{location};     # for redirects
+    my $cookies = $res->headers->get_all('Set-Cookie');
+    my $url = $res->location;          # for redirects
 
     # Body
     say $res->content;       # raw bytes
@@ -392,8 +357,9 @@ See L<PAGI::Test::Client/raise_app_exceptions>.
 
     my $value = $res->header('Content-Type');
 
-Returns the value of a header. Case-insensitive lookup.
-Returns undef if header not present.
+Returns the first value for that name, or C<undef> if absent. Names match
+case-insensitively. Use L</headers> and C<get_single> when you need to
+know that the field occurred exactly once.
 
 =head2 header_all
 
@@ -405,10 +371,14 @@ header is not present.
 
 =head2 headers
 
-    my $hashref = $res->headers;
+    my $headers = $res->headers;
+    my $id      = $headers->get_single('X-Request-ID');
+    my $cookies = $headers->get_all('Set-Cookie');
 
-Returns all headers as a hashref. Header names are lowercased.
-If a header appears multiple times, the last value wins.
+Returns a read-only L<PAGI::Headers> snapshot of the captured fields,
+including repeats. C<get_single> returns C<undef> for a missing or
+repeated field. C<get_all> returns every value in order. Use
+L</header_pairs> to check the original spelling of the names.
 
 =head2 header_pairs
 
@@ -460,8 +430,9 @@ The same as L</content>, under the name L<PAGI::Request> uses for a body.
 
     my $string = $res->text;
 
-Returns the response body decoded as text. Uses the charset
-from Content-Type header if present, otherwise assumes UTF-8.
+Decodes the body using the charset from
+L<PAGI::Headers/content_type_parameters>. Defaults to UTF-8 when there
+is no charset or the Content-Type is malformed or repeated.
 
 =head2 json
 
@@ -481,7 +452,9 @@ See L</CONFIGURATION> to adjust this.
 
     my $ct = $res->content_type;
 
-Shortcut for C<< $res->header('content-type') >>.
+Shortcut for C<< $res->header('content-type') >>. This returns the whole
+field, including parameters. Use C<< $res->headers->content_type >> for
+just the media type.
 
 =head2 content_length
 

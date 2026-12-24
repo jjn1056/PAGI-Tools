@@ -8,6 +8,7 @@ use JSON::PP qw(encode_json);
 use Crypt::URandom ();
 use File::Spec;
 use EchoRoom;
+use PAGI::Headers;
 use PAGI::Request;
 use PAGI::Response;
 use PAGI::Response::File;
@@ -17,6 +18,8 @@ use PAGI::WebSocket;
 
 my $index_path = File::Spec->catfile(app_home(__FILE__), 'index.html');
 my $cookie = 'pagi_echo_room';
+# Each response gets its own copy, so the page's cookie stays on the page.
+my $no_store = PAGI::Headers->new([['Cache-Control', 'no-store']]);
 
 sub BUILD ($self, $args) {
     $self->{rooms} = {};
@@ -84,7 +87,6 @@ async sub http ($self, $scope, $receive, $send) {
     my $token = $req->cookie($cookie) // '';
     my $method = $req->method;
     my $path = $req->path;
-    my $headers = [['cache-control', 'no-store']];
     my $res;
     if ($path eq '/' && $method eq 'GET') {
         my $now = time;
@@ -94,7 +96,7 @@ async sub http ($self, $scope, $receive, $send) {
         $res = PAGI::Response::File->new(
             path => $index_path,
             content_type => 'text/html; charset=utf-8',
-            headers => $headers,
+            headers => $no_store,
         );
         unless ($rooms->{$token}) {
             $token = unpack('H*', Crypt::URandom::urandom(24));
@@ -104,13 +106,13 @@ async sub http ($self, $scope, $receive, $send) {
         }
         $rooms->{$token}->touch;
     } elsif ($path eq '/session' && $method eq 'GET') {
-        $res = PAGI::Response->new(status => $rooms->{$token} ? 204 : 410, headers => $headers);
+        $res = PAGI::Response->new(status => $rooms->{$token} ? 204 : 410, headers => $no_store);
     } elsif ($path eq '/session' && $method eq 'DELETE') {
         if (my $room = delete $rooms->{$token}) {
             warn sprintf "room=%d session cleared\n", $room->id;
             await $room->clear;
         }
-        $res = PAGI::Response->new(status => 204, headers => $headers);
+        $res = PAGI::Response->new(status => 204, headers => $no_store);
         $res->delete_cookie($cookie);
     } else {
         $res = PAGI::Response::Text->new(status => 404, content => 'Not found');

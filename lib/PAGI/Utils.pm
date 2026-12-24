@@ -12,15 +12,10 @@ use Future::AsyncAwait;
 use overload ();
 use Scalar::Util ();
 
-our @EXPORT_OK = qw(app_home elapsed abort_after with_cleanup);
+our @EXPORT_OK = qw(app_home elapsed abort_after with_cleanup with_middleware);
 
-# The classes that call these on your behalf, so a croak names your line,
-# not theirs: Carp skips the frames of a package this trusts. Carp's trust
-# runs up @ISA from a subclass, not down, so each calling class is named;
-# add a class here when it calls these (its tests' "at your line" checks
-# fail until it is).
-our @CARP_NOT = qw(PAGI::Response PAGI::Response::Text PAGI::Response::File PAGI::Response::Redirect
-    PAGI::Middleware PAGI::App::URLMap);
+# Point to_app errors at the caller that supplied the application.
+our @CARP_NOT = qw(PAGI::Middleware PAGI::App::URLMap);
 
 sub _decode_url_component {
     my ($bytes, $mode) = @_;
@@ -125,23 +120,18 @@ sub to_app {
     return $app;
 }
 
+sub with_middleware {
+    my ($app, @middleware) = @_;
+    $app = to_app($app);
+    $app = $_->wrap($app) for reverse @middleware;
+    return $app;
+}
+
 # Structured values can take another path, e.g. JSON for an SSE event.
 sub _string_value {
     my ($value) = @_;
     return $value unless ref $value;
     return overload::Method($value, '""') ? "$value" : undef;
-}
-
-# A value stringified: a string as it is, an object that overloads
-# stringification as its string, undef as undef. Any other reference
-# croaks, naming the argument. For a value an object is a reasonable thing
-# to give for (a path, a URL, text).
-sub stringified {
-    my ($value, $name) = @_;
-    return undef unless defined $value;
-    return "$value" unless ref $value;
-    return _string_value($value)
-        // Carp::croak("$name must be a string, or an object that stringifies");
 }
 
 # Common file extensions and the media types they name.
@@ -189,14 +179,15 @@ PAGI::Utils - Small functions the rest of PAGI::Tools shares
 
 =head1 SYNOPSIS
 
-    use PAGI::Utils;
+    use PAGI::Utils qw(app_home);
 
-    my $path = PAGI::Utils::stringified($args{path}, 'path');
+    my $home = app_home(__FILE__);
 
 =head1 DESCRIPTION
 
 Call these functions by their full names. You can also import
-C<app_home>, C<elapsed>, C<abort_after> and C<with_cleanup> by name.
+C<app_home>, C<elapsed>, C<abort_after>, C<with_cleanup> and
+C<with_middleware> by name.
 
 =head1 FUNCTIONS
 
@@ -213,6 +204,37 @@ precedence. Otherwise C<app_home(__FILE__)> uses the directory containing
 the file you pass, and C<app_home()> uses the current working directory.
 Call it when your app loads so relative paths resolve against the working
 directory at startup. The directory need not exist yet.
+
+=head2 with_middleware
+
+    use PAGI::Utils qw(with_middleware);
+    use PAGI::Middleware::RequestId;
+    use PAGI::Middleware::Runtime;
+
+    my $app = with_middleware(
+        $handler,
+        PAGI::Middleware::RequestId->new,
+        PAGI::Middleware::Runtime->new,
+    );
+
+Give the application first, then list the middleware in the order a
+request enters it. The first layer is outermost. When the handler sends
+a response, each wrapper around C<$send> sees the event in reverse order.
+
+    Request           RequestId -> Runtime -> handler
+    Response start    handler -> Runtime -> RequestId
+
+On the way in, RequestId puts the ID in the scope and Runtime starts
+its clock. On the way out, Runtime adds C<X-Runtime> and RequestId adds
+C<X-Request-ID>. Run F<examples/middleware/stack.pl> to see both directions
+in the server log.
+
+Call C<with_middleware($app, @middleware)> once when building the app.
+It accepts a code reference or an object with C<to_app> and returns a
+code reference, even with an empty middleware list. Each middleware
+object gets its inner app through L<PAGI::Middleware/wrap>. Use a fresh
+instance for each position in each stack because C<wrap> sets the
+instance's C<app>.
 
 =head2 elapsed
 
@@ -262,7 +284,7 @@ timeouts. See L<PAGI::SSE/Set a deadline for a feed>.
     await $sse->start;
     return unless $sse->is_started;
     my $conn = $sse->connection;
-    my $sub = $feed->subscribe;
+    my $sub = $feed->subscribe;    # next_item supplies one text message
     my $registration = $conn->on_end(sub { $sub->stop });
 
     await with_cleanup($conn, async sub {
@@ -301,24 +323,6 @@ directly can skip or interrupt cleanup.
 Returns an application code reference. Accepts a code reference directly,
 or an application object whose C<to_app> returns one. Middleware and
 L<PAGI::App::URLMap> use this when an app is installed.
-
-=head2 stringified
-
-    my $string = PAGI::Utils::stringified($value, $name);
-
-C<$value> as a string: a string or a number as it is, an object that
-overloads stringification (a L<URI>, a L<Path::Tiny>) as its string, and
-C<undef> as C<undef>. Any other reference, a hash or array reference say, or
-an object that doesn't stringify, dies, naming the argument:
-
-    path must be a string, or an object that stringifies
-
-Interpolating a reference wouldn't die: it would make a string like
-C<HASH(0x7fc1ad00aca8)>, and send that.
-
-It's for values where an object is a reasonable thing to give: PAGI::Tools'
-responses use it for the text, paths and URLs you give them, and the error
-names your line.
 
 =head2 add_header_unless_present
 

@@ -188,7 +188,7 @@ subclass can ask browsers to revalidate HTML pages:
         my ($self, $path) = @_;
         return $self->SUPER::file_response($path) unless $path =~ /\.html?\z/i;
         return PAGI::Response::File->new(path => $path,
-            headers => [['cache-control', 'no-cache']]);
+            headers => ['Cache-Control' => 'no-cache']);
     }
 
 =head1 COOKBOOK
@@ -241,7 +241,7 @@ HTTP app and hand that one filename to L<PAGI::Response::File>:
     my $menu = PAGI::Response::File->new(path => '/srv/shop/print/lunch.pdf');
     my $missing = PAGI::Response::Text->new(status => 404, content => 'Not Found');
     my $method_error = PAGI::Response::Text->new(status => 405,
-        headers => [['allow', 'GET, HEAD']], content => 'Method Not Allowed');
+        headers => [Allow => 'GET, HEAD'], content => 'Method Not Allowed');
 
     my $app = sub {
         my ($scope) = @_;

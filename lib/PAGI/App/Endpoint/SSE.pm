@@ -48,7 +48,7 @@ PAGI::App::Endpoint::SSE - Serve an event stream with connect and disconnect hoo
 
         async sub publish_count ($self) {
             my @streams = values %{$self->watchers};
-            my @sends = map { $_->send_event(event => 'presence', data => scalar @streams) } @streams;
+            my @sends = map { $_->send_text(scalar @streams, event => 'presence') } @streams;
             await Future->wait_all(@sends);
             for my $send (@sends) {
                 warn "Presence update failed: " . $send->failure if $send->is_failed;
@@ -87,8 +87,16 @@ event with data 2. Stop one curl and the remaining subscriber receives 1.
 =head1 DESCRIPTION
 
 Mount an instance with C<to_app>. Each request gets its own L<PAGI::SSE>.
-A mounted endpoint can serve several subscribers at once. Keep per-subscriber
-resources keyed by stream on a shared instance. The presence example keeps its count in one server process.
+A mounted endpoint can serve several subscribers at once. Keying a
+subscription by C<refaddr($sse)> lets C<on_disconnect> find the one to
+release. That works independently in each worker.
+
+The example counts the streams in this endpoint's C<watchers> hash.
+Each worker has its own hash, even on the same host. If two tabs reach
+different workers, each sees a count of 1. For a site-wide count, combine the
+workers' counts and publish the total back to each worker. Each worker
+sends that total to its own streams. See
+L<PAGI::SSE/Broadcast one job's progress to several tabs>.
 
 =head1 METHODS
 
@@ -110,11 +118,12 @@ C<< await $sse->close >> in the hook.
 
 Dispatch waits for the hook to finish if the subscriber leaves. Give
 external work a timeout. After a successful start, use
-C<< await $sse->pipe_from($subscription) >> to forward whole items.
-For named events, get the item with
-C<< my $item = await $subscription->next_item >>,
-check C<is_started> and await the send separately. Keep each subscription
-with its own stream. If a read can wait indefinitely, arrange to wake it
+C<< await $sse->pipe_from($subscription) >> to forward text messages.
+For JSON or named events, pass a C<via> callback that returns the send
+Future. See L<PAGI::SSE/pipe_from>.
+
+Keep each subscription with its own stream. If a read can wait
+indefinitely, arrange to wake it
 on C<on_end> as shown in L<PAGI::SSE/Follow a live feed>. Release it
 in C<on_disconnect> after the last send settles.
 

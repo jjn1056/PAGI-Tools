@@ -30,7 +30,7 @@ for my $path (qw(/piped /manual /json)) {
 }
 is $client->sse('/unknown')->status, 404;
 
-for my $case (['/piped', 1], ['/piped', 0], ['/manual', 0]) {
+for my $case (['/piped', 1], ['/piped', 0], ['/manual', 0], ['/json', 1]) {
     my ($path, $fail) = @$case;
     subtest "$path loses the client during a send (audit failed=$fail)" => sub {
         my $audit = Future->new;

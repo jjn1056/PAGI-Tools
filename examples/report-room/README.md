@@ -60,9 +60,12 @@ reporting an error. The server logs the outcome even if every viewer
 has left. Graceful shutdown waits for the batch within the server's
 shutdown deadline.
 
-One worker keeps the latest batch in memory. A second POST while busy
-returns 409 with the current batch. The page polls `GET /state` to show
-progress independently of the SSE connections. If the POST reply is lost,
+One worker keeps the latest batch in memory. Run with `--workers 1` so
+the POST, both viewers and `GET /state` all see that batch. Another
+worker can be idle or have a different batch with the same number.
+A second POST to a busy worker returns 409 with the current batch.
+The page polls `GET /state` to show progress independently of the SSE
+connections. If the POST reply is lost,
 check `GET /state` before starting another batch. The accepted job keeps
 running even if the response write fails. Each child uses a fresh
 in-memory database. Restarting the worker loses the result. For durable

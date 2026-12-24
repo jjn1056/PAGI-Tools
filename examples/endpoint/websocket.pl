@@ -3,6 +3,8 @@
 # websocat ws://127.0.0.1:5000/room
 # Type hello and press Enter. Open a second connection and send hello again
 # to see the member count rise from 1 to 2 in the JSON reply.
+# Each worker has its own members hash. Two clients on different workers
+# can both see a count of 1. See "Why run one worker?" in examples/README.md.
 use v5.40;
 use PAGI::App::URLMap;
 

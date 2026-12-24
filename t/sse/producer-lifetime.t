@@ -13,7 +13,7 @@ subtest 'the caller observes the pending send and its failure' => sub {
     my $sse = PAGI::SSE->new(scope => sse_scope(), receive => sub { die },
         send => sub { $_[0]{type} eq 'sse.send' ? $gate : Future->done });
     $sse->start->get;
-    my $pending = $sse->send('hello');
+    my $pending = $sse->send_text('hello');
     ok !$pending->is_ready;
     my $error = bless {}, 'Local::SendError';
     $gate->fail($error);
@@ -30,7 +30,7 @@ subtest 'disconnect detaches the subscriber and the application awaits unsubscri
         await $sse->start;
         $sse->connection->on_end(sub { push @closed, [@_] });
         await select_ready($next, owned => [$sse->connection->end_future]);
-        await $sse->send($next->get) if $sse->is_started;
+        await $sse->send_text($next->get) if $sse->is_started;
         await $cleanup;
     })->();
     $sse->connection->_mark_disconnected('client_closed');
