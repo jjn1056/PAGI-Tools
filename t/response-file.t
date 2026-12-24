@@ -232,6 +232,15 @@ subtest 'If-None-Match: 304 when the client has this file' => sub {
     is get($response, headers => { 'if-none-match' => '"other"' })->status, 200, 'another ETag: the file';
 };
 
+subtest 'conditional tags are quoted, and the complete list must parse' => sub {
+    my $file = PAGI::Response::File->new(path => $report, headers => [etag => '"one,two"']);
+    my $tags = [['if-none-match', '"old"'], ['if-none-match', 'W/"one,two"']];
+    is get($file, headers => $tags)->status, 304, 'a comma can be part of one tag';
+    my $etag = get(PAGI::Response::File->new(path => $report))->header('etag');
+    is get(PAGI::Response::File->new(path => $report),
+        headers => {'if-none-match' => "$etag, broken"})->status, 200, 'ignore an invalid list';
+};
+
 subtest 'If-Modified-Since: 304 when the file is no newer' => sub {
     my $page = file_with('dated.html', '<p>dated</p>');
     my $response = PAGI::Response::File->new(path => $page);

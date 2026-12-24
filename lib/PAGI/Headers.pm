@@ -48,6 +48,48 @@ sub get_single {
     return @$values == 1 ? $values->[0] : undef;
 }
 
+# HTTP::Date also understands non-HTTP dates. Only admit the three wire
+# formats in RFC 9110 5.6.7. The asctime form has no explicit time zone.
+my $day = qr/(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)/;
+my $month = qr/(?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)/;
+my $clock = qr/\d\d:\d\d:\d\d/a;
+my $imf = qr/$day, \d\d $month \d{4} $clock GMT/a;
+my $rfc850 = qr/(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday), \d\d-$month-\d\d $clock GMT/a;
+my $asctime = qr/$day $month [ \d]\d $clock \d{4}/a;
+
+sub _http_date {
+    my ($date) = @_;
+    return unless defined $date && $date =~ /\A[ \t]*($imf|$rfc850|$asctime)[ \t]*\z/;
+    my $wire = $1;
+    require HTTP::Date;
+    return HTTP::Date::str2time($wire, 'GMT');
+}
+
+# File and ConditionalGet have already selected a GET or HEAD response.
+# If-None-Match decides alone, even when it doesn't parse (RFC 9110 13.1).
+my $opaque = qr/"[\x21\x23-\x7e\x80-\xff]*"/;
+sub _not_modified {
+    my ($self, $etag, $last_modified) = @_;
+    my $fields = $self->get_all('if-none-match');
+    if (@$fields) {
+        my $list = join ',', @$fields;
+        return 1 if $list =~ /\A[ \t]*\*[ \t]*\z/;
+        return 0 unless defined $etag && $etag =~ m{\A[ \t]*(?:W/)?($opaque)[ \t]*\z};
+        my $wanted = $1;
+        # A comma inside a tag is data. Read the whole list before accepting
+        # a match, ignoring the optional W/ on either side.
+        my $match = 0;
+        $list .= ',';
+        while ($list =~ m{\G[ \t]*(?:(?:W/)?($opaque)[ \t]*)?,}gc) {
+            $match = 1 if defined $1 && $1 eq $wanted;
+        }
+        return $match && pos($list) == length $list;
+    }
+    my $since = _http_date($self->get_single('if-modified-since')) // return 0;
+    my $modified = _http_date($last_modified) // return 0;
+    return $modified <= $since;
+}
+
 my $token = qr/[!#\$%&'*+.^_`|~0-9A-Za-z-]+/;
 # Quoted text excludes the quote and backslash. Either can appear escaped.
 my $quoted_text = qr/[\t\x20-\x21\x23-\x5b\x5d-\x7e\x80-\xff]/;

@@ -2,6 +2,28 @@
 
 Unreleased
 
+  - PAGI::Middleware::ConditionalGet replies with 304 on a matching
+    GET or HEAD without buffering the body. It and Response::File now
+    handle commas inside ETags, ignore malformed tag lists and accept
+    all three HTTP date formats.
+
+  - PAGI::Middleware::GZip compresses HTTP streams incrementally and
+    sets the compressed Content-Length for single-event bodies. It
+    honors gzip;q=0 and preserves ranges and byte-specific validators.
+    GZip and CORS share PAGI::Utils::merge_vary so both cache
+    dependencies survive in either middleware order.
+  - PAGI::Middleware::SecurityHeaders adds defaults to HTTP and SSE
+    responses, including HTTP refusals of an event stream. Headers set
+    by the route take precedence and shared responses stay unchanged.
+    X-XSS-Protection now defaults to 0 to disable the legacy browser
+    filter. Set x_xss_protection to undef to omit the header.
+  - PAGI::Middleware::CORS handles HTTP and SSE, including SSE refusals.
+    Only OPTIONS requests with Origin and Access-Control-Request-Method
+    bypass the app. Use explicit origins with credentials. A wildcard
+    with credentials now fails at construction.
+    The default wildcard sends Access-Control-Allow-Origin: * even
+    without Origin.
+    An explicit list adds Origin to Vary even for a denied or absent origin.
   - PAGI::SSE replaces send with send_text. Both send_text and
     send_json accept event, id and retry and call send_event once.
     Pass prepared text to send_event. Use send_json for references

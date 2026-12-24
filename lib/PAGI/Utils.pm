@@ -167,6 +167,26 @@ sub add_header_unless_present {
     return;
 }
 
+# Combine the cache dependencies from all layers without editing shared pairs.
+sub merge_vary {
+    my ($headers, $name) = @_;
+    my (@keep, @names);
+    for my $field (@$headers) {
+        if (lc($field->[0]) eq 'vary') {
+            push @names, split /,/, $field->[1];
+        } else {
+            push @keep, $field;
+        }
+    }
+    my (%seen, @unique);
+    for my $member (@names, $name) {
+        $member =~ s/\A[ \t]+|[ \t]+\z//g;
+        push @unique, $member if length($member) && !$seen{lc $member}++;
+    }
+    @$headers = (@keep, ['vary', $seen{'*'} ? '*' : join(', ', @unique)]);
+    return;
+}
+
 1;
 
 __END__
@@ -339,6 +359,16 @@ gave the response, or one the parent worked out, is left as the one sent.
         PAGI::Utils::add_header_unless_present($headers, 'x-signature' => $self->sign($args));
         return $headers;
     }
+
+=head2 merge_vary
+
+    my @headers = @{ $event->{headers} // [] };
+    PAGI::Utils::merge_vary(\@headers, 'Accept-Encoding');
+
+Adds a request field name to the response's C<Vary> list. The caller
+owns the list of pairs. The function replaces all C<Vary> fields with one,
+keeping the first spelling and order of each name. C<*> wins over any
+other names. The original pairs are left alone.
 
 =head2 media_type_for
 

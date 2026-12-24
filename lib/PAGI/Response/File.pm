@@ -6,6 +6,7 @@ use parent 'PAGI::Response';
 use Carp ();
 use Digest::MD5 ();
 use File::Spec;
+use PAGI::Headers ();
 use PAGI::Utils ();
 
 # The configuration, checked here, once; the file itself is looked at per
@@ -70,7 +71,6 @@ sub start {
     }
     my $etag          = exists $given{etag} ? $given{etag} : $self->{etag} ? _etag(@stat) : undef;
     my $last_modified = $given{'last-modified'} // PAGI::Response::_date($stat[9]);
-    my $mtime         = exists $given{'last-modified'} ? _parse_http_date($last_modified) : $stat[9];
     my $ranges        = $self->{ranges} && !exists $given{'content-length'} && !exists $given{'content-range'};
     my @validators    = ((defined $etag && !exists $given{etag} ? ['etag', $etag] : ()),
                          (exists $given{'last-modified'} ? () : ['last-modified', $last_modified]));
@@ -80,7 +80,9 @@ sub start {
     # From here the head decides: conditions and ranges are for a 200, the
     # status this request has now, which a subclass may have changed.
     my $ok = $head->status eq '200';
-    if ($ok && _not_modified($scope, $etag, $mtime)) {
+    my $method = $scope->{method} // '';
+    if ($ok && ($method eq 'GET' || $method eq 'HEAD')
+            && PAGI::Headers->new($scope->{headers})->_not_modified($etag, $last_modified)) {
         $head->status(304);
         $head->add(@$_) for @validators;
         return undef;    # no body
@@ -115,49 +117,6 @@ sub _requested_range {
     my $if_range = _request_header($scope, 'if-range');
     return () if defined $if_range && !_same_file($if_range, $etag, $last_modified);
     return _byte_range($range, $size);
-}
-
-# Whether the client already has this file, so a 304 does: for a GET or
-# HEAD of a 200 (RFC 9110 13.1.3). If-None-Match, when present, decides
-# alone: a weak match of any tag it lists, or *, means not modified.
-# Otherwise If-Modified-Since: not modified unless the file is newer.
-sub _not_modified {
-    my ($scope, $etag, $mtime) = @_;
-    my $method = $scope->{method} // '';
-    return 0 unless $method eq 'GET' || $method eq 'HEAD';
-    my $if_none_match = _request_header($scope, 'if-none-match');
-    if (defined $if_none_match) {
-        return 1 if $if_none_match =~ /\A\s*\*\s*\z/;
-        return 0 unless defined $etag;
-        my $opaque = _opaque_tag($etag);
-        return scalar grep { _opaque_tag($_) eq $opaque } split /\s*,\s*/, $if_none_match;
-    }
-    my $since = _parse_http_date(_request_header($scope, 'if-modified-since'));
-    return defined $since && defined $mtime && $mtime <= $since;
-}
-
-# An entity-tag without its weakness, for the weak comparison.
-sub _opaque_tag {
-    my ($tag) = @_;
-    $tag =~ s/\A\s*W\///;
-    $tag =~ s/\s+\z//;
-    return $tag;
-}
-
-my %MONTH_NUMBER = (Jan => 0, Feb => 1, Mar => 2, Apr => 3, May => 4, Jun => 5,
-                    Jul => 6, Aug => 7, Sep => 8, Oct => 9, Nov => 10, Dec => 11);
-
-# An IMF-fixdate (RFC 9110 5.6.7), "Sun, 06 Nov 1994 08:49:37 GMT", as an
-# epoch; undef for anything else.
-sub _parse_http_date {
-    my ($date) = @_;
-    return undef unless defined $date;
-    my ($mday, $month, $year, $hour, $min, $sec)
-        = $date =~ /\A\s*[A-Z][a-z]{2}, (\d\d) ([A-Z][a-z]{2}) (\d{4}) (\d\d):(\d\d):(\d\d) GMT\s*\z/a
-        or return undef;
-    return undef unless exists $MONTH_NUMBER{$month};
-    require Time::Local;
-    return eval { Time::Local::timegm($sec, $min, $hour, $mday, $MONTH_NUMBER{$month}, $year) };
 }
 
 # An If-Range names this file: its strong ETag, or its Last-Modified exactly.

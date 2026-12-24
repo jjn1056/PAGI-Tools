@@ -10,6 +10,12 @@ requires 'Class::Tiny', '1.008';
 # PAGI::Middleware::RequestId: random bytes for generated IDs
 requires 'Crypt::URandom', '0.36';
 
+# PAGI::Middleware::GZip: one incremental encoder per response
+requires 'Compress::Raw::Zlib';
+
+# ConditionalGet and Response::File: HTTP dates, including older wire formats
+requires 'HTTP::Date', '6.06';
+
 # PAGI::HTTPConnection: query parameters in received order
 requires 'Hash::MultiValue', '0.16';
 # PAGI::HTTPConnection: HTTP and WebSocket URI objects
@@ -35,6 +41,7 @@ requires 'JSON::MaybeXS', '1.004003';
 
 on 'test' => sub {
     requires 'Test2::V0', '0.000159';
+    requires 'IO::Uncompress::Gunzip';
     # Fixtures that must be real module files live in t/lib
     requires 'Test::Lib', '0.003';
     # Tests that need files make them under ./tmp, kept when a test fails

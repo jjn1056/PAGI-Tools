@@ -59,4 +59,17 @@ subtest q{add_header_unless_present: one more header, where there is none of its
     is $empty, [[q{etag}, q{"x"}]], q{onto an empty list};
 };
 
+subtest 'merge_vary keeps the first spelling and leaves unrelated pairs alone' => sub {
+    my $headers = [['set-cookie', 'a=1'], ['Vary', 'Origin, Accept'], ['set-cookie', 'b=2'],
+                   ['vary', "accept,  accept-encoding\t"]];
+    PAGI::Utils::merge_vary($headers, 'Accept-Encoding');
+    is $headers, [['set-cookie', 'a=1'], ['set-cookie', 'b=2'],
+                  ['vary', 'Origin, Accept, accept-encoding']];
+    PAGI::Utils::merge_vary($headers, 'X-Locale');
+    is $headers->[-1], ['vary', 'Origin, Accept, accept-encoding, X-Locale'];
+    push @$headers, ['Vary', '*'];
+    PAGI::Utils::merge_vary($headers, 'Origin');
+    is $headers->[-1], ['vary', '*'];
+};
+
 done_testing;
