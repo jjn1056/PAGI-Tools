@@ -1,4 +1,4 @@
-# Porting WebSocket and SSE cleanup from 0.002002
+# Porting WebSocket and SSE handlers from 0.002002
 
 | Previously | Where the operation belongs |
 |---|---|
@@ -21,6 +21,34 @@ On a `PAGI::App::Endpoint::WebSocket` subclass, move that work into the async me
 
 Frameworks that run their own dispatch should await cleanup on both success and error, outside the connection-bound work. A handler that throws while the peer is still connected can release its resources immediately. A framework that previously relied on a trailing `await $ws->finished` or `await $sse->finished` must join the cleanup and sends it starts. Waiting for transport end alone does not wait for that work.
 
+## Sending SSE data
+
+Call `await $sse->start` once before sending events. Replace
+`$sse->send($text)` with `$sse->send_text($text)`. Use `send_text` for
+objects that stringify to text, too.
+
+In 0.002002, `send_event` encoded a reference as JSON automatically.
+
+    await $sse->send_event(event => 'token', id => 'm1', data => { word => 'PAGI' });
+
+Pass the value to `send_json` and keep the event name and ID alongside it.
+
+    await $sse->send_json({ word => 'PAGI' }, event => 'token', id => 'm1');
+
+If you replay saved events with `$sse->send_event(%$event)`, keep that
+call when `data` already contains characters. Sending serialized JSON
+through `send_json` again would quote the whole record.
+
+Frameworks that pass metadata to `send_json` should require a Tools
+release that supports those arguments. Version 0.002002 accepts the
+extra arguments silently and drops the metadata.
+
+Move a subclass override of `send` to `send_event($self, %fields)`.
+Text, JSON and piped items now reach that method with `data` already
+prepared. Return `$self->SUPER::send_event(%fields)` to forward the
+event and preserve the send Future. See [PAGI::SSE](lib/PAGI/SSE.pm)
+for a subclass that supplies a default event name.
+
 ## Streaming responses since 0.002002
 
 Use an async sub or return a Future directly for a stream body callback,
@@ -34,13 +62,22 @@ the resources you acquired in `close($outcome)`. This can run before
 production if the peer already left. Check `$writer->is_connected`
 before starting another expensive operation. Always await the write.
 
-Both `pipe_from` methods borrow the source. Use `next_chunk` for HTTP
-bytes and `next_item` for complete SSE data. An in-flight read or
-audit still belongs to the caller. Give a reader that can wait forever
-a deadline or an explicit wakeup, such as an `on_end` callback on its
-private subscription. At
-EOF set any HTTP trailers or send a final SSE event while still live.
-For SSE IDs and event names, use an explicit loop. For WebSocket feeds
+Both `pipe_from` methods borrow the source. Writer reads bytes with
+`next_chunk`. SSE reads one item at a time with `next_item` and expects
+prepared text by default. For records or event metadata, supply a
+`via` callback.
+
+    await $sse->pipe_from($cursor, via => sub ($row) {
+        return $sse->send_json($row, event => 'progress', id => $row->{sequence});
+    });
+
+On either pipe the callback does the write. Return its Future or use
+an async sub and await each operation. The pipe waits before reading
+again. EOF leaves room for HTTP trailers or a final SSE event.
+
+Give a reader that can wait forever a deadline or an explicit wakeup,
+such as an `on_end` callback on its private subscription. The owner
+releases the source after outstanding work settles. For WebSocket feeds
 choose the frame type explicitly. Endpoint handlers finish before
 `on_disconnect` releases an admitted session's subscription.
 

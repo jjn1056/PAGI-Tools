@@ -18,10 +18,10 @@ use PAGITest::SSE qw(sse_scope);
     sub on_drain { $_[0]{drain} = $_[1] }
 }
 for my $case (
-    ['PAGI::WebSocket', \&ws_scope, 'accept', 'send_text'],
-    ['PAGI::SSE', \&sse_scope, 'start', 'send'],
+    ['PAGI::WebSocket', \&ws_scope, 'accept'],
+    ['PAGI::SSE', \&sse_scope, 'start'],
 ) {
-    my ($class, $scope, $start, $send) = @$case;
+    my ($class, $scope, $start) = @$case;
     subtest "$class uses the transport from the scope" => sub {
         ok !$class->can($_), "no $_ shortcut"
             for qw(buffered_amount high_water_mark low_water_mark on_high_water on_drain is_writable);
@@ -37,7 +37,7 @@ for my $case (
                 is $helper->transport, undef;
             }
             $helper->$start->get;
-            ok $helper->$send('hello')->is_done;
+            ok $helper->send_text('hello')->is_done;
             $helper->connection->_mark_complete;
         }
     };

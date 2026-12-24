@@ -30,11 +30,11 @@ async sub watch {
     my @ready = await $wait;
     return unless $sse->is_started;
     if (!@ready) {
-        await $sse->send_event(event => 'withdrawn', data => 'Stopped waiting after 2 seconds.');
+        await $sse->send_text('Stopped waiting after 2 seconds.', event => 'withdrawn');
     } elsif ($work->is_failed) {
-        await $sse->send_event(event => 'failed', data => $job->{state}{status});
+        await $sse->send_text($job->{state}{status}, event => 'failed');
     } else {
-        await $sse->send_event(event => 'result', data => [$work->get]);
+        await $sse->send_json([$work->get], event => 'result');
     }
 }
 
@@ -45,10 +45,10 @@ async sub stream {
     await $sse->start;
     return unless $sse->is_started;
     if ($job && defined $id && $id == $job->{state}{id}) {
-        await $sse->send_event(event => 'joined', data => "$id");
+        await $sse->send_text($id, event => 'joined');
         await watch($job, $sse, $short) if $sse->is_started;
     } else {
-        await $sse->send_event(event => 'stale', data => 'This batch is no longer available.');
+        await $sse->send_text('This batch is no longer available.', event => 'stale');
     }
     await $sse->close;
 }

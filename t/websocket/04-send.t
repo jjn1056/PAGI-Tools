@@ -166,7 +166,7 @@ subtest 'byte messages are octets, including high bytes' => sub {
     $ws->send_bytes($bytes)->get;
     is $sent->[-1]{bytes}, "\x85\xA0\xC3\xA0\xC9";
     ok !utf8::is_utf8($sent->[-1]{bytes});
-    ok $ws->send_bytes("\x{2600}")->is_failed;
+    like scalar $ws->send_bytes("\x{2600}")->failure, qr/send_bytes requires octets/;
     $ws->close->get;
 };
 

@@ -51,11 +51,12 @@ sub write_item {
 
 # Each next_chunk returns a Future for bytes or undef at EOF.
 async sub pipe_from {
-    my ($self, $source) = @_;
+    my ($self, $source, %opts) = @_;
+    my $write = $opts{via} // sub { $self->write($_[0]) };
     while ($self->is_connected) {
         my $chunk = await $source->next_chunk;
         last unless $self->is_connected && defined $chunk;
-        await $self->write($chunk) if length $chunk;
+        await $write->($chunk) if length $chunk;
     }
     return;
 }
@@ -219,14 +220,27 @@ Await required work directly with its own timeout.
 
     await $writer->pipe_from($source);
 
-Borrow a byte source. C<next_chunk> returns a Future that gives bytes.
-After disconnect the writer awaits a pending read, discards its bytes and
-stops pulling. It never calls C<stop> on the source. The owner of a private
-subscription can register a wakeup with C<on_end>. Wait for each write before
-pulling again. Empty chunks are skipped and C<"0"> is sent. Read and send
-errors propagate. Use an explicit loop for an item needing acknowledgement.
+Borrow a byte source whose C<next_chunk> returns a Future for bytes
+or C<undef> at EOF. Pass each nonempty chunk to C<write>. Empty chunks
+are skipped. C<"0"> is a real chunk.
 
-C<undef> means EOF. The stream remains open for more writes or trailers.
+    my $length = 0;
+    await $writer->pipe_from($source, via => sub ($bytes) {
+        $length += length $bytes;
+        return $writer->write($bytes);
+    });
+
+With C<via>, the callback takes over the write. It receives one chunk
+and must return a Future. For a single write, return its Future as above.
+For several operations, use an C<async sub> and await each one.
+
+C<pipe_from> waits for that Future before reading again. A read or
+callback failure fails the pipe. If the client leaves, an outstanding
+callback still runs to completion. A pending read can finish, but its
+bytes are discarded. The pipe never calls C<stop> on the source.
+The owner of a private subscription can register a wakeup with C<on_end>.
+
+At EOF the stream remains open for more writes or trailers.
 The producer owns the source and releases it on every exit. Piping twice
 does not register cleanup. When the producer pipes itself, Writer calls
 its C<close> once in its capacity as producer.

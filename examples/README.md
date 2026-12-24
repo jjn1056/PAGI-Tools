@@ -19,8 +19,31 @@ run_example() {
 }
 ```
 
-The examples use one worker so two tabs share the same feed. Stop the server
-with Ctrl-C before changing apps. Each table links to the file to run.
+Stop the server with Ctrl-C before changing apps. Each table links to the
+file to run.
+
+## Why run one worker?
+
+The [SSE presence endpoint](endpoint/sse.pl) keeps its open streams in a
+Perl hash. With `--workers 1`, opening a second tab brings the count to
+two. If the tabs reach different workers, each tab sees one. This can
+happen with two workers on one machine or one worker on each of two
+nodes. Restarting a worker clears its hash.
+
+The [WebSocket room](endpoint/websocket.pl) counts connections the same
+way. In the [HTTP feed](response/stream.pl), `/publish` can report zero
+followers while another worker has a client waiting on `/feed`.
+
+Keep live sockets, streams and callbacks in the worker that owns them.
+What needs to cross worker boundaries depends on the application.
+
+- **Broadcast a message.** Publish it to a topic that every interested
+  worker subscribes to. Each worker sends it to its own clients.
+- **Count connections across workers.** Have each worker report its count
+  under a unique worker ID. Sum the current counts and expire entries
+  from workers that stop reporting.
+- **Resume after a reconnect.** Store the session or event history under
+  a stable ID that any worker can look up. See [Echo Room](websocket/echo-room/README.md).
 
 | When you have | Start with | Who releases the resource |
 |---|---|---|
@@ -55,8 +78,10 @@ broadcasts and endings. These six apps use only the PAGI channels.
 
 Run `run_example response/stream.pl`. In [stream.pl](response/stream.pl)
 `Feed::Producer` subscribes inside `produce` and releases the subscription
-in `close`. Compare the two branches of `produce`. Use `pipe_from` to forward
-bytes unchanged. Write the loop when you need to inspect or transform them.
+in `close`. Compare `/feed`, which calls `pipe_from`, with `/manual`, which
+writes out the same loop. In `/download` the `via` callback counts the bytes,
+updates the digest and returns the Future from `$writer->write($bytes)`.
+The pipe waits for that write before reading the next chunk.
 
 Open two terminals and run one command in each.
 
@@ -66,7 +91,7 @@ curl -N "$base/manual"
 ```
 
 Both get the same greeting. In a third terminal run
-`curl "$base/publish?hello"`. Both print `hello`. Stop one with Ctrl-C and
+`curl "$base/publish?message=hello"`. Both print `hello`. Stop one with Ctrl-C and
 publish again. The response reports one follower and only that terminal
 receives the line. The server logs `feed ended: disconnected` once per departure.
 
@@ -125,15 +150,21 @@ curl -N -H 'Accept: text/event-stream' "$base/manual"
 curl -N -H 'Accept: text/event-stream' "$base/json"
 ```
 
-The first event on `/piped` carries the entire report as data. JSON key order can vary.
+On `/piped`, the `via` callback sends each report as JSON and each status
+as text. The callback returns the send Future so `pipe_from` can wait
+before reading again. The report keys stay in the payload. JSON key order
+can vary.
 
 ```text
 data: {"event":"progress","sequence":4200,"percent":50,"id":7}
 
 ```
 
-On `/manual` the handler explicitly names the event and sets the feed position.
-The report ID stays 7 across updates. A browser can resume using sequence 4200.
+On `/manual` the handler writes out the loop and passes the event name
+and sequence number to `send_json`. A `via` callback can do the same.
+The report ID stays 7 across updates. A browser can send sequence 4200 back
+as `Last-Event-ID`. This example always starts at the beginning. See
+[job-progress.pl](sse/job-progress.pl) for a handler that resumes.
 
 ```text
 event: progress
@@ -143,7 +174,7 @@ id: 4200
 ```
 
 Both routes then send `ready`, `0`, an empty event and two `data` lines
-for one multiline message. On `/json`, `send_json` also encodes scalars,
+for one multiline message. On `/json`, the callback calls `send_json` for every item,
 so the corresponding data is `"ready"`, `0`, `""` and `"a\nb"`.
 
 For the following apps, use `curl -N -H 'Accept: text/event-stream'`

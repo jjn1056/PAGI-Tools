@@ -300,9 +300,16 @@ with pipes, follow a subscription and watch a report child exit.
 
 [HTTP Writer](lib/PAGI/Response/Writer.pm) borrows a source of bytes with
 `await $writer->pipe_from($source)`. [SSE](lib/PAGI/SSE.pm) borrows a source
-of complete items with `await $sse->pipe_from($feed)`. Both wait for the
-current send before asking for more. The producer or handler releases its
-source. EOF leaves room for trailers or a final event.
+of text messages with `await $sse->pipe_from($feed)`. To choose how to send
+each chunk or item, pass a `via` callback that returns the write Future.
+
+    await $sse->pipe_from($orders, via => sub ($order) {
+        return $sse->send_json($order, event => 'order', id => $order->{sequence});
+    });
+
+Both pipes wait for the current operation before asking for more. The
+producer or handler releases its source. EOF leaves room for trailers
+or a final event.
 
 A pending read settles before cleanup. Use `on_end` to wake a private
 subscription and `with_cleanup` to await its release, as in the

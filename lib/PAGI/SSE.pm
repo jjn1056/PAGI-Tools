@@ -85,35 +85,35 @@ async sub _emit {
     return $self;
 }
 
-async sub send {
-    my ($self, $text) = @_;
-    return await $self->_emit({type => 'sse.send', data => PAGI::Utils::_string_value($text)});
+async sub send_text {
+    my ($self, $text, %fields) = @_;
+    $text = "$text" if defined $text;
+    return await $self->send_event(%fields, data => $text);
 }
 
 async sub send_json {
-    my ($self, $value) = @_;
-    return await $self->send($self->json_codec->encode($value));
+    my ($self, $value, %fields) = @_;
+    my $data = $self->json_codec->encode($value);
+    return await $self->send_event(%fields, data => $data);
 }
 
 async sub send_event {
-    my ($self, %opts) = @_;
-    my $data = $opts{data};
-    $data = PAGI::Utils::_string_value($data) // $self->json_codec->encode($data) if ref $data;
-    my $event = {type => 'sse.send', data => $data};
+    my ($self, %fields) = @_;
+    my $event = {type => 'sse.send', data => $fields{data}};
     for my $field (qw(event id)) {
-        $event->{$field} = PAGI::Utils::_string_value($opts{$field}) // $opts{$field}
-            if defined $opts{$field};
+        $event->{$field} = "$fields{$field}" if defined $fields{$field};
     }
-    $event->{retry} = $opts{retry} if defined $opts{retry};
+    $event->{retry} = $fields{retry} if defined $fields{retry};
     return await $self->_emit($event);
 }
 
 async sub pipe_from {
-    my ($self, $feed) = @_;
+    my ($self, $feed, %opts) = @_;
+    my $send = $opts{via} // sub { $self->send_event(data => $_[0]) };
     while ($self->is_started) {
         my $item = await $feed->next_item;
         last unless $self->is_started && defined $item;
-        await $self->send_event(data => $item);
+        await $send->($item);
     }
     return;
 }
@@ -156,7 +156,7 @@ PAGI::SSE - Answer a PAGI server-sent events request and send events
 
         await $sse->start;
         for my $i ($from .. $#steps) {
-            await $sse->send_event(event => 'progress', id => $i + 1, data => $steps[$i]);
+            await $sse->send_text($steps[$i], event => 'progress', id => $i + 1);
         }
         await $sse->close;
         return;
@@ -190,6 +190,11 @@ method, including C<POST>. C<last_event_id> returns the single Last-Event-ID
 header value, preserving an empty string and C<0>. An absent or repeated
 header returns C<undef>. The application chooses IDs and replay policy.
 
+In the synopsis every worker knows that event 2 means C<running>.
+For a live job, a reconnect may reach a different worker or host.
+Assign each update an ID once and keep the job's history where any
+worker can read the events after that ID.
+
 =head2 start, decline
 
 C<< await $sse->start >> starts a 200 response. Optional C<status> and
@@ -208,39 +213,71 @@ The 204 in the synopsis tells a returning browser to stop reconnecting.
 
 =head1 SENDING EVENTS
 
-=head2 send, send_event, send_json, json_codec
+=head2 send_text, send_json
 
-C<< await $sse->send($text) >> sends one data event. Text takes Perl
-characters, including empty strings and multiple lines. The server frames
-the event and encodes it for the wire.
+    await $sse->send_text('ready');
+    await $sse->send_json({ percent => 50 }, event => 'progress', id => '42');
 
-C<< send_event(data => $data, event => $name, id => $id, retry => $ms) >>
-requires data. The other fields are optional. Retry is a non-negative
-integer in milliseconds. A stringifiable object supplies text. Other data
-references are encoded as JSON. A server rejection fails the send Future.
+C<send_text> takes Perl characters. Empty strings and multiple lines
+are fine. It stringifies objects in the usual Perl way. Passing a plain
+reference can expose its address. Use C<send_json> for structured data.
 
-C<send_json($value)> sends JSON data, including scalar values and null.
+The choice matters even for a string. C<send_text('ready')> gives the
+browser C<ready>. C<send_json('ready')> gives it C<"ready">, including the
+quotes. C<send_json(undef)> sends C<null>.
+
+Both methods accept optional C<event>, C<id> and C<retry> fields after
+the payload. An empty C<id> clears the browser's last event ID. C<retry>
+sets the reconnection delay in milliseconds and must be a non-negative
+integer. Omit a field or pass C<undef> to leave it out.
+
+=head2 send_event
+
+    my $saved = { event => 'progress', id => '42', data => '{"percent":50}' };
+    await $sse->send_event(%$saved);
+
+Use C<send_event> to replay an event you already have in this form.
+C<data> is required and must contain characters. The other fields are
+optional. The server frames the event and encodes it as UTF-8.
+
+C<send_text> and C<send_json> each prepare C<data> and call C<send_event>
+once. All three return a Future that resolves to the stream on success.
+See L</Set a default event name> to customize every data event.
+
+=head2 json_codec
+
 Override C<json_codec> to supply a codec whose C<encode> returns characters.
-Both JSON send paths use it. The default is a lazy per-stream L<JSON::MaybeXS>
-codec with C<utf8> off and C<allow_nonref> on.
+The default is a lazy per-stream L<JSON::MaybeXS> codec with C<utf8> off
+and C<allow_nonref> on.
 
 =head2 pipe_from
 
     await $sse->pipe_from($subscription);
 
 After C<start>, borrow a feed whose C<next_item> returns a Future for
-one complete item or C<undef> at EOF. Each defined item goes to C<send_event> as
-C<data>. Text stays text, including C<"0">, an empty string and multiple
-lines. A hashref becomes JSON data. Its keys never become SSE fields.
-Use C<send_json> explicitly for JSON scalars. Byte chunks, which may
-split characters or records, belong to L<PAGI::Response::Writer/pipe_from>.
+one item or C<undef> at EOF. By default each item must be prepared text.
+The pipe calls C<< send_event(data => $item) >> once for each item,
+including C<"0">, an empty string or a message with several lines.
 
-Wait for each send before pulling again. After disconnect a pending read
-can finish. Its result is discarded. A source that can wait forever
-needs a wakeup or a deadline. A send in progress can still fail. Read and send
-failures reach the caller. C<undef> means EOF and leaves a live stream
-open. The caller owns the ending and unsubscribe. Use an explicit loop
-for metadata, acknowledgement, shared reads or work that must finish.
+    await $sse->pipe_from($orders, via => sub ($order) {
+        return $sse->send_json($order, event => 'order', id => $order->{sequence});
+    });
+
+With C<via>, the callback takes over the send. It receives one item and
+must return a Future. Use C<send_text> for an object that stringifies to
+text, C<send_json> for a record or C<< send_event(%$item) >> to replay
+a prepared event. For several operations, use an C<async sub> and await
+each one. Byte chunks that may split a character or record belong to
+L<PAGI::Response::Writer/pipe_from>.
+
+The pipe waits for each send or callback before reading again. If the
+client leaves, a pending read can finish but its result is discarded.
+A callback in progress still runs to completion. Read and callback
+failures reach the caller.
+
+EOF leaves the stream open. The caller owns the source and its cleanup.
+Give an idle reader a wakeup or deadline. See L</Follow a live feed>
+and L</Send records from a cursor>.
 
 =head2 send_comment, keepalive
 
@@ -295,16 +332,38 @@ request can return directly.
 
 =head1 COOKBOOK
 
+=head2 Set a default event name
+
+Override C<send_event> once to give unnamed data events a name. This
+covers text, JSON, replay and feeds from C<pipe_from>. Comments and
+heartbeats travel separately.
+
+    use v5.40;
+
+    package MyApp::SSE {
+        use parent 'PAGI::SSE';
+
+        sub send_event ($self, %fields) {
+            $fields{event} //= 'update';
+            return $self->SUPER::send_event(%fields);
+        }
+    }
+
+Return the parent's Future so the caller waits for the send and sees any
+failure. Calling C<send_text> or C<send_json> here would call the override
+again.
+
 =head2 Follow a live feed
 
 Compare C</piped>, C</manual> and C</json> in F<examples/sse/feed.pl>.
-The first sends the report as data. The second uses the feed sequence
-as the event ID. The third uses C<send_json> even for scalars, so the
+The first uses C<via> to send reports as JSON and status messages as
+text. The second uses a manual loop and sets the event ID from the feed
+sequence. The third uses C<send_json> even for scalars, so the
 string C<ready> appears on the wire as C<data: "ready">. For cleanup in
 an endpoint, see C</feed> in F<examples/endpoint/sse.pl>.
 
-The private subscription provides an awaitable C<next_item> and
-C<unsubscribe>. Acquire it after starting the stream. Its synchronous
+In this example the private subscription supplies text through
+C<next_item>. Acquire it after starting the stream. Its synchronous
 C<stop> wakes a pending read with C<undef>. C<pipe_from> never stops
 a borrowed feed. The application awaits unsubscribe after a disconnect,
 a send failure, or the final item.
@@ -318,7 +377,7 @@ a send failure, or the final item.
     my $registration = $conn->on_end(sub { $sub->stop });
     await with_cleanup($conn, async sub {
         await $sse->pipe_from($sub);
-        await $sse->send_event(event => 'done', data => 'complete') if $sse->is_started;
+        await $sse->send_text('complete', event => 'done') if $sse->is_started;
         await $sse->close if $sse->is_started;
     }, async sub {
         $registration->remove;
@@ -329,23 +388,38 @@ L<PAGI::Utils/with_cleanup> waits for the current send before it calls
 the second callback. If the client leaves and unsubscribe fails, the
 caller sees the unsubscribe error.
 
+=head2 Send records from a cursor
+
 For updates to report 7, the report ID can stay the same for thousands
 of events. A browser resuming after update 4200 needs that sequence
-number as its last event ID. To set metadata, replace the pipe above
-with an explicit loop. Keep the report ID in the data.
+number as its last event ID. Keep the report ID in the JSON data.
 
-    while ($sse->is_started) {
-        my $item = await $sub->next_item;
-        last unless $sse->is_started && defined $item;
-        await $sse->send_event(event => 'progress', id => $item->{sequence}, data => $item);
-    }
+Here C<updates> returns a Future for a cursor with C<next_item> and
+C<close($outcome)>. The handler owns the cursor. C<with_cleanup> waits
+for it to close once, including on disconnect or failure.
+
+    use PAGI::Utils qw(with_cleanup);
+
+    await $sse->start;
+    return unless $sse->is_started;
+    my $cursor = await $reports->updates(7);
+    await with_cleanup($sse->connection, async sub {
+        await $sse->pipe_from($cursor, via => sub ($row) {
+            return $sse->send_json($row, event => 'progress', id => $row->{sequence});
+        });
+        await $sse->close if $sse->is_started;
+    }, sub ($outcome) {
+        return $cursor->close($outcome);
+    });
 
 Await sends, required writes and cleanup directly.
 Give each required operation a timeout. Cancelling a Future alone cannot
 tell you whether a database write committed.
 
+=head2 Send one update from a push feed
+
 A push feed may ignore the return value of its callback. To deliver its
-next update, let the callback resolve a Future. The request handler owns
+next text update, let the callback resolve a Future. The request handler owns
 the send and unsubscribe. C<subscribe> here returns an async unsubscribe
 callback.
 
@@ -363,7 +437,7 @@ callback.
         await select_ready($next, owned => [$sse->connection->end_future]);
         if ($sse->is_started) {
             my $item = $next->get;
-            await $sse->send_event(event => 'update', data => $item) if defined $item;
+            await $sse->send_text($item, event => 'update') if defined $item;
         }
         await $sse->close if $sse->is_started;
     }, sub { $unsubscribe->() });
@@ -383,7 +457,7 @@ between ticks wakes the same wait as the deadline.
         my $tick = 0;
         while (await elapsed(sub { Future::IO->sleep(5) }, until => $end)) {
             last unless $sse->is_started;
-            await $sse->send_event(event => 'tick', data => ++$tick);
+            await $sse->send_text(++$tick, event => 'tick');
         }
     });
 
@@ -409,11 +483,11 @@ both leave. Each viewer can set its own deadline.
     );
     return unless $sse->is_started;
     if (!@ready) {
-        await $sse->send_event(event => 'withdrawn', data => 'Stopped waiting.');
+        await $sse->send_text('Stopped waiting.', event => 'withdrawn');
     } elsif ($work->is_failed) {
-        await $sse->send_event(event => 'failed', data => $job->{state}{status});
+        await $sse->send_text($job->{state}{status}, event => 'failed');
     } else {
-        await $sse->send_event(event => 'result', data => [$work->get]);
+        await $sse->send_json([$work->get], event => 'result');
     }
     await $sse->close if $sse->is_started;
 
@@ -449,7 +523,7 @@ closing that tab removes just its stream.
     async sub publish_progress {
         my ($id, $status) = @_;
         my @sends = map {
-            $_->send_event(event => 'progress', id => $id, data => $status)
+            $_->send_text($status, event => 'progress', id => $id)
         } values %watching;
         await Future->wait_all(@sends);
         for my $send (@sends) {
@@ -465,11 +539,11 @@ The job assigns the ID once so every tab receives the same ID for that
 update. A tab that joins later receives future updates. For replay, see
 F<examples/sse/job-progress.pl>.
 
-Each worker has its own C<%watching>, even when the workers run on the same
-machine. For a job with watchers on several workers or hosts, publish the
-update and its ID through a shared backend such as Redis with
-C<PAGI::Middleware::Channels>. Each subscribed worker awaits
-C<publish_progress> to deliver that update to its local tabs.
+Each worker has its own C<%watching>, even on the same machine.
+For watchers on several workers or hosts, publish the update and its
+ID to a shared topic. Each worker with watchers subscribes to that topic
+and calls C<< await publish_progress($id, $status) >> for its local tabs.
+Keep the stream objects and their C<refaddr> keys in that worker.
 
 =head2 Read a POST before choosing a response
 

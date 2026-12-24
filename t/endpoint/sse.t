@@ -63,7 +63,7 @@ subtest 'custom start orders keepalive before events and awaits cleanup' => sub 
     my $ep = Local::Feed->new(cleanup => $cleanup, connect => async sub {
         ($stream) = @_;
         await $stream->start(headers => [['x-feed','builds']]);
-        await $stream->send('ready');
+        await $stream->send_text('ready');
     });
     my $app = dispatch($ep, $scope, sub {
         push @wire, $_[0];
@@ -174,7 +174,7 @@ subtest 'cleanup follows a data send even if the subscriber leaves during middle
     my $ep = Local::Feed->new(connect => async sub {
         my ($sse) = @_;
         await $sse->start;
-        await $sse->send('update');
+        await $sse->send_text('update');
     });
     my $app = dispatch($ep, $scope, sub {
         return $_[0]{type} eq 'sse.send' ? $audit : Future->done;
@@ -223,7 +223,7 @@ for my $case (qw(keepalive before_write during_write cleanup_error audit_error))
             my ($sse) = @_;
             await $sse->start;
             $conn->_mark_disconnected('client_closed', 'lost tab') if $case eq 'before_write';
-            await $sse->send('ready');
+            await $sse->send_text('ready');
         });
         my $app = dispatch($ep, $scope, sub {
             my ($type) = $_[0]{type};

@@ -28,16 +28,14 @@ package ReportFeed {
 
 # A report ID belongs to the record. Its sequence is the feed position a
 # browser can send back as Last-Event-ID.
-async sub manual ($sse, $feed, $json) {
+async sub manual ($sse, $feed) {
     while ($sse->is_started) {
         my $item = await $feed->next_item;
         last unless $sse->is_started && defined $item;
-        if ($json) {
-            await $sse->send_json($item);
-        } elsif (ref $item eq 'HASH') {
-            await $sse->send_event(id => "$item->{sequence}", event => $item->{event}, data => $item);
+        if (ref $item eq 'HASH') {
+            await $sse->send_json($item, event => $item->{event}, id => $item->{sequence});
         } else {
-            await $sse->send_event(data => $item);
+            await $sse->send_text($item);
         }
     }
 }
@@ -53,11 +51,18 @@ async sub ($scope, $receive, $send) {
     my $feed = ReportFeed->subscribe;
     await with_cleanup($sse->connection, async sub {
         if ($path eq '/piped') {
-            await $sse->pipe_from($feed);
+            await $sse->pipe_from($feed, via => sub ($item) {
+                return $sse->send_json($item) if ref $item eq 'HASH';
+                return $sse->send_text($item);
+            });
+        } elsif ($path eq '/json') {
+            await $sse->pipe_from($feed, via => sub ($item) {
+                return $sse->send_json($item);
+            });
         } else {
-            await manual($sse, $feed, $path eq '/json');
+            await manual($sse, $feed);
         }
-        await $sse->send_event(event => 'done', data => 'complete') if $sse->is_started;
+        await $sse->send_text('complete', event => 'done') if $sse->is_started;
         await $sse->close if $sse->is_started;
     }, sub { $feed->unsubscribe });
 };

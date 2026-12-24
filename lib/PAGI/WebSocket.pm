@@ -87,7 +87,7 @@ async sub send_text {
 async sub send_bytes {
     my ($self, $bytes) = @_;
     $bytes = "$bytes" if defined $bytes;
-    utf8::downgrade($bytes, 1) or Carp::croak 'send_bytes requires encoded bytes';
+    utf8::downgrade($bytes, 1) or Carp::croak 'send_bytes requires octets';
     return await $self->_emit({type => 'websocket.send', bytes => $bytes});
 }
 
@@ -490,6 +490,11 @@ C<subscribe> returns an asynchronous unsubscribe callback.
 
 For a publisher that ignores callback results, hand notifications to an
 awaited consumer. L<PAGI::SSE/Follow a live feed> shows how to do this.
+
+If C<$room> stores callbacks in memory, only sockets in the publishing
+worker hear the message. For a room spanning several workers or hosts,
+send the notice through a shared topic. Each worker invokes its local
+callbacks for that room.
 
 =head2 Give a room socket its route parameter
 

@@ -278,13 +278,11 @@ field of your own, because Content-Length can't be a trailer (RFC 9110,
         has_trailers => 1,
         body         => async sub ($writer) {
             my ($sha, $length) = (Digest::SHA->new(256), 0);
-            while ($writer->is_connected) {
-                my $chunk = await $source->next_chunk;
-                last unless $writer->is_connected && defined $chunk;
-                $sha->add($chunk);
-                $length += length $chunk;
-                await $writer->write($chunk);
-            }
+            await $writer->pipe_from($source, via => sub ($bytes) {
+                $sha->add($bytes);
+                $length += length $bytes;
+                return $writer->write($bytes);
+            });
             return unless $writer->is_connected;
             $writer->set_trailers([
                 ['content-digest', 'sha-256=:' . $sha->b64digest . '=:'],
@@ -446,7 +444,8 @@ L</SUBCLASSING>, whose items are characters.
 
 =item *
 
-C<pipe_from> relays the source's chunks as bytes, as given.
+By default, C<pipe_from> forwards bytes unchanged. A C<via> callback
+receives the same bytes. A character can span two chunks.
 
 =item *
 
@@ -513,9 +512,10 @@ F<examples/response/stream.pl> and L<PAGI::Response::Writer/pipe_from>.
 =head2 One source or several
 
 In F<examples/response/stream.pl> compare C</feed> and C</manual>. Both
-subscribe in C<produce> and unsubscribe in C<close>. Use C<pipe_from>
-when every byte goes straight to the client. Use the manual loop to
-inspect a chunk or decide which chunks to send. Both versions await each read.
+subscribe in C<produce> and unsubscribe in C<close>. C</manual> shows
+the loop that C<pipe_from> handles for C</feed>. To inspect each chunk
+as you write it, pass C<via> as in C</download>. Write the loop yourself
+when you need to decide when to stop reading.
 
 The C</combined> producer records each part as soon as it opens. If
 opening the second fails, C<close> still has the first. Each pipe stops
@@ -693,6 +693,11 @@ Give each client its own subscription. In F<examples/response/stream.pl>,
 C<next_chunk> yields the greeting first, then the published messages as
 UTF-8 lines. C<close($outcome)> unsubscribes. The per-request producer
 acquires the subscription before the greeting and releases it in C<close>.
+
+Run this example with C<--workers 1> so C</publish> and C</feed> use
+the same subscription list. With several workers or hosts, publish each
+message to a shared topic and let each worker deliver it to its own
+subscribers.
 
     sub produce ($self, $writer) {
         my $sub = $self->{subscription} = $self->{feed}->subscribe;

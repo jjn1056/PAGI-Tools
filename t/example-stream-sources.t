@@ -22,10 +22,10 @@ subtest 'two subscriptions to the same feed, one manual and one piped' => sub {
     my $b = $client->stream('/feed');
     my $greeting = $b->receive_chunk;
     is $a->receive_chunk, $greeting;
-    like $client->get('/publish?first')->content, qr/to 2 follower/;
+    like $client->get('/publish?message=first')->content, qr/to 2 follower/;
     is $_->receive_chunk, "first\n" for $a, $b;
     $a->close;
-    like $client->get('/publish?second')->content, qr/to 1 follower/;
+    like $client->get('/publish?message=second')->content, qr/to 1 follower/;
     is $b->receive_chunk, "second\n";
     $b->close;
     is [splice @log], [("feed ended: disconnected\n") x 2];
