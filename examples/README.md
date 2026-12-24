@@ -59,6 +59,38 @@ Future. Use `async sub` or return a Future directly. If a read can wait
 forever, arrange for the owner to wake it when the client leaves. Await
 each send and cleanup outside that wait.
 
+## Worker startup and cleanup
+
+Run the [two-resource example](lifespan/resources.pl) in one terminal.
+
+```sh
+run_example lifespan/resources.pl
+```
+
+The worker creates a temporary directory and opens a visit log inside it.
+Run `curl "$base/"` in another terminal, then inspect the log at the path
+printed by the server. Each request adds a timestamp. Press Ctrl-C in the
+server terminal. The worker closes and deletes the log before removing the
+directory.
+
+The example writes one line synchronously per request. For a busy
+service, keep slow log writes off the event loop.
+
+Now make the log open fail.
+
+```sh
+PAGI_FAIL_OPEN=1 run_example lifespan/resources.pl
+```
+
+The worker tries to open the log in a missing subdirectory. Watch for
+`Created` and `Removed` with the same path. Startup fails, and the worker
+never receives a shutdown event. Registering cleanup with `$defer` as soon
+as the directory exists covers both paths.
+
+[Echo Room](websocket/echo-room/README.md) uses the same pattern to stop
+a background task. It runs once per worker. Each WebSocket handler still
+releases its own visit when the connection ends.
+
 ## Try it in a browser
 
 Run `run_example report-room/app.pl` and open [Report room](http://127.0.0.1:5000/).

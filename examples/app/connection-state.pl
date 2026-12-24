@@ -20,7 +20,8 @@ my $app = async sub ($scope, $receive, $send) {
 };
 
 # Each request gets a shallow copy of the state and shares the same metrics hash.
-PAGI::Lifespan->wrap($app, startup => sub ($state) {
+PAGI::Lifespan->wrap($app, startup => sub ($state, $) {
+    die "This app needs lifespan state\n" unless defined $state;
     $state->{service} = 'reports';
     $state->{metrics} = { requests => 0 };
 });

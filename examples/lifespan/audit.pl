@@ -21,14 +21,12 @@ package AuditedEcho {
 
 PAGI::Lifespan->wrap(
     AuditedEcho->new,
-    startup => sub ($state) {
+    startup => sub ($state, $defer) {
         die "This app needs lifespan state\n" unless defined $state;
         my $path = "audit-$$.log";
         open my $fh, '>>', $path or die "open $path: $!";
+        $defer->(sub { close $fh or die "close audit: $!" });
         $state->{audit} = $fh;
         warn "Writing disconnects to $path\n";
-    },
-    shutdown => sub ($state) {
-        close $state->{audit} or die "close audit: $!";
     },
 );

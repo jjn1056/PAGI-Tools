@@ -2,6 +2,7 @@ use v5.24;
 use warnings;
 use utf8;
 use Test2::V0;
+use Future::IO;
 use PAGI::Test::Client;
 use lib 't/lib';
 use PAGITest::Connected qw(ws_scope send_to);
@@ -123,4 +124,77 @@ $peer->send_text('x' x 501);
 is $peer->close_code, 1009;
 is $peer->close_reason, 'Message too long';
 unlike join('', @log), qr/\Q$token\E/, 'session secret is never logged';
+
+subtest 'a cookie cannot revive an expired room between sweeps' => sub {
+    my $worker = EchoRoom::App->new;
+    my $client = PAGI::Test::Client->new(app => $worker);
+    $client->get('/');
+    my $old = $client->cookie('pagi_echo_room');
+    $worker->{rooms}{$old}{last_seen} = time - 3601;
+    is $client->get('/session')->status, 410;
+    ok $client->websocket('/echo')->refused;
+    $client->get('/');
+    isnt $client->cookie('pagi_echo_room'), $old;
+};
+
+subtest 'one timer per worker expires idle rooms without page visits' => sub {
+    my @timers;
+    no warnings 'redefine';
+    local *Future::IO::sleep = sub { push @timers, Future->new; return $timers[-1] };
+    my $worker = EchoRoom::App->new;
+    my $client = PAGI::Test::Client->new(app => $worker, lifespan => 1);
+    $client->start;
+    $client->get('/');
+    my $active = $client->cookie('pagi_echo_room');
+    my $ws = $client->websocket('/echo');
+    $ws->receive_json;
+    my $idle = PAGI::Test::Client->new(app => $worker);
+    $idle->get('/');
+    my $old = $idle->cookie('pagi_echo_room');
+    $worker->{rooms}{$_}{last_seen} = time - 3601 for ($active, $old);
+    my $fresh = PAGI::Test::Client->new(app => $worker);
+    $fresh->get('/');
+    ok exists $worker->{rooms}{$old}, 'a page visit leaves other rooms alone';
+    is scalar @timers, 1;
+    $timers[0]->done;
+    ok !exists $worker->{rooms}{$old}, 'the worker reclaims the idle room';
+    is $fresh->get('/session')->status, 204;
+    is $client->get('/session')->status, 204, 'an open socket protects the room';
+    $ws->close;
+    $timers[1]->done;
+    is $client->get('/session')->status, 204, 'disconnect restarts the idle period';
+    $client->stop;
+    ok $timers[2]->is_cancelled, 'shutdown wakes the idle loop';
+    is scalar @timers, 3, 'shutdown scheduled no more work';
+};
+
+subtest 'a room can expire while the upgrade is in flight' => sub {
+    my $worker = EchoRoom::App->new;
+    my $client = PAGI::Test::Client->new(app => $worker);
+    $client->get('/');
+    my $id = $client->cookie('pagi_echo_room');
+    my $scope = ws_scope(path => '/echo', headers => [['cookie', "pagi_echo_room=$id"]]);
+    my @events;
+    my $send = send_to($scope, \@events);
+    my $gate = Future->new;
+    my $run = $worker->websocket($scope, sub { die 'unexpected receive' }, sub {
+        $send->(@_);
+        return $_[0]{type} eq 'websocket.accept' ? $gate : Future->done;
+    });
+    $worker->{rooms}{$id}{last_seen} = time - 3601;
+    $gate->done;
+    ok $run->is_done;
+    is [map { $_->{type} } @events], [qw(websocket.accept websocket.close)];
+    is $events[-1]{code}, 4001;
+};
+
+subtest 'worker observes expiry failure immediately and at shutdown' => sub {
+    my $timer = Future->new;
+    no warnings 'redefine';
+    local *Future::IO::sleep = sub { $timer };
+    my $client = PAGI::Test::Client->new(app => EchoRoom::App->new, lifespan => 1);
+    $client->start;
+    like warnings { $timer->fail("clock failed\n") }, [match qr/Room expiry stopped: clock failed/];
+    like dies { $client->stop }, qr/cleanup failed: clock failed/;
+};
 done_testing;

@@ -78,14 +78,13 @@ for my $mode (qw(handler_error peer_close failed_write)) {
         };
         my $app = PAGI::Lifespan->wrap($dispatch,
             startup => sub {
-                my ($state) = @_;
+                my ($state, $defer) = @_;
                 open $audit, '>>', $path or die "open audit: $!";
+                $defer->(sub {
+                    close $audit or die "audit close: $!";
+                    push @trace, 'closed audit';
+                });
                 $state->{audit} = $audit;
-            },
-            shutdown => sub {
-                my ($state) = @_;
-                close $state->{audit} or die "audit close: $!";
-                push @trace, 'closed audit';
             },
         );
         my $server = PAGI::Server->new(app => $app, host => '127.0.0.1', port => 0,

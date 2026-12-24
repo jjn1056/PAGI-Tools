@@ -5,6 +5,7 @@ use Test2::V0;
 use Future::AsyncAwait;
 use Time::HiRes ();
 
+use PAGI::Lifespan;
 use PAGI::Test::Client;
 use Test::Lib;
 use PAGITest::LowercaseHeaders;
@@ -404,6 +405,28 @@ subtest 'a decline that arrives after off-loop I/O resolves promptly' => sub {
     like dies { with_timeout(20, sub { $client->start }) }, qr/no lifespan here/,
         "strict: start() dies with the application's raise";
     ok Time::HiRes::time() - $t0 < 2, 'strict: promptly, not after the drive timeout';
+};
+
+subtest 'auto mode reports a startup failure after cleanup' => sub {
+    my $closes = 0;
+    my $app = PAGI::Lifespan->wrap($http_only_app, startup => sub {
+        my ($state, $defer) = @_;
+        $defer->(sub { ++$closes });
+        die "redis offline\n";
+    });
+    my $auto = PAGI::Test::Client->new(app => $app, lifespan => 'auto');
+    like dies { with_timeout(20, sub { $auto->start }) }, qr/redis offline/;
+    is $closes, 1;
+};
+
+subtest 'stop reports a failed deferred close' => sub {
+    my $app = PAGI::Lifespan->wrap($http_only_app, startup => sub {
+        my ($state, $defer) = @_;
+        $defer->(sub { die "cache\n" });
+    });
+    my $client = PAGI::Test::Client->new(app => $app, lifespan => 1);
+    with_timeout(20, sub { $client->start });
+    like dies { with_timeout(20, sub { $client->stop }) }, qr/cleanup failed: cache/;
 };
 
 done_testing;

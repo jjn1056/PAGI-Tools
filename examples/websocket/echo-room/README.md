@@ -31,13 +31,28 @@ room=1 socket=1 disconnected code=1000 cause=closed remaining=1 reason="Page lea
 
 The browser tries to send a close frame on page departure. A reload can send the same reason as a tab close. The log includes the peer’s reason when supplied. If a device loses its network, that frame may never arrive. The server then detects a transport failure or a keepalive timeout. The example requests a ping every 15 seconds with a 10-second pong timeout. The connection’s end notification supplies the logged code and cause. The handler removes its visit when it exits, including when a message fails while the peer is still connected. Room numbers can be logged safely without exposing the cookie.
 
+## Expiring idle rooms
+
+In [EchoRoom::App](lib/EchoRoom/App.pm), `to_app` wraps the usual
+`PAGI::App::Runnable` application with `PAGI::Lifespan`. Each worker runs
+one `expire_rooms` loop. Once a minute it removes rooms that have
+been idle for more than an hour and have no open sockets. The last socket
+leaving restarts the idle period.
+
+Between sweeps, `room_for` checks only the room named by the visitor's
+cookie. An expired session gets HTTP 410 from `/session`, a reconnect is
+refused, and opening the page creates a fresh room.
+
+At shutdown the deferred callback signals the loop to stop and returns
+its Future. The worker can finish without waiting out the minute. If the
+loop fails, the app logs the error immediately and reports it at shutdown.
+
 ## Why reconnects use one worker
 
 The cookie holds a token. The worker that served the page keeps the room
 and its history in memory. If the WebSocket handshake reaches another
 worker, that worker cannot find the token and refuses the connection
-with HTTP 403. A restart clears the rooms. A page visit also discards rooms
-that have had no sockets and no activity for an hour.
+with HTTP 403. A restart clears the rooms.
 
 To let any worker handle a reconnect, put the session and history in a
 shared store keyed by the token. Keep open sockets in the worker that

@@ -3,17 +3,20 @@ package EchoRoom::App;
 use v5.40;
 use parent 'PAGI::App::Runnable';
 use utf8;
+use Future;
 use Future::AsyncAwait;
+use Future::IO;
 use JSON::PP qw(encode_json);
 use Crypt::URandom ();
 use File::Spec;
 use EchoRoom;
 use PAGI::Headers;
+use PAGI::Lifespan;
 use PAGI::Request;
 use PAGI::Response;
 use PAGI::Response::File;
 use PAGI::Response::Text;
-use PAGI::Utils qw(app_home);
+use PAGI::Utils qw(app_home elapsed);
 use PAGI::WebSocket;
 
 my $index_path = File::Spec->catfile(app_home(__FILE__), 'index.html');
@@ -26,6 +29,36 @@ sub BUILD ($self, $args) {
     $self->{next_room} = 0;
 }
 
+sub to_app ($self) {
+    return PAGI::Lifespan->wrap($self->SUPER::to_app, startup => sub ($, $defer) {
+        my $stop = Future->new;
+        my $work = $self->expire_rooms($stop);
+        $defer->(sub {
+            $stop->done;
+            return $work;
+        });
+        $work->on_fail(sub ($message, @) { warn "Room expiry stopped: $message\n" });
+        return;
+    });
+}
+
+async sub expire_rooms ($self, $stop) {
+    my $rooms = $self->{rooms};
+    while (await elapsed(sub { Future::IO->sleep(60) }, until => $stop)) {
+        my $now = time;
+        for my $token (keys %$rooms) {
+            delete $rooms->{$token} if $rooms->{$token}->expired($now);
+        }
+    }
+}
+
+# A room can expire between sweeps. Check only the visitor's own room.
+sub room_for ($self, $token) {
+    my $room = $self->{rooms}{$token};
+    return if $room && $room->expired(time);
+    return $room;
+}
+
 sub call ($self, $scope, $receive, $send) {
     return $self->http($scope, $receive, $send) if $scope->{type} eq 'http';
     return $self->websocket($scope, $receive, $send) if $scope->{type} eq 'websocket';
@@ -34,7 +67,7 @@ sub call ($self, $scope, $receive, $send) {
 
 async sub websocket ($self, $scope, $receive, $send) {
     my $ws = PAGI::WebSocket->new(scope => $scope, receive => $receive, send => $send);
-    my $room = $self->{rooms}{$ws->cookie($cookie) // ''};
+    my $room = $self->room_for($ws->cookie($cookie) // '');
     return await $ws->deny(PAGI::Response::Text->new(status => 403, content => 'Open the room first'))
         unless $ws->path eq '/echo' && $room;
 
@@ -49,8 +82,8 @@ async sub websocket ($self, $scope, $receive, $send) {
 async sub echo_socket ($self, $ws, $room) {
     await $ws->accept;
     return unless $ws->is_connected;
-    # Another tab can clear the room while this handshake is pending.
-    return await $ws->close(4001, 'Session cleared') if $room->cleared;
+    # The room can expire or another tab can clear it during the handshake.
+    return await $ws->close(4001, 'Session cleared') if $room->cleared || $room->expired(time);
 
     my ($visit, $kind) = $room->add_socket($ws);
     my $id = $room->id;
@@ -89,16 +122,12 @@ async sub http ($self, $scope, $receive, $send) {
     my $path = $req->path;
     my $res;
     if ($path eq '/' && $method eq 'GET') {
-        my $now = time;
-        for my $key (keys %$rooms) {
-            delete $rooms->{$key} if $rooms->{$key}->expired($now);
-        }
         $res = PAGI::Response::File->new(
             path => $index_path,
             content_type => 'text/html; charset=utf-8',
             headers => $no_store,
         );
-        unless ($rooms->{$token}) {
+        unless ($self->room_for($token)) {
             $token = unpack('H*', Crypt::URandom::urandom(24));
             $rooms->{$token} = EchoRoom->new(++$self->{next_room});
             $res->set_cookie($cookie, $token, httponly => 1, samesite => 'Strict',
@@ -106,7 +135,7 @@ async sub http ($self, $scope, $receive, $send) {
         }
         $rooms->{$token}->touch;
     } elsif ($path eq '/session' && $method eq 'GET') {
-        $res = PAGI::Response->new(status => $rooms->{$token} ? 204 : 410, headers => $no_store);
+        $res = PAGI::Response->new(status => $self->room_for($token) ? 204 : 410, headers => $no_store);
     } elsif ($path eq '/session' && $method eq 'DELETE') {
         if (my $room = delete $rooms->{$token}) {
             warn sprintf "room=%d session cleared\n", $room->id;
