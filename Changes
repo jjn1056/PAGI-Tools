@@ -2,6 +2,10 @@
 
 Unreleased
 
+  - PAGI::Middleware::ServerError answers unexpected exceptions with a
+    plain 500 or a custom fallback, then rethrows the original error.
+    Put CORS and RequestId outside it to include their headers on errors.
+
   - PAGI::Middleware::ConditionalGet replies with 304 on a matching
     GET or HEAD without buffering the body. It and Response::File now
     handle commas inside ETags, ignore malformed tag lists and accept

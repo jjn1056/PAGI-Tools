@@ -223,6 +223,9 @@ app fails, the response never passes through this stack.
 Run F<examples/middleware/cors.pl> to compare a preflight, a successful
 POST and a rejected upload.
 
+To cover unexpected failures too, see
+L<PAGI::Middleware::ServerError/Let a browser read the request ID on a 413 or 500>.
+
 =head1 SEE ALSO
 
 L<PAGI::Middleware>, L<PAGI::Middleware::ErrorHandler>,

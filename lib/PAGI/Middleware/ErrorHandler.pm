@@ -112,10 +112,15 @@ PAGI::Middleware::ErrorHandler - Answers the HTTP errors an application throws
 
 =head1 DESCRIPTION
 
-A L<PAGI::Middleware> that turns what the application throws into a
-response, when it can, and leaves the rest to the server. It's
-Starlette's C<ExceptionMiddleware>: the server, not this, makes the 500 for
-an error nobody answers, and reports it.
+A L<PAGI::Middleware> that answers HTTP exceptions and errors your
+C<renderer> recognizes. An unanswered exception goes to the caller.
+If it reaches the server before the response starts, the server makes
+the 500 and reports the error.
+
+Use L<PAGI::Middleware::ServerError> when that 500 should also go
+through outer middleware such as CORS or RequestId. Use ErrorHandler
+on a mounted app when the surrounding site should answer unexpected
+errors.
 
 A C<pagi.disconnected> failure passes through unchanged. Once the
 connection ends, even an independent failure goes straight to the
@@ -293,6 +298,6 @@ is pending, register C<on_disconnect> on the connection.
 
 =head1 SEE ALSO
 
-L<PAGI::Exception::HTTP>, L<PAGI::Middleware>
+L<PAGI::Exception::HTTP>, L<PAGI::Middleware>, L<PAGI::Middleware::ServerError>
 
 =cut
