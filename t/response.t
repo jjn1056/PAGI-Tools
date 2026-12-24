@@ -7,6 +7,7 @@ use PAGI::Test::Client;
 use Test::Lib;
 use PAGITest::LowercaseHeaders;
 
+use PAGI::Headers;
 use PAGI::Response;
 
 # Serves a response for one GET, as a strict server would.
@@ -118,6 +119,24 @@ subtest 'headers: yours, lowercased, and they win' => sub {
     my $typed = get(PAGI::Response->new(content => 'abc', content_type => 'image/png', status => 201));
     is $typed->status, 201, 'status';
     is $typed->content_type, 'image/png', 'content_type';
+};
+
+subtest 'flat headers and a header reader both preserve repeated fields and explicit type' => sub {
+    my $headers = PAGI::Headers->new([
+        ['Set-Cookie', 'a=1'], ['Content-Type', 'text/plain'], ['Set-Cookie', 'b=2'],
+    ]);
+    my $flat = ['Set-Cookie' => 'a=1', 'Content-Type' => 'text/plain', 'Set-Cookie' => 'b=2'];
+    for my $input ($flat, $headers) {
+        my $response = PAGI::Response->new(
+            content => 'hi', content_type => 'text/html', headers => $input,
+        );
+        is sent_headers(get($response)), [
+            ['set-cookie', 'a=1'], ['content-type', 'text/plain'], ['set-cookie', 'b=2'],
+            ['content-length', 2],
+        ];
+    }
+    is $flat->[0], 'Set-Cookie', 'normalizing the name leaves the input list intact';
+    is $headers->get_all('content-length'), [], 'the derived length belongs to the response';
 };
 
 subtest 'a middleware that edits the start in place changes only that request' => sub {

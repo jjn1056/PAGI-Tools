@@ -6,6 +6,7 @@ use parent 'PAGI::App';
 use Carp ();
 use Encode ();
 use Future::AsyncAwait;
+use PAGI::Headers ();
 use PAGI::Response::Head;
 use PAGI::Utils ();
 use Class::Tiny;   # new, BUILDARGS and BUILD; the fields are this class's own
@@ -66,17 +67,18 @@ sub prepare_content_type {
 # length on a status that has no body (RFC 9110), nor without a body.
 sub prepare_headers {
     my ($self, $args, %prepared) = @_;
-    my @headers = map { my $name = $_->[0]; $name =~ tr/A-Z/a-z/; [$name, $_->[1]] } @{ $args->{headers} // [] };
+    my $headers = PAGI::Headers->as_pairs($args->{headers} // []);
+    $_->[0] =~ tr/A-Z/a-z/ for @$headers;
     # Each is added only where there is none of its name yet: yours is the
     # one sent.
-    PAGI::Utils::add_header_unless_present(\@headers, 'content-length' => length $prepared{body})
+    PAGI::Utils::add_header_unless_present($headers, 'content-length' => length $prepared{body})
         if defined $prepared{body} && !_without_content($prepared{status});
-    PAGI::Utils::add_header_unless_present(\@headers, 'content-type' => $prepared{content_type})
+    PAGI::Utils::add_header_unless_present($headers, 'content-type' => $prepared{content_type})
         if defined $prepared{content_type};
-    PAGI::Utils::add_header_unless_present(\@headers,
+    PAGI::Utils::add_header_unless_present($headers,
         'content-disposition' => _content_disposition($args->{inline} ? 'inline' : 'attachment', $args->{filename}))
         if defined $args->{filename} || $args->{inline};
-    return \@headers;
+    return $headers;
 }
 
 # A Content-Disposition value (RFC 6266): a printable ASCII filename quoted,
@@ -335,10 +337,22 @@ The status code. Defaults to 200.
 
 =item headers
 
-Your headers, as the PAGI spec writes them: C<[[name, value], ...]>, values
-as bytes. They're copied, with each name lowercased (ASCII letters only,
-since names are bytes). A C<content-type> or C<content-length> you give is
-the one sent.
+Give a flat arrayref, PAGI pairs or a read-only L<PAGI::Headers> object.
+Each of these sends the same field.
+
+    use PAGI::Headers;
+
+    my $private = PAGI::Headers->new([['Cache-Control', 'private']]);
+
+    PAGI::Response->new(content => $bytes, headers => ['Cache-Control' => 'private']);
+    PAGI::Response->new(content => $bytes, headers => [['Cache-Control', 'private']]);
+    PAGI::Response->new(content => $bytes, headers => $private);
+
+Supply values as bytes. The response copies the fields, lowercases the
+names and keeps repeated fields in order. A C<Content-Type> or
+C<Content-Length> you supply takes precedence. You can reuse C<$private>
+across responses. Each response adds its own length, type and cookies
+to its copy.
 
 =item content_type
 
@@ -375,17 +389,16 @@ with C<produce($writer)> and an optional C<close($outcome)>. Code that looks at
 responses it didn't build checks C<< $response->isa('PAGI::Response::Stream') >>
 before treating C<body> as bytes.
 
-C<headers> is not only the headers you set: it's those, normalized (each
-name lowercased), plus the ones worked out for you, the Content-Length and
-the Content-Type. It's the list the start sends, as
-C<[[name, value], ...]>. It's the response's own list, as a Moose C<ro>
-attribute returns it: don't change what's in it. L</set_cookie> adds to it.
+C<headers> always returns PAGI pairs, C<[[name, value], ...]>, including
+any computed Content-Length and Content-Type. Treat this list as read-only.
+L</set_cookie> appends to it. To adjust headers for one request, use the
+L<PAGI::Response::Head> passed to L</start>.
 
 =head2 set_cookie
 
     $response->set_cookie($name, $value, %attributes);
 
-    PAGI::Response->new(status => 303, headers => [['location', '/']])
+    PAGI::Response->new(status => 303, headers => [Location => '/'])
         ->set_cookie(session => $id, max_age => 86400, httponly => 1, secure => 1);
 
 Adds a Set-Cookie header, after the others, and returns the response, so

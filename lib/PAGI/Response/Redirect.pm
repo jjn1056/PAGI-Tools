@@ -80,7 +80,7 @@ PAGI::Response::Redirect - a response that sends the client somewhere else
 A redirect is only a 3xx status and a Location header, and you can send one
 with L<PAGI::Response> and no help:
 
-    PAGI::Response->new(status => 303, headers => [[location => $url]]);
+    PAGI::Response->new(status => 303, headers => [Location => $url]);
 
 We provide this class because that's surprisingly easy to get wrong. A URL
 with a space, or any character outside ASCII, has to be percent-encoded, as

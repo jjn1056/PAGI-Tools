@@ -72,7 +72,7 @@ my $app = sub {
         ($status, $data) = ($busy ? 409 : 202, $current->{state});
     }
     return PAGI::Response::JSON->new(
-        status => $status, content => $data, headers => [['cache-control', 'no-store']],
+        status => $status, content => $data, headers => ['Cache-Control' => 'no-store'],
     )->call(@_);
 };
 

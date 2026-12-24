@@ -11,6 +11,11 @@ Open <http://127.0.0.1:5000/>. Type a message and press Enter. The server revers
 
 For a code walkthrough, start with `call` in [EchoRoom::App](lib/EchoRoom/App.pm). Follow `http` to see where the app sets the session cookie, or `websocket` and then `echo_socket` to follow one connection from handshake through cleanup. [EchoRoom.pm](lib/EchoRoom.pm) tracks the sockets and echo history that belong to the same browser session.
 
+The page and both session routes share a read-only `PAGI::Headers` object
+for `Cache-Control: no-store`. Each response gets its own copy. Opening a
+new room sets a cookie on the page response. Checking `/session` sends
+the same cache policy without setting the cookie again.
+
 ## Try the connection lifecycle
 
 1. Click **Test reconnect**. The browser closes its socket, reconnects automatically, and shows the same room number and history with a new socket number.

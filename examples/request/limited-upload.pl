@@ -23,7 +23,7 @@ use PAGI::Utils qw(with_middleware);
 
 my $directory = $ENV{PAGI_UPLOAD_DIR} // File::Spec->tmpdir;
 my $upload = async sub ($scope, $receive, $send) {
-    PAGI::Exception::HTTP->throw(status_code => 405, headers => [['allow', 'POST']])
+    PAGI::Exception::HTTP->throw(status_code => 405, headers => [Allow => 'POST'])
         unless ($scope->{method} // '') eq 'POST';
     my $stream = PAGI::Request->new(scope => $scope, receive => $receive)->body_stream;
     # Local file operations are synchronous. File::Temp owns the partial file.

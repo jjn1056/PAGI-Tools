@@ -4,6 +4,7 @@ use Test2::V0;
 use Future;
 
 use PAGI::Exception::HTTP;
+use PAGI::Headers;
 
 package Local::Cause {
     use overload '""' => sub { 'a cause object' }, fallback => 1;
@@ -42,6 +43,15 @@ subtest 'what new refuses' => sub {
         'an unknown argument';
     like dies { PAGI::Exception::HTTP->throw(status_code => 200) }, qr/\Astatus_code must be an integer from 400 to 599/,
         'throw checks the same way';
+};
+
+subtest 'an HTTP error can carry repeated authentication challenges' => sub {
+    my $challenges = [['www-authenticate', 'Bearer'], ['www-authenticate', 'Basic realm="notes"']];
+    my $flat = ['www-authenticate' => 'Bearer', 'www-authenticate' => 'Basic realm="notes"'];
+    for my $input ($flat, PAGI::Headers->new($challenges)) {
+        my $error = PAGI::Exception::HTTP->new(status_code => 401, headers => $input);
+        is $error->headers, $challenges;
+    }
 };
 
 subtest 'headers is a copy each time' => sub {

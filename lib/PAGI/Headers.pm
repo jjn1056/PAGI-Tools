@@ -6,8 +6,8 @@ use Carp ();
 use Scalar::Util ();
 use PAGI::Utils ();
 
-# Report malformed headers at the application's accept or start call.
-our @CARP_NOT = qw(PAGI::WebSocket PAGI::SSE);
+# Report malformed headers at the caller that supplied them.
+our @CARP_NOT = qw(PAGI::WebSocket PAGI::SSE PAGI::Response PAGI::Exception::HTTP);
 
 sub new {
     my ($class, $pairs) = @_;
@@ -116,6 +116,17 @@ PAGI::Headers - Read HTTP header fields from PAGI name/value pairs
     my $id      = $headers->get_single('x-request-id');
     my $cookies = $headers->get_all('set-cookie');  # ['theme=dark', 'lang=en']
 
+=head1 DESCRIPTION
+
+C<PAGI::Headers> is a read-only snapshot. Requests, multipart parts,
+uploads and L<PAGI::Test::Response> give you one through C<headers>.
+Use C<get_single> when you expect exactly one value and C<get_all> when
+you want every occurrence in order.
+
+You can also build a set of response headers once and pass it to several
+responses. Each response gets its own copy. See L<PAGI::Response> and
+F<examples/websocket/echo-room/lib/EchoRoom/App.pm>.
+
 =head1 METHODS
 
 =head2 new
@@ -127,19 +138,21 @@ construction leave the snapshot intact.
 
 =head2 to_pairs
 
-Returns a fresh list of name/value pairs in wire order. Changing the returned
-pairs leaves the headers intact.
+Returns a fresh arrayref of pairs in the original order, with lowercase
+names. Changing the returned pairs leaves the headers intact.
 
 =head2 as_pairs
 
     my $pairs = PAGI::Headers->as_pairs(['x-tag' => 'a', 'x-tag' => 'b']);
     # [['x-tag', 'a'], ['x-tag', 'b']]
 
-This class method prepares outgoing headers for L<PAGI::WebSocket> and
-L<PAGI::SSE>. Pass an arrayref of pairs, a flat arrayref of alternating
-names and values, or a C<PAGI::Headers> object. You get a fresh arrayref
-of pairs in the same order, including repeated fields. Names retain their
-spelling in array input. A header object supplies its lowercase names.
+L<PAGI::Response>, L<PAGI::Exception::HTTP>, L<PAGI::WebSocket> C<accept>
+and L<PAGI::SSE> C<start> use this method for their C<headers> argument.
+Pass an arrayref of pairs, a flat arrayref of alternating names and values,
+or a C<PAGI::Headers> object. You get a fresh arrayref of pairs in the
+same order, including repeated fields. Array input keeps its spelling.
+A header object supplies lowercase names. C<PAGI::Response> lowercases
+names from all three forms.
 
 Values that overload stringification are converted to strings. Supply
 byte values as you would for C<$send>. An incomplete pair raises an

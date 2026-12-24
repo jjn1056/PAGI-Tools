@@ -14,7 +14,7 @@ use PAGI::Utils qw(with_middleware);
 
 my $app = async sub ($scope, $receive, $send) {
     my $req = PAGI::Request->new(scope => $scope, receive => $receive);
-    PAGI::Exception::HTTP->throw(status_code => 405, headers => [['allow', 'POST']])
+    PAGI::Exception::HTTP->throw(status_code => 405, headers => [Allow => 'POST'])
         unless $req->method eq 'POST';
     my $content;
     if ($req->is_json) {

@@ -474,7 +474,7 @@ a C<next_item> cursor for that export:
     sub export_response ($items, $encoded_bytes) {
         return PAGI::Response::NDJSON->new(
             items   => $items,
-            headers => [['Content-Length', $encoded_bytes]],
+            headers => ['Content-Length' => $encoded_bytes],
         );
     }
 

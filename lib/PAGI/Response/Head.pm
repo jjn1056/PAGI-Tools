@@ -18,12 +18,12 @@ sub status {
     return $self->{status};
 }
 
-# A header's first value, or undef: one value, whatever the context. Names
-# are lowercase, here and below.
+# A header's first value, or undef, in any context.
 sub header {
     my ($self, $name) = @_;
+    $name = lc $name;
     for my $header (@{ $self->{headers} }) {
-        return $header->[1] if $header->[0] eq $name;
+        return $header->[1] if lc($header->[0]) eq $name;
     }
     return undef;
 }
@@ -31,20 +31,22 @@ sub header {
 # Every value of a header, in order, as an array reference.
 sub header_all {
     my ($self, $name) = @_;
-    return [map { $_->[1] } grep { $_->[0] eq $name } @{ $self->{headers} }];
+    $name = lc $name;
+    return [map { $_->[1] } grep { lc($_->[0]) eq $name } @{ $self->{headers} }];
 }
 
 # One more header, after those there.
 sub add {
     my ($self, $name, $value) = @_;
-    push @{ $self->{headers} }, [$name, $value];
+    push @{ $self->{headers} }, [lc($name), $value];
     return $self;
 }
 
 # No header of this name.
 sub remove {
     my ($self, $name) = @_;
-    $self->{headers} = [grep { $_->[0] ne $name } @{ $self->{headers} }];
+    $name = lc $name;
+    $self->{headers} = [grep { lc($_->[0]) ne $name } @{ $self->{headers} }];
     return $self;
 }
 
@@ -100,11 +102,12 @@ L<PAGI::Response/start>). Changing it changes this request only.
 
 =head2 header, header_all
 
-    my $etag   = $head->header('etag');        # the first value, or undef
-    my $values = $head->header_all('vary');    # every value, in order: ['a', 'b']
+    my $etag   = $head->header('ETag');
+    my $values = $head->header_all('Vary');
 
-Named as L<PAGI::Test::Response>'s are. C<header> returns one value in any
-context, so C<< my $etag = $head->header('etag') >> is the value.
+Names match case-insensitively. As in L<PAGI::Test::Response>, C<header>
+returns the first value or C<undef> in any context. C<header_all> returns
+an arrayref of all values in order, empty if the field is absent.
 
 =head2 add, set, remove
 
@@ -112,9 +115,9 @@ context, so C<< my $etag = $head->header('etag') >> is the value.
     $head->set('content-length', 100);
     $head->remove('content-length');
 
-Names are lowercase. C<add> puts one more header after those there; C<set> replaces every
-header of the name with one; C<remove> takes every one away. Each returns
-the head.
+Give names in any case. C<add> appends a field and C<set> replaces every
+occurrence with one field. Both write lowercase names. C<remove> removes
+every occurrence. Each method returns the head.
 
 =head2 declare_trailers
 

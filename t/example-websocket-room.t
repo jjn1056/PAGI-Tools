@@ -16,7 +16,12 @@ my @log;
 local $SIG{__WARN__} = sub { push @log, @_ };
 
 ok $browser->websocket('/echo')->refused, 'visit the page to join';
-is $browser->get('/')->status, 200;
+my $page = $browser->get('/');
+is $page->status, 200;
+is $page->headers->get_single('Cache-Control'), 'no-store';
+my $session = $browser->get('/session');
+is $session->headers->get_single('Cache-Control'), 'no-store';
+is $session->headers->get_all('Set-Cookie'), [], 'the page cookie stays on the page response';
 my $token = $browser->cookie('pagi_echo_room');
 like $token, qr/\A[0-9a-f]{48}\z/;
 ok $browser->websocket('/echo', headers => [['origin', 'http://other.test']])->refused, 'browser origin must match';

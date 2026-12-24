@@ -41,7 +41,7 @@ my %DELETED = (2 => 1);
 sub find_note ($id) {
     die Notes::Gone->new($id) if $DELETED{$id};
     PAGI::Exception::HTTP->throw(status_code => 503, client_message => 'Notes are resting; try again soon.',
-        headers => [['retry-after', '30']], cause => 'database: connection refused')
+        headers => ['Retry-After' => '30'], cause => 'database: connection refused')
         if $id == 3;
     return $NOTES{$id} // PAGI::Exception::HTTP->throw(status_code => 404, client_message => "No note $id.");
 }

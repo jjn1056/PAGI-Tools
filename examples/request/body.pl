@@ -20,7 +20,7 @@ my $app = async sub ($scope, $receive, $send) {
         $response = PAGI::Response->new(content => $bytes, content_type => 'application/octet-stream');
     } else {
         $response = PAGI::Response::Text->new(
-            status => 405, headers => [['allow', 'POST']], content => "Use POST to echo a body.\n",
+            status => 405, headers => [Allow => 'POST'], content => "Use POST to echo a body.\n",
         );
     }
     await $response->call($scope, $receive, $send);

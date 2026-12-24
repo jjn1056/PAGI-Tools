@@ -33,7 +33,7 @@ package Upload::Request {
 my $directory = $ENV{PAGI_UPLOAD_DIR} // File::Spec->tmpdir;
 my $app = async sub ($scope, $receive, $send) {
     my $req = Upload::Request->new(scope => $scope, receive => $receive);
-    PAGI::Exception::HTTP->throw(status_code => 405, headers => [['allow', 'POST']])
+    PAGI::Exception::HTTP->throw(status_code => 405, headers => [Allow => 'POST'])
         unless $req->method eq 'POST';
 
     my $source = await $req->body_handle;

@@ -499,11 +499,11 @@ browser or a cache may guess, and keep using its copy for a while without
 asking, often a tenth of the time since Last-Modified (RFC 9111 4.2.2). To
 have it ask every time, and get a 304 when nothing has changed:
 
-    PAGI::Response::File->new(path => $path, headers => [['cache-control', 'no-cache']]);
+    PAGI::Response::File->new(path => $path, headers => ['Cache-Control' => 'no-cache']);
 
 To let it keep a copy for an hour without asking:
 
-    PAGI::Response::File->new(path => $path, headers => [['cache-control', 'max-age=3600']]);
+    PAGI::Response::File->new(path => $path, headers => ['Cache-Control' => 'max-age=3600']);
 
 The ETag and Last-Modified both come from the file's modification time, so
 they're the same on every server only if the file's time is: deploy with
