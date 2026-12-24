@@ -70,9 +70,13 @@ PAGI::Middleware::BodyLimit - Limit the bytes an HTTP application receives
 
     use PAGI::Middleware::BodyLimit;
     use PAGI::Middleware::ErrorHandler;
+    use PAGI::Utils qw(with_middleware);
 
-    my $limited = PAGI::Middleware::BodyLimit->new(max_bytes => 65_536)->wrap($upload_app);
-    my $app = PAGI::Middleware::ErrorHandler->new->wrap($limited);
+    my $app = with_middleware(
+        $upload_app,
+        PAGI::Middleware::ErrorHandler->new,
+        PAGI::Middleware::BodyLimit->new(max_bytes => 65_536),
+    );
 
 =head1 DESCRIPTION
 
@@ -144,8 +148,9 @@ An oversized Content-Length bypasses this route entirely.
 
 =head2 Give both rejection paths the same JSON response
 
-Put L<PAGI::Middleware::ErrorHandler> outside the limiter so it sees
-both an oversized Content-Length and a failed read. If the route has
+List L<PAGI::Middleware::ErrorHandler> before BodyLimit in
+L<PAGI::Utils/with_middleware> so it can answer both an oversized
+Content-Length and a failed read. If the route has
 partial work to discard, let it clean up and rethrow the error first.
 
 Check the reason in the C<renderer> callback. Too many form fields or
@@ -156,19 +161,23 @@ to the default handler.
     use PAGI::Middleware::BodyLimit;
     use PAGI::Middleware::ErrorHandler;
     use PAGI::Response::JSON;
+    use PAGI::Utils qw(with_middleware);
 
-    my $limited = PAGI::Middleware::BodyLimit->new(max_bytes => 65_536)->wrap($upload_app);
-    my $app = PAGI::Middleware::ErrorHandler->new(
-        renderer => sub ($error, $scope) {
-            return unless $error isa PAGI::Exception::RequestBody
-                && $error->reason eq 'too_large';
+    my $renderer = sub ($error, $scope) {
+        return unless $error isa PAGI::Exception::RequestBody
+            && $error->reason eq 'too_large';
 
-            return PAGI::Response::JSON->new(
-                status  => 413,
-                content => { error => 'upload_too_large' },
-            );
-        },
-    )->wrap($limited);
+        return PAGI::Response::JSON->new(
+            status  => 413,
+            content => { error => 'upload_too_large' },
+        );
+    };
+
+    my $app = with_middleware(
+        $upload_app,
+        PAGI::Middleware::ErrorHandler->new(renderer => $renderer),
+        PAGI::Middleware::BodyLimit->new(max_bytes => 65_536),
+    );
 
 Finish reading before starting a success response. Once the response has
 started, ErrorHandler rethrows the failure and the server handles the

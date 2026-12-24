@@ -5,6 +5,7 @@ use Future::AsyncAwait;
 use PAGI::Test::Client;
 
 use PAGI::Middleware;
+use PAGI::Utils qw(with_middleware);
 
 # An app that answers with the scope's tag, and records the scope it saw.
 my $seen;
@@ -55,9 +56,26 @@ subtest 'built, then wrapped: a code reference back' => sub {
 
 subtest 'built now, applied later: a list of configured middleware' => sub {
     my @middleware = (Local::Tag->new(tag => 'outer'), Local::Tag->new(tag => 'inner'));
-    my $app = $inner;
-    $app = $_->wrap($app) for reverse @middleware;
+    my $app = with_middleware($inner, @middleware);
     is get($app), 'inner', 'each applied in turn; the one nearest the app has the last word';
+};
+
+subtest 'with_middleware always returns an application code reference' => sub {
+    is with_middleware($inner), exact_ref($inner), 'no layers leave a code reference alone';
+    my $app = with_middleware(Local::Provider->new);
+    is ref($app), 'CODE', 'a provider also works with an empty list';
+    is get($app), 'none';
+    is get(with_middleware(Local::Provider->new, Local::Closure->new)), 'closure',
+        'an overridden wrap gets the provider as a code reference';
+};
+
+subtest 'the stack example traces the request in and the response start out' => sub {
+    skip_all 'example uses Perl 5.40' if $] < 5.040;
+    my $app = do './examples/middleware/stack.pl' or die $@ || $!;
+    my $body;
+    my $trace = warnings { $body = get($app) };
+    is $body, "hello\n";
+    is $trace, ["in  outer\n", "in  inner\n", "app\n", "out inner\n", "out outer\n"];
 };
 
 subtest 'an application provider is wrapped like a code reference' => sub {
