@@ -14,6 +14,8 @@ Unreleased
   - PAGI::Middleware::GZip compresses HTTP streams incrementally and
     sets the compressed Content-Length for single-event bodies. It
     honors gzip;q=0 and preserves ranges and byte-specific validators.
+    An inner error handler can replace a buffered response even when
+    the error reply skips compression.
     GZip and CORS share PAGI::Utils::merge_vary so both cache
     dependencies survive in either middleware order.
   - PAGI::Middleware::SecurityHeaders adds defaults to HTTP and SSE

@@ -103,6 +103,9 @@ sub call {
     my $wrapped = async sub {
         my ($event) = @_;
         if ($event->{type} eq 'http.response.start') {
+            # An inner error handler can replace an uncommitted response.
+            # Discard its state even if the new response skips compression.
+            ($pending, $encoder, $started) = ();
             return await $send->($event) unless $self->_compressible($event);
             my @headers = @{$event->{headers}};
             PAGI::Utils::merge_vary(\@headers, 'Accept-Encoding');
@@ -201,9 +204,14 @@ regardless of C<min_size>. Each write flushes compressed bytes to the
 next layer. The final size is unknown, so C<Content-Length> is removed.
 Batch very small writes when practical to reduce compression overhead.
 
-An application that stops before its final body event leaves an incomplete
-response. The middleware forwards any start it held, without inventing
-an end. Send failures propagate to the application.
+While GZip holds the start, an inner error handler can still replace the
+response. GZip decides whether to compress the replacement using its own
+headers and body. Once the server accepts a start, it is too late to
+replace the response.
+
+If the application stops without sending a body or a replacement, GZip
+forwards the held start and leaves the response incomplete. Send failures
+propagate to the application.
 
 =head1 WHEN COMPRESSION IS SKIPPED
 

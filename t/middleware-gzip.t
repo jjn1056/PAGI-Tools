@@ -5,8 +5,10 @@ use Future::AsyncAwait;
 use IO::Uncompress::Gunzip qw(gunzip $GunzipError);
 use PAGI::Headers;
 use PAGI::Middleware::CORS;
+use PAGI::Middleware::ErrorHandler;
 use PAGI::Middleware::GZip;
 use PAGI::Response;
+use PAGI::Response::JSON;
 use PAGI::Test::Client;
 use PAGI::Test::ConnectionState;
 use PAGI::Utils qw(with_middleware);
@@ -220,6 +222,43 @@ subtest 'a held start is sent once, no end is invented' => sub {
     my $send = sub { die 'unexpected send' };
     my $pass = PAGI::Middleware::GZip->new->wrap(sub { is $_[2], exact_ref($send); Future->done });
     $pass->({type => $_}, undef, $send)->get for qw(sse websocket lifespan);
+};
+
+subtest 'an inner error handler can replace a start the server has not accepted' => sub {
+    my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub {
+        return PAGI::Response::JSON->new(status => 500,
+            content_type => 'application/problem+json', content => {error => 'failed'});
+    });
+    for my $failure (qw(source send)) {
+        my $app = async sub {
+            my ($scope, undef, $send) = @_;
+            await $send->($start);
+            ok !$scope->{'pagi.connection'}->response_started, 'GZip still holds the 200';
+            die "source failed\n" if $failure eq 'source';
+            await $send->({%$body, more => 1});
+        };
+        my $stack = with_middleware($app, PAGI::Middleware::GZip->new, $handler);
+        my @sent;
+        my $client = PAGI::Test::Client->new(lowercase_headers => 1, app => sub {
+            my ($scope, $receive, $send) = @_;
+            return $stack->($scope, $receive, sub {
+                my ($event) = @_;
+                # An outer layer can reject the 200 after GZip has encoded the first chunk.
+                return Future->fail("send failed\n")
+                    if $failure eq 'send' && ($event->{status} // 0) == 200;
+                push @sent, $event->{status} // $event->{type};
+                return $send->($event);
+            });
+        });
+        my $res;
+        like warning { $res = $client->get('/', headers => [$accept]) },
+            qr/exception after response completed/;
+        is \@sent, [500, 'http.response.body'], 'only the replacement reaches the server';
+        is $res->header('content-type'), 'application/problem+json';
+        is $res->header('content-encoding'), undef;
+        is $res->content, '{"error":"failed"}';
+        is $res->exception, "$failure failed\n", 'the original failure survives';
+    }
 };
 
 subtest 'the example serves the same report buffered and streamed' => sub {

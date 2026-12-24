@@ -121,11 +121,13 @@ starts gets a 500. Both answers go back through RequestId and CORS,
 so JavaScript at the allowed origin can read C<X-Request-ID>.
 Try F<examples/middleware/server-error.pl>.
 
-Keep GZip inside ServerError. GZip can hold a response start until the
-first body chunk. If the application dies in between, GZip forwards
-the start before the error reaches ServerError. The handler then knows
-it cannot send a second response. Replies made by ServerError bypass
-compression.
+Keep GZip inside ServerError to let error replies bypass compression.
+If the application dies while GZip holds a start, GZip forwards that
+start before the error reaches ServerError. The response stays incomplete.
+
+With GZip outside ServerError, the handler can replace a start that
+GZip still holds. For example, a JSON 500 can replace a pending text
+200. GZip then decides whether to compress the JSON.
 
 =head2 Include the request ID in a JSON error
 
