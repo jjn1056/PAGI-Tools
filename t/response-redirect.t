@@ -91,4 +91,13 @@ subtest 'other headers, and cookies' => sub {
     like $res->header('set-cookie'), qr/\Asession=abc;/, 'a cookie, as after a login';
 };
 
+subtest 'the search example keeps the whole search term in one parameter' => sub {
+    skip_all 'example uses Perl 5.40' if $] < 5.040;
+    my $app = do './examples/response/redirect.pl' or die $@ || $!;
+    my $client = PAGI::Test::Client->new(app => $app);
+    my $res = $client->post('/search?%71=caf%C3%A9+%26+%23perl&other=ignored');
+    is $res->status, 303;
+    is $res->header('location'), '/results?q=caf%C3%A9%20%26%20%23perl';
+};
+
 done_testing;

@@ -92,6 +92,16 @@ that session. The mount above shares one endpoint across connections.
 Keep per-connection resources keyed by socket on a shared instance, or
 construct a separate instance for each connection.
 
+The example counts open sockets in one worker. Two tabs on the same
+worker count as two members, even for the same user. If the tabs reach
+different workers, each worker counts one. C<refaddr($ws)> identifies
+the live socket only within its process.
+
+For a room spanning workers or hosts, keep the sockets local and share
+room membership using IDs that all workers recognize. To broadcast a
+message, publish it to every worker with members in that room. Each
+worker writes to its own sockets.
+
 =head1 METHODS
 
 =head2 on_connect($ws)

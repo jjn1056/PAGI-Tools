@@ -1,0 +1,6 @@
+# In addition to the Tools checkout's dependencies.
+requires 'perl', '5.040';
+requires 'PAGI::Server';
+requires 'HTML::Escape';                  # html.pl
+requires 'Text::CSV';                     # filehandle.pl and subclass.pl
+requires 'Future::IO::Impl::IOAsync';     # process-report.pl

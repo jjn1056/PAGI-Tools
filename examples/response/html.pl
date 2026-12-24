@@ -1,36 +1,19 @@
 #!/usr/bin/env perl
-# HTML with PAGI::Response::HTML: characters in, UTF-8 HTML out. HTML sends
-# the markup you give it as it is, so a value from the request is escaped
-# before it goes in.
+# PAGI::Response::HTML sends your markup as UTF-8. Escape the visitor's
+# name before putting it in the page title and greeting.
 #
+#   cpanm HTML::Escape
 #   pagi-server --app examples/response/html.pl --port 5000
 #   curl -i http://localhost:5000/
-#   curl -i 'http://localhost:5000/hello?name=Ada'
+#   curl -i 'http://localhost:5000/hello?name=Zo%C3%AB+%26+Ada'
 #   curl -i 'http://localhost:5000/hello?name=%3Cscript%3E'     # sent as &lt;script&gt;
 
 use v5.40;
 use utf8;
 use Future::AsyncAwait;
-use Encode ();
+use HTML::Escape qw(escape_html);
+use PAGI::HTTPConnection;
 use PAGI::Response::HTML;
-
-# A value for the markup: the five characters HTML gives meaning, escaped.
-sub escape ($text) {
-    my %entity = ('&' => '&amp;', '<' => '&lt;', '>' => '&gt;', '"' => '&quot;', "'" => '&#39;');
-    return $text =~ s/([&<>"'])/$entity{$1}/gr;
-}
-
-# One query parameter, unescaped and decoded from UTF-8.
-sub param ($query, $name) {
-    for my $pair (split /&/, $query // '') {
-        my ($key, $value) = split /=/, $pair, 2;
-        next unless defined $key && $key eq $name;
-        $value = ($value // '') =~ tr/+/ /r;
-        $value =~ s/%([0-9A-Fa-f]{2})/chr hex $1/ge;
-        return Encode::decode('UTF-8', $value);
-    }
-    return undef;
-}
 
 sub page ($title, $body) {
     return PAGI::Response::HTML->new(content => <<~HTML);
@@ -48,7 +31,8 @@ my $app = async sub ($scope, $receive, $send) {
         $response = page('Hello', '<p>Grüße 🌍 — try <a href="/hello?name=Ada">/hello?name=Ada</a></p>');
     }
     elsif ($scope->{path} eq '/hello') {
-        my $name = escape(param($scope->{query_string}, 'name') // 'stranger');
+        my $conn = PAGI::HTTPConnection->new(scope => $scope);
+        my $name = escape_html($conn->query_param('name') // 'stranger');
         $response = page("Hello, $name", "<p>Hello, $name!</p>");
     }
     else {

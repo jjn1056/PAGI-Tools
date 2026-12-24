@@ -3,6 +3,7 @@
 # made in memory, and a file you already have open. For a file you can name
 # by its path, PAGI::Response::File does more (ranges, ETag, 304).
 #
+#   cpanm Text::CSV
 #   pagi-server --app examples/response/filehandle.pl --port 5000
 #   curl -i http://localhost:5000/report.csv   # an in-memory CSV download, chunked: no Content-Length
 #   curl -i http://localhost:5000/self         # this file, from a handle: with Content-Length
@@ -10,18 +11,18 @@
 use v5.40;
 use utf8;
 use Future::AsyncAwait;
+use Text::CSV qw(csv);
 use PAGI::Response::Filehandle;
 use PAGI::Response::Text;
 
-my @ROWS = (['name', 'city'], ['Ada', 'London'], ['Zoë', 'Zürich']);
+my @rows = (['name', 'city'], ['Ada', 'London'], ['Zoë', 'Zürich, Switzerland']);
 
 my $app = async sub ($scope, $receive, $send) {
     die "unsupported scope type: $scope->{type}\n" unless $scope->{type} eq 'http';
 
     if ($scope->{path} eq '/report.csv') {
-        my $csv = join '', map { join(',', @$_) . "\n" } @ROWS;
-        utf8::encode($csv);                                    # a handle gives bytes
-        open my $fh, '<', \$csv or die "can't open the report: $!\n";
+        csv(in => \@rows, out => \my $bytes, encoding => 'UTF-8');
+        open my $fh, '<:raw', \$bytes or die "can't open the report: $!\n";
         await PAGI::Response::Filehandle->new(
             fh           => $fh,
             content_type => 'text/csv; charset=utf-8',

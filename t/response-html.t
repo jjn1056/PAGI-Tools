@@ -48,4 +48,16 @@ subtest 'a content type of your own' => sub {
 
 is(PAGI::Response::HTML->new(content => 0)->body, '0', 'zero is content');
 
+subtest 'the HTML example decodes the name and escapes it in both places' => sub {
+    skip_all 'example uses Perl 5.40' if $] < 5.040;
+    skip_all 'example uses HTML::Escape' unless eval { require HTML::Escape; 1 };
+    my $app = do './examples/response/html.pl' or die $@ || $!;
+    my $client = PAGI::Test::Client->new(app => $app);
+    my $page = $client->get('/hello?%6Eame=Zo%C3%AB+%26+%3CAda%3E')->text;
+    my $name = "Zo\x{eb} &amp; &lt;Ada&gt;";
+    like $page, qr{\Q<title>Hello, $name</title>\E}, 'title';
+    like $page, qr{\Q<p>Hello, $name!</p>\E}, 'greeting';
+    like $client->get('/hello')->text, qr{<p>Hello, stranger!</p>}, 'missing name';
+};
+
 done_testing;

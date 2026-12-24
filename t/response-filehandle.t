@@ -211,4 +211,13 @@ subtest 'set_cookie, as on any response' => sub {
     like get($response)->header('set-cookie'), qr/\Asession=abc;/, 'the cookie';
 };
 
+subtest 'the in-memory CSV example quotes a city containing a comma' => sub {
+    skip_all 'example uses Perl 5.40' if $] < 5.040;
+    skip_all 'example uses Text::CSV' unless eval { require Text::CSV; 1 };
+    my $app = do './examples/response/filehandle.pl' or die $@ || $!;
+    my $res = PAGI::Test::Client->new(app => $app)->get('/report.csv');
+    is $res->header('content-type'), 'text/csv; charset=utf-8';
+    like $res->text, qr{,"Z\x{fc}rich, Switzerland"}, 'one field, encoded as UTF-8';
+};
+
 done_testing;
