@@ -162,6 +162,44 @@ so a client can read a page count. Defaults to an empty list.
 
 =head1 COOKBOOK
 
+=head2 Call a JSON API from a browser app
+
+A dashboard at C<https://app.example.com> loads a page of orders from
+C<https://api.example.com>. It sends a bearer token and reads the total
+number of orders from the API's C<X-Total-Count> response header.
+
+Wrap the API with CORS. Put the dashboard's origin in C<origins> because
+that's where the JavaScript runs.
+
+    use v5.40;
+    use PAGI::Middleware::CORS;
+
+    my $app = PAGI::Middleware::CORS->new(
+        origins        => ['https://app.example.com'],
+        methods        => ['GET'],
+        headers        => ['Authorization'],
+        expose_headers => ['X-Total-Count'],
+    )->wrap($api);
+
+On the dashboard, pass the user's token to C<loadOrders>.
+
+    async function loadOrders(token) {
+        const response = await fetch('https://api.example.com/orders?page=1', {
+            headers: { Authorization: 'Bearer ' + token }
+        });
+        if (!response.ok) throw new Error('Orders request failed: ' + response.status);
+
+        const orders = await response.json();
+        const total = response.headers.get('X-Total-Count');
+        return { orders, total };
+    }
+
+Put CORS outside any authentication middleware. The browser first
+sends an C<OPTIONS> preflight without the token. C<headers> tells it
+that it may send C<Authorization> on the GET. The API checks the token
+and supplies C<X-Total-Count>. C<expose_headers> lets JavaScript read
+that header.
+
 =head2 Let a browser read an upload error
 
     use v5.40;
