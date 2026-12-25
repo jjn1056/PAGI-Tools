@@ -43,10 +43,22 @@ subtest 'parameters constrain the offer and preserve the winning spelling' => su
 
 subtest 'discard a malformed range without losing its neighbors' => sub {
     for my $bad ('text/html q=1', 'text/html;q=oops', 'text/html;q=1.1', 'text/html;q=0.9999',
+                 'text/html;q =1', 'text/html;q= 1', 'text/html;charset =utf-8',
                  'text/html;q=0.7;q=1', 'text/html;q="1"', 'text/html;note="unfinished', '*/html') {
         is(accepts_fields($bad)->preferred_type($html), undef, $bad);
         is(accepts_fields("$bad, application/json;q=0.2")->preferred_type($html, $json), $json);
     }
+    my $broken = 'application/xml;x="unfinished, text/html; charset="utf-8"';
+    is(accepts_fields($broken)->preferred_type($html), $html, 'a quoted neighbor still matches');
+    is(accepts_fields("*/*, $broken;q=0")->preferred_type($html, $json), $json,
+        'a malformed quote cannot hide a later veto');
+    is(accepts_fields('text/plain;note="a, */*, b" junk')->preferred_type($json), undef,
+        'trailing junk cannot turn quoted data into a wildcard');
+    my $quoted = 'text/plain;note="a, */*, b"';
+    is(accepts_fields('text/xml;x="unfinished, ' . $quoted)->preferred_type($json, $quoted),
+        $quoted, 'quoted commas in a valid neighbor stay inside its parameter');
+    is(accepts_fields('text/html; q=0 , */*')->preferred_type($html, $json), $json,
+        'whitespace around the whole weight is fine');
     is(accepts_fields('text/html;q=0.001')->preferred_type($html), $html);
 };
 

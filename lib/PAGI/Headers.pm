@@ -94,7 +94,7 @@ my $token = qr/[!#\$%&'*+.^_`|~0-9A-Za-z-]+/;
 # Quoted text excludes the quote and backslash. Either can appear escaped.
 my $quoted_text = qr/[\t\x20-\x21\x23-\x5b\x5d-\x7e\x80-\xff]/;
 my $quoted_pair = qr/\\[\t\x20-\x7e\x80-\xff]/;
-my $quoted_string = qr/"(?:$quoted_text++|$quoted_pair)*"/;
+my $quoted_content = qr/(?:$quoted_text++|$quoted_pair)*+/;
 
 my $media_type = qr{$token/$token};
 
@@ -103,15 +103,16 @@ sub _parse_field {
     return unless defined $field;
     return unless $field =~ m{\A[ \t]*($leading)[ \t]*}gc;
     my $type = $1 =~ tr/A-Z/a-z/r;
+    my $equals = $accept ? qr/=/ : qr/[ \t]*=[ \t]*/;
     my %params;
     while ($field =~ /\G;[ \t]*/gc) {
         next if $field =~ /\G(?=;|\z)/;
-        return unless $field =~ /\G($token)[ \t]*=[ \t]*/gc;
+        return unless $field =~ /\G($token)$equals/gc;
         my $name = $1 =~ tr/A-Z/a-z/r;
         return if exists $params{$name};
         if ($field =~ /\G($token)[ \t]*/gc) {
             $params{$name} = $1;
-        } elsif ($field =~ /\G"((?:$quoted_text++|$quoted_pair)*)"[ \t]*/gc) {
+        } elsif ($field =~ /\G"($quoted_content)"[ \t]*/gc) {
             return if $accept && $name eq 'q';  # a weight is an unquoted number
             ($params{$name} = $1) =~ s/\\(.)/$1/gs;
         } else {
@@ -143,6 +144,11 @@ sub _specificity {
         || keys(%{$left->{params}}) <=> keys(%{$right->{params}});
 }
 
+my $quoted_value = qr/"$quoted_content"(?=[ \t]*[,;])/;
+# Keep commas inside a quoted value even if junk follows it, unless
+# the apparent closing quote starts the next range's valid value.
+my $bad_value = qr/"$quoted_content(?!$quoted_value)"/;
+
 sub _accept_ranges {
     my ($self) = @_;
     my @fields = @{$self->get_all('accept')};
@@ -151,7 +157,7 @@ sub _accept_ranges {
         # Quoted commas are data. Leave a lone quote for _parse_field to
         # reject so a malformed range doesn't swallow the next one.
         my $list = "$field,";
-        while ($list =~ /\G((?:[^",]++|$quoted_string|")*+),/gc) {
+        while ($list =~ /\G((?:[^",]++|$quoted_value|$bad_value|")*+),/gc) {
             my ($type, $params) = _parse_field($1, $media_type, 1);
             next unless defined $type;
             my $q = delete($params->{q}) // 1;
