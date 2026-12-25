@@ -223,10 +223,9 @@ serves F</srv/shop/public/css/shop.css>.
 For assets shipped beside your app's entry file, build the root with
 L<PAGI::Utils/app_home> as in F<examples/app/static-files.pl>:
 
-    use File::Spec;
     use PAGI::Utils qw(app_home);
 
-    my $assets = File::Spec->catdir(app_home(__FILE__), 'assets');
+    my $assets = app_home(__FILE__, 'assets');
     $map->mount('/assets' => PAGI::App::File->new(root => $assets));
 
 =head2 Serve one particular file

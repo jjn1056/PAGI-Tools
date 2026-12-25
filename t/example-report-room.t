@@ -8,9 +8,13 @@ use JSON::PP qw(decode_json);
 plan skip_all => 'example needs the IO::Async backend for waitpid'
     unless eval { require Future::IO::Impl::IOAsync; 1 };
 
+use PAGI::Test::Client;
 use PAGI::Test::ConnectionState;
 
+local $ENV{PAGI_HOME};
 my $app = do './examples/report-room/app.pl' or die $@ || $!;
+my $client = PAGI::Test::Client->new(app => $app);
+like $client->get('/')->text, qr/<title>Report room/, 'serves the page beside the app';
 
 subtest 'the ledger runs in a fresh child and returns after collection' => sub {
     plan skip_all => 'install the report room worker dependencies'

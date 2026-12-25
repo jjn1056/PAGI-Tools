@@ -8,7 +8,6 @@ use Future::AsyncAwait;
 use Future::IO;
 use JSON::PP qw(encode_json);
 use Crypt::URandom ();
-use File::Spec;
 use EchoRoom;
 use PAGI::Headers;
 use PAGI::Lifespan;
@@ -19,7 +18,7 @@ use PAGI::Response::Text;
 use PAGI::Utils qw(app_home elapsed);
 use PAGI::WebSocket;
 
-my $index_path = File::Spec->catfile(app_home(__FILE__), 'index.html');
+my $index_path = app_home(__FILE__, 'index.html');
 my $cookie = 'pagi_echo_room';
 # Each response gets its own copy, so the page's cookie stays on the page.
 my $no_store = PAGI::Headers->new([['Cache-Control', 'no-store']]);

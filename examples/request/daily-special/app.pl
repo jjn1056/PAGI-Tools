@@ -4,14 +4,13 @@ use v5.40;
 
 package DailySpecial {
     use parent 'PAGI::App::Endpoint::HTTP';
-    use File::Spec;
     use PAGI::Utils qw(app_home);
     use PAGI::Response::File;
     use PAGI::Response::HTML;
     use PAGI::Response::JSON;
     use PAGI::Response::Text;
 
-    my $page = PAGI::Response::File->new(path => File::Spec->catfile(app_home(__FILE__), 'index.html'));
+    my $page = PAGI::Response::File->new(path => app_home(__FILE__, 'index.html'));
     my ($html, $json, $v1, $v2) = (
         'text/html; charset=utf-8',
         'application/json',

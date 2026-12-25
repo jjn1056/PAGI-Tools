@@ -11,12 +11,23 @@ subtest 'app_home resolves the application directory at call time' => sub {
     my $entry = File::Spec->catfile('demo', 'app.pl');
     is app_home(), File::Spec->rel2abs('.'), 'defaults to the working directory';
     is app_home($entry), File::Spec->rel2abs('demo'), 'entry file supplies its directory';
+    is app_home($entry, 'assets'), File::Spec->rel2abs(File::Spec->catdir('demo', 'assets')),
+        'a directory beside the entry file';
+    is app_home($entry, 'assets', 'index.html'),
+        File::Spec->rel2abs(File::Spec->catfile('demo', 'assets', 'index.html')),
+        'a nested file need not exist';
+    is app_home(undef, 'index.html'), File::Spec->rel2abs('index.html'),
+        'undef uses the working directory for a child path';
     $ENV{PAGI_HOME} = '';
     is app_home($entry), File::Spec->rel2abs('demo'), 'empty override is ignored';
     $ENV{PAGI_HOME} = 'deployment';
     is app_home($entry), File::Spec->rel2abs('deployment'), 'relative override wins';
+    is app_home($entry, 'index.html'), File::Spec->rel2abs(File::Spec->catfile('deployment', 'index.html')),
+        'relative override replaces only the base';
     $ENV{PAGI_HOME} = File::Spec->rel2abs('elsewhere');
     is PAGI::Utils::app_home(), $ENV{PAGI_HOME}, 'absolute override works without an entry file';
+    is app_home($entry, 'assets', 'site.css'), File::Spec->catfile($ENV{PAGI_HOME}, 'assets', 'site.css'),
+        'absolute override keeps all path components';
 };
 
 package Local::Name {

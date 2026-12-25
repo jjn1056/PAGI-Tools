@@ -104,10 +104,13 @@ async sub with_cleanup {
 }
 
 sub app_home {
-    my ($entry_file) = @_;
+    my ($entry_file, @parts) = @_;
     my $home = $ENV{PAGI_HOME};
-    return File::Spec->rel2abs($home) if defined $home && length $home;
-    return File::Spec->rel2abs(defined $entry_file ? File::Basename::dirname($entry_file) : '.');
+    $home = defined $entry_file ? File::Basename::dirname($entry_file) : '.'
+        unless defined $home && length $home;
+
+    $home = File::Spec->rel2abs($home);
+    return @parts ? File::Spec->catfile($home, @parts) : $home;
 }
 
 sub to_app {
@@ -202,6 +205,7 @@ PAGI::Utils - Small functions the rest of PAGI::Tools shares
     use PAGI::Utils qw(app_home);
 
     my $home = app_home(__FILE__);
+    my $page = app_home(__FILE__, 'index.html');
 
 =head1 DESCRIPTION
 
@@ -214,16 +218,24 @@ C<with_middleware> by name.
 =head2 app_home
 
     use PAGI::Utils qw(app_home);
-    use File::Spec;
 
-    my $home = app_home(__FILE__);
-    my $assets = File::Spec->catdir($home, 'assets');
+    my $home   = app_home(__FILE__);
+    my $assets = app_home(__FILE__, 'assets');
+    my $css    = app_home(__FILE__, 'assets', 'site.css');
 
-Returns an absolute directory path. A nonempty C<PAGI_HOME> takes
-precedence. Otherwise C<app_home(__FILE__)> uses the directory containing
-the file you pass, and C<app_home()> uses the current working directory.
-Call it when your app loads so relative paths resolve against the working
-directory at startup. The directory need not exist yet.
+Returns an absolute path as a string. The first argument names the
+file whose directory to use as the application home. Any remaining
+arguments are path components to join with C<< File::Spec->catfile >>.
+The file or directory need not exist.
+
+A nonempty C<PAGI_HOME> overrides the home directory. For example,
+with C<PAGI_HOME=/srv/shop>, the CSS path above is F</srv/shop/assets/site.css>.
+Without an override, C<app_home()> uses the current working directory.
+Use C<app_home(undef, 'index.html')> to build a path from that default.
+Call it when your app loads so relative paths resolve at startup.
+
+Use paths you choose in your application. For paths supplied by a client,
+see L<PAGI::App::File>.
 
 =head2 with_middleware
 

@@ -10,10 +10,12 @@ use PAGI::Lifespan;
 use PAGI::Response::File;
 use PAGI::Response::JSON;
 use PAGI::SSE;
+use PAGI::Utils qw(app_home);
 
+# The worker code stays beside this script even when PAGI_HOME moves the page.
 my $dir = dirname(File::Spec->rel2abs(__FILE__));
 require "$dir/Batch.pm";
-my $page = PAGI::Response::File->new(path => "$dir/index.html");
+my $page = PAGI::Response::File->new(path => app_home(__FILE__, 'index.html'));
 my ($current, $serial);
 
 # The display owns its deadline. The worker owns the transaction.

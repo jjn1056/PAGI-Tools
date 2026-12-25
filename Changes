@@ -7,6 +7,10 @@ Unreleased
     respecting any explicit weight for fr. GZip uses the same
     Accept-Encoding selection as applications. See examples/request/language.pl.
 
+  - PAGI::Utils::app_home now accepts path components after the entry
+    file. For example, app_home(__FILE__, 'assets', 'site.css') resolves
+    the stylesheet relative to PAGI_HOME or the entry file's directory.
+
   - PAGI::Request accepts and preferred_type choose among concrete
     response media types using Accept, including weights, exclusions
     and media type parameters. PAGI::Headers offers preferred_type

@@ -213,10 +213,16 @@ sends the file, and there's no body of yours to run or cancel.
 
 =item path
 
-Required. The file, as an absolute path: the server opens it, not your
-process's working directory, so a relative path dies (make one absolute
-with C<< File::Spec->rel2abs >>). C<new> saves the string value of the
-path, so you can pass a L<Path::Tiny> object.
+Required. The server opens the file, so C<new> dies on a relative path.
+Use C<< File::Spec->rel2abs >> to resolve it against the working directory.
+C<new> saves the string value of the path, so you can pass a L<Path::Tiny>
+object.
+
+For a file shipped with your app, use L<PAGI::Utils/app_home>.
+
+    use PAGI::Utils qw(app_home);
+
+    my $page = PAGI::Response::File->new(path => app_home(__FILE__, 'index.html'));
 
 =item filename
 

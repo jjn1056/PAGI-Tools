@@ -4,6 +4,7 @@ use Test2::V0;
 use PAGI::Test::Client;
 
 plan skip_all => 'example requires Perl 5.40' if $] < 5.040;
+local $ENV{PAGI_HOME};
 my $app = do './examples/request/daily-special/app.pl' or die $@ || $!;
 my $client = PAGI::Test::Client->new(app => $app, lowercase_headers => 1);
 
