@@ -12,7 +12,6 @@
 use v5.40;
 use Future::AsyncAwait;
 use PAGI::Exception::HTTP;
-use PAGI::Lifespan;
 use PAGI::Middleware::BodyLimit;
 use PAGI::Middleware::CORS;
 use PAGI::Middleware::GZip;
@@ -33,7 +32,7 @@ my $upload = async sub ($scope, $receive, $send) {
         ->call($scope, $receive, $send);
 };
 
-my $app = with_middleware(
+with_middleware(
     $upload,
     PAGI::Middleware::CORS->new(
         origins        => ['https://app.example.com'],
@@ -44,5 +43,3 @@ my $app = with_middleware(
     PAGI::Middleware::GZip->new,
     PAGI::Middleware::BodyLimit->new(max_bytes => 65_536),
 );
-
-PAGI::Lifespan->wrap($app);
