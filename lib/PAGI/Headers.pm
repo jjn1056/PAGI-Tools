@@ -94,12 +94,13 @@ my $token = qr/[!#\$%&'*+.^_`|~0-9A-Za-z-]+/;
 # Quoted text excludes the quote and backslash. Either can appear escaped.
 my $quoted_text = qr/[\t\x20-\x21\x23-\x5b\x5d-\x7e\x80-\xff]/;
 my $quoted_pair = qr/\\[\t\x20-\x7e\x80-\xff]/;
+my $quoted_string = qr/"(?:$quoted_text++|$quoted_pair)*"/;
 
 my $media_type = qr{$token/$token};
 
 sub _parse_field {
-    my ($self, $name, $leading) = @_;
-    my $field = $self->get_single($name) // return;
+    my ($field, $leading, $accept) = @_;
+    return unless defined $field;
     return unless $field =~ m{\A[ \t]*($leading)[ \t]*}gc;
     my $type = $1 =~ tr/A-Z/a-z/r;
     my %params;
@@ -111,6 +112,7 @@ sub _parse_field {
         if ($field =~ /\G($token)[ \t]*/gc) {
             $params{$name} = $1;
         } elsif ($field =~ /\G"((?:$quoted_text++|$quoted_pair)*)"[ \t]*/gc) {
+            return if $accept && $name eq 'q';  # a weight is an unquoted number
             ($params{$name} = $1) =~ s/\\(.)/$1/gs;
         } else {
             return;
@@ -121,18 +123,77 @@ sub _parse_field {
 }
 
 sub content_type {
-    my ($type) = $_[0]->_parse_field('content-type', $media_type);
+    my ($type) = _parse_field($_[0]->get_single('content-type'), $media_type);
     return $type;
 }
 
 sub content_type_parameters {
-    my (undef, $parameters) = $_[0]->_parse_field('content-type', $media_type);
+    my (undef, $parameters) = _parse_field($_[0]->get_single('content-type'), $media_type);
     return $parameters;
 }
 
 sub content_disposition_parameters {
-    my (undef, $parameters) = $_[0]->_parse_field('content-disposition', $token);
+    my (undef, $parameters) = _parse_field($_[0]->get_single('content-disposition'), $token);
     return $parameters;
+}
+
+sub _specificity {
+    my ($left, $right) = @_;
+    return $left->{rank} <=> $right->{rank}
+        || keys(%{$left->{params}}) <=> keys(%{$right->{params}});
+}
+
+sub _accept_ranges {
+    my ($self) = @_;
+    my @fields = @{$self->get_all('accept')};
+    my @ranges;
+    for my $field (@fields ? @fields : '*/*') {
+        # Quoted commas are data. Leave a lone quote for _parse_field to
+        # reject so a malformed range doesn't swallow the next one.
+        my $list = "$field,";
+        while ($list =~ /\G((?:[^",]++|$quoted_string|")*+),/gc) {
+            my ($type, $params) = _parse_field($1, $media_type, 1);
+            next unless defined $type;
+            my $q = delete($params->{q}) // 1;
+            next unless $q =~ /\A(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\z/;
+            my $rank = $type eq '*/*' ? 0 : $type =~ m{\A[^*]+/\*\z} ? 1 : 2;
+            next if $rank == 2 && $type =~ /\*/;
+            $params->{charset} =~ tr/A-Z/a-z/ if exists $params->{charset};
+            push @ranges, {type => $type, params => $params, rank => $rank, q => $q};
+        }
+    }
+    # The first matching range supplies an offer's weight, even if it's zero.
+    return [sort { _specificity($b, $a) || $b->{q} <=> $a->{q} } @ranges];
+}
+
+sub _match_offer {
+    my ($ranges, $offer) = @_;
+    my ($type, $params) = _parse_field($offer, $media_type);
+    return unless defined $type && $type !~ /\*/;
+    $params->{charset} =~ tr/A-Z/a-z/ if exists $params->{charset};
+    my ($major) = split m{/}, $type;
+    for my $range (@$ranges) {
+        my $want = $range->{type};
+        next unless $want eq $type || $want eq "$major/*" || $want eq '*/*';
+        my $required = $range->{params};
+        next if grep { !exists $params->{$_} || $params->{$_} ne $required->{$_} } keys %$required;
+        return $range;
+    }
+    return;
+}
+
+sub preferred_type {
+    my ($self, @offers) = @_;
+    my $ranges = $self->{accept} //= $self->_accept_ranges;
+    my ($winner, $best);
+    for my $offer (@offers) {
+        my $match = _match_offer($ranges, $offer) or next;
+        next unless $match->{q} > 0;
+        # Across offers, quality comes first. A tie keeps the earlier offer.
+        next if $best && ($match->{q} <=> $best->{q} || _specificity($match, $best)) <= 0;
+        ($winner, $best) = ($offer, $match);
+    }
+    return $winner;
 }
 
 1;
@@ -211,6 +272,33 @@ including any commas in that value.
 Returns the value when the field occurs exactly once and C<undef> when
 it is absent or repeated. A single empty field returns the empty string.
 Use C<defined> when the distinction matters.
+
+=head2 preferred_type
+
+    my $headers = PAGI::Headers->new([
+        ['Accept' => 'text/html;q=0'],
+        ['Accept' => '*/*'],
+    ]);
+    my $type = $headers->preferred_type('text/html', 'application/json');
+    # application/json
+
+Offer concrete media types in server preference order. You get the
+winning string as you supplied it, including parameters, or C<undef>
+when nothing matches. Shortcuts and wildcards in the offers are skipped.
+
+All Accept fields participate. With no Accept field the first offer wins.
+An empty field alone gives no match. Malformed ranges and invalid weights
+are ignored. The reader remembers the parsed ranges for later calls.
+
+For each offer, an exact match takes precedence over C<text/*>, which
+outranks C<*/*>. Required parameters must match. More matching parameters
+take precedence within a rank, then the higher weight wins. Type, subtype,
+parameter names and charset values ignore ASCII case. Other values keep
+their case. A zero weight excludes the offer even if a wildcard allows it.
+
+Among acceptable offers the highest weight wins, then the most specific
+match, then the first offer. See L<PAGI::Request/preferred_type> and
+L<RFC 9110 section 12.5.1|https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1>.
 
 =head2 content_type
 

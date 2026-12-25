@@ -2,6 +2,11 @@
 
 Unreleased
 
+  - PAGI::Request accepts and preferred_type choose among concrete
+    response media types using Accept, including weights, exclusions
+    and media type parameters. PAGI::Headers offers preferred_type
+    directly. See UPGRADING.md for replacing 0.002002 shortcuts.
+
   - PAGI::Middleware::ServerError answers unexpected exceptions with a
     plain 500 or a custom fallback, then rethrows the original error.
     Put CORS and RequestId outside it to include their headers on errors.
