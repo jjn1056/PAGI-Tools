@@ -28,21 +28,6 @@ sub _no_transform {
         @{$headers->get_all('cache-control')};
 }
 
-sub _accepts_gzip {
-    my ($request) = @_;
-    return 0 if _no_transform($request);
-    my %quality;
-    for my $field (@{$request->get_all('accept-encoding')}) {
-        for (split /,/, $field) {
-            next unless /\A[ \t]*(gzip|identity|\*)[ \t]*
-                (?:;[ \t]*q=(0(?:\.\d{0,3})?|1(?:\.0{0,3})?)[ \t]*)?\z/iaax;
-            $quality{lc $1} = $2 // 1;
-        }
-    }
-    my $gzip = $quality{gzip} // $quality{'*'} // 0;
-    return $gzip > 0 && $gzip >= ($quality{identity} // 0);
-}
-
 sub _compressible {
     my ($self, $start) = @_;
     return 0 if $start->{trailers} || $start->{status} =~ /\A(?:204|205|206|304)\z/;
@@ -98,7 +83,9 @@ sub call {
     my $app = $self->app;
     return $app->($scope, $receive, $send) unless $scope->{type} eq 'http';
 
-    my $accepted = _accepts_gzip(PAGI::Headers->new($scope->{headers}));
+    my $request = PAGI::Headers->new($scope->{headers});
+    my $accepted = !_no_transform($request)
+        && ($request->preferred_encoding('gzip', 'identity') // '') eq 'gzip';
     my ($pending, $encoder, $started);
     my $wrapped = async sub {
         my ($event) = @_;
@@ -162,11 +149,14 @@ Wrap an HTTP application to offer gzip compression. The application keeps
 writing ordinary body bytes. Run F<examples/middleware/gzip.pl> to compare
 the same report sent all at once and in four batches.
 
-The middleware reads all C<Accept-Encoding> fields. An explicit C<gzip>
+The middleware asks L<PAGI::Headers/preferred_encoding> to choose
+between C<gzip> and C<identity> (the original bytes). An explicit C<gzip>
 preference takes precedence over C<*>. With C<gzip;q=0>, a higher
 explicit preference for C<identity>, or no offer of gzip, the client
 gets the application's original bytes. The middleware leaves a request
-that accepts neither encoding to the application to handle.
+that accepts neither encoding to the application to handle. It never
+generates a 406. The size and eligibility rules below still apply even
+when the client excludes C<identity>.
 
 When the representation can vary by encoding, both versions carry
 C<Vary: Accept-Encoding>. Other C<Vary> names survive, including

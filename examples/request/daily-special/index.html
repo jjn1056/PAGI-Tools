@@ -1,0 +1,188 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>The Daily Special · PAGI</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { --ink:#202f28; --red:#b33221; --line:#d7cdbc; --paper:#fffdf7;
+          font:16px/1.45 system-ui,sans-serif; color:var(--ink); background:#f7f1e5; }
+  * { box-sizing:border-box }
+  body { max-width:1120px; margin:auto; padding:32px 4% 56px }
+  header, .line, form, nav, .meta, .body { display:flex; align-items:center; gap:12px }
+  header, .line, .meta, .body { justify-content:space-between }
+  header { border-top:4px double var(--red); padding:22px 0 }
+  .label, dt, button, summary { font:bold 12px/1.4 ui-monospace,monospace }
+  .label { text-transform:uppercase; letter-spacing:1.4px }
+  header .label { color:var(--red) }
+  h1 { font: bold clamp(38px,6vw,76px)/1 Georgia,serif; letter-spacing:-.055em; margin:5px 0 10px }
+  h1 em { color:var(--red) }
+  p, h2, dd { margin:0 }
+  svg { width:19%; min-width:124px; flex:none; color:var(--red) }
+  section, article { border:1px solid var(--line); border-radius:10px; background:var(--paper);
+                     padding:20px; box-shadow:0 3px 0 #e6dece }
+  button, input { color:inherit; background:transparent; border-radius:6px; border:1px solid #b7b4a6 }
+  button, summary { cursor:pointer }
+  button { padding:7px 10px }
+  button:hover { border-color:var(--red); color:var(--red) }
+  :focus-visible { outline:3px solid #3879bd; outline-offset:2px }
+  .reset { border:0; text-decoration:underline; padding:3px }
+  form { margin:12px 0; gap:0 }
+  input, code, pre, dd { font:14px/1.5 ui-monospace,monospace }
+  input { flex:1; min-width:0; border-radius:0; background:white; padding:12px }
+  label { font-weight:650; padding:12px; background:#eee9db; border:1px solid #b7b4a6;
+          border-right:0; border-radius:6px 0 0 6px; font-size:14px; line-height:1.5 }
+  #send { align-self:stretch; background:var(--red); color:white; font-size:15px;
+          border-radius:0 6px 6px 0; border:0; padding:0 26px }
+  #send:hover { background:#912515 }
+  button:disabled { opacity:.65; cursor:wait }
+  nav { gap:7px; flex-wrap:wrap }
+  [aria-pressed="true"] { background:#fce6dd; color:var(--red); border-color:#cd6c55 }
+  #error { color:var(--red) }
+  #results { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; margin-top:24px }
+  article { min-width:0; overflow-wrap:anywhere }
+  article:only-child { grid-column:1/-1 }
+  .meta { border-bottom:1px dashed var(--line); padding-bottom:12px }
+  .status { color:#18553a; background:#e1f0df; border-radius:5px; padding:3px 9px; font:bold 13px monospace }
+  .failed { background:#fce6dd; color:var(--red) }
+  dl { display:grid; grid-template-columns:108px minmax(0,1fr); gap:7px }
+  dt { color:#615e56; padding-top:2px }
+  .body { padding:12px 0; border-top:1px dashed var(--line) }
+  iframe, pre { width:100%; border:0; border-radius:6px; display:block; margin:0 }
+  iframe { height:116px; background:#215343 }
+  pre { padding:16px; background:#f1eee4; white-space:pre-wrap; min-height:116px }
+  summary { margin:12px 0 6px; color:var(--red) }
+  details pre { font-size:12px }
+  @media (max-width:760px) {
+    body { padding-top:16px } #results { grid-template-columns:minmax(0,1fr) }
+    section, article { padding:14px } #send { padding:0 12px }
+    svg { display:none } dl { grid-template-columns:94px minmax(0,1fr) }
+    label, input { padding:10px 7px } input { font-size:16px } form { align-items:stretch }
+  }
+</style>
+</head>
+<body>
+<header>
+  <div>
+    <div class="label">PAGI &nbsp; / &nbsp; Content negotiation</div>
+    <h1>The <em>Daily Special</em></h1>
+    <p>One dish, four formats. Change the Accept header and compare what the server sends.</p>
+  </div>
+  <svg viewBox="0 0 200 140" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round">
+    <path d="M75 36C60 24 87 21 76 8M98 32C84 21 110 19 100 4M120 36C108 25 132 19 122 10"/>
+    <ellipse cx="100" cy="115" rx="90" ry="16"/>
+    <path fill="#fffdf7" d="M20 66Q33 112 78 116H122Q167 112 180 66Z"/>
+    <path d="M30 83C64 103 136 103 170 83M35 91C74 111 126 111 165 91"/>
+    <ellipse cx="100" cy="65" rx="80" ry="23" fill="#fffdf7"/>
+    <ellipse cx="100" cy="69" rx="69" ry="16" fill="currentColor"/>
+    <path d="M80 68Q93 59 110 68T133 66M53 71L61 69M115 77L120 76" stroke="#fffdf7"/>
+    <path d="M130 57L179 19Q199 8 191 26L143 60Z" fill="#fffdf7"/>
+  </svg>
+</header>
+<main>
+  <section aria-label="Request">
+    <div class="line">
+      <strong class="label">GET /special</strong>
+      <button class="reset" id="reset">Reset</button>
+    </div>
+    <form>
+      <label for="accept">Accept</label>
+      <input id="accept" value="*/*" spellcheck="false" autocomplete="off">
+      <button id="send">Send →</button>
+    </form>
+    <nav aria-label="Presets">
+      <button data-value="*/*">Any type</button>
+      <button data-value="*/*, application/json">Prefer JSON</button>
+      <button data-value="text/html, application/json;q=0.5">Prefer HTML</button>
+      <button data-value="text/html;q=0, */*">Exclude HTML</button>
+      <button data-value='text/html; charset="UTF-8";q=0, text/*'>Exclude UTF-8 HTML</button>
+      <button data-value="application/vnd.example.special+json; version=1">Menu v1</button>
+      <button data-value="application/vnd.example.special+json; version=2">Menu v2</button>
+      <button data-value="application/vnd.example.special+json; version=3">Menu v3</button>
+    </nav>
+    <p id="error" role="alert"></p>
+  </section>
+  <div id="results" aria-live="polite"></div>
+</main>
+<template>
+  <article>
+    <div class="meta"><h2 class="label"></h2><span class="status"></span></div>
+    <dl>
+      <dt>Accept</dt><dd></dd>
+      <dt>Content-Type</dt><dd></dd>
+      <dt>Vary</dt><dd></dd>
+      <dt>Accepts JSON?</dt><dd></dd>
+    </dl>
+    <div class="body label">Response body</div>
+    <details><summary>Raw body</summary><pre></pre></details>
+  </article>
+</template>
+<script>
+  const $ = selector => document.querySelector(selector);
+  const input = $('#accept'), results = $('#results'), presets = document.querySelectorAll('nav button');
+
+  function select(value) {
+    input.value = value;
+    for (const button of presets) button.setAttribute('aria-pressed', button.dataset.value === value);
+  }
+  for (const button of presets) button.onclick = () => select(button.dataset.value);
+  input.oninput = () => select(input.value);
+  $('#reset').onclick = () => {
+    select('*/*');
+    results.replaceChildren();
+    $('#error').textContent = '';
+    input.focus();
+  };
+
+  async function show(accept) {
+    const response = await fetch('/special', {headers: {Accept: accept}, cache: 'no-store'});
+    const text = await response.text();
+    const type = response.headers.get('Content-Type');
+    const card = $('template').content.firstElementChild.cloneNode(true);
+    const status = card.querySelector('.status');
+    status.textContent = response.status + ' ' + response.statusText;
+    status.classList.toggle('failed', !response.ok);
+    const values = [accept || '(empty)', type, response.headers.get('Vary'), response.headers.get('X-Accepts-JSON')];
+    card.querySelectorAll('dd').forEach((row, i) => row.textContent = values[i]);
+    const raw = card.querySelector('details');
+    raw.querySelector('pre').textContent = text;
+    if (type.startsWith('text/html')) {
+      const preview = document.createElement('iframe');
+      preview.title = 'Menu preview';
+      preview.setAttribute('sandbox', '');
+      preview.srcdoc = text;
+      raw.before(preview);
+    } else if (type.includes('json')) {
+      const pretty = document.createElement('pre');
+      pretty.textContent = JSON.stringify(JSON.parse(text), null, 2);
+      raw.before(pretty);
+    } else {
+      raw.replaceWith(raw.querySelector('pre'));
+    }
+    results.prepend(card);
+    if (results.children.length > 2) results.lastChild.remove();
+    card.querySelector('h2').textContent = 'Latest response';
+    if (card.nextElementSibling) card.nextElementSibling.querySelector('h2').textContent = 'Previous response';
+  }
+
+  async function send(...values) {
+    $('#send').disabled = $('#reset').disabled = true;
+    $('#error').textContent = '';
+    try {
+      for (const value of values) await show(value);
+    } catch (error) {
+      $('#error').textContent = error.message;
+    } finally {
+      $('#send').disabled = $('#reset').disabled = false;
+    }
+  }
+  $('form').onsubmit = event => {
+    event.preventDefault();
+    send(input.value);
+  };
+  select('*/*');
+  send('application/json', '*/*');
+</script>
+</body>
+</html>

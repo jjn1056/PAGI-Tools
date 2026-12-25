@@ -1,7 +1,7 @@
-# Streaming examples
+# PAGI::Tools examples
 
-Use a server implementing Core 0.7 and WWW 0.8. Tools does no runtime
-negotiation. When an HTTP or SSE upload is interrupted, the pending read
+Use a server implementing Core 0.7 and WWW 0.8. Tools assumes those
+protocol versions. When an HTTP or SSE upload is interrupted, the pending read
 or the next read fails. A write interrupted in flight and a write attempted after loss both
 fail with `pagi.disconnected`. Await each send and let its failure reach the
 server unless the application has a reason to recover.
@@ -21,6 +21,32 @@ run_example() {
 
 Stop the server with Ctrl-C before changing apps. Each table links to the
 file to run.
+
+## Choosing a response format
+
+Start with the [HTML and JSON endpoint](request/content-negotiation.pl)
+to see how `preferred_type` selects a response and where to handle a 406.
+For an interactive version, run [The Daily Special](request/daily-special/README.md).
+Open <http://127.0.0.1:5000/> and change `Accept` to compare two replies.
+
+```sh
+run_example request/daily-special/app.pl
+```
+
+The [translated lunch greeting](request/language.pl) chooses the language.
+GZip chooses whether to compress it. Look for both request headers in
+`Vary`. Asking for `fr` gets `fr-CA`. Asking for `en-GB` with a lower
+preference for French gets `en`. The last request gets a 406 because
+the endpoint doesn't serve German.
+
+```sh
+run_example request/language.pl
+# In the client terminal
+curl -i "$base/"
+curl -i --compressed -H 'Accept-Language: fr, en;q=0.5' "$base/"
+curl -i -H 'Accept-Language: en-GB, fr;q=0.8' "$base/"
+curl -i -H 'Accept-Language: de' "$base/"
+```
 
 ## Why run one worker?
 

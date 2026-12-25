@@ -1,4 +1,28 @@
-# Porting WebSocket and SSE handlers from 0.002002
+# Porting handlers from 0.002002
+
+## Choosing a response media type
+
+Use the media types you serve in both the offer list and the comparison.
+For example, replace `preferred_type('html', 'json')` and `eq 'json'` with
+
+```perl
+my $type = $req->preferred_type('text/html; charset=utf-8', 'application/json');
+return not_acceptable() unless defined $type;
+return render_json() if $type eq 'application/json';
+return render_html();
+```
+
+Replace `$req->accepts('text/*')` with
+`defined $req->preferred_type('text/html', 'text/plain')` if those are
+the two formats you serve. Shortcuts and wildcard offers are skipped.
+Wildcards in the client's Accept field still work. A specific rejection
+such as `text/html;q=0` takes precedence over `*/*`.
+
+Frameworks that used `PAGI::Request::Negotiate` for selection can call
+`$headers->preferred_type(@offers)` directly on [PAGI::Headers](lib/PAGI/Headers.pm).
+Include `Accept` in `Vary` when it affects the reply.
+
+## WebSocket and SSE handlers
 
 | Previously | Where the operation belongs |
 |---|---|

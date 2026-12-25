@@ -29,6 +29,9 @@ subtest 'negotiate across all fields and vary both representations' => sub {
     my $client = PAGI::Test::Client->new(app => $app, lowercase_headers => 1);
     for my $case (
         [1, 'gzip'], [1, 'br', 'GZip; q=0.5'], [1, '*'], [1, '*;q=0, gzip'],
+        [1, 'gzip;q=0.1'], [1, 'gzip;q=0.5, identity;q=0.5'],
+        [0, 'gzip', 'gzip;q=0'], [0, 'gzip;q=0, identity;q=0'], [0, '*;q=0'],
+        [0, 'gzip;q=oops'], [0, 'gzip;q=1.1'],
         [0], [0, ''], [0, 'identity'], [0, 'br'], [0, 'not-gzip'],
         [0, 'gzip;q=0'], [0, '*', 'gzip;Q=0.000'], [0, 'gzip;q=0.3, identity;q=0.8'],
     ) {

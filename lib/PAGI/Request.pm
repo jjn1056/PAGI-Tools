@@ -24,6 +24,26 @@ sub prepare {
 sub method { return $_[0]->scope->{method} }
 sub receive { return $_[0]{receive} }
 
+sub preferred_type {
+    my ($self, @offers) = @_;
+    return $self->headers->preferred_type(@offers);
+}
+
+sub accepts {
+    my ($self, $offer) = @_;
+    return defined $self->preferred_type($offer);
+}
+
+sub preferred_language {
+    my ($self, @offers) = @_;
+    return $self->headers->preferred_language(@offers);
+}
+
+sub preferred_encoding {
+    my ($self, @offers) = @_;
+    return $self->headers->preferred_encoding(@offers);
+}
+
 sub is_json {
     my ($self) = @_;
     my $type = $self->headers->content_type // '';
@@ -313,6 +333,47 @@ headers, query parameters, or the URI, use L<PAGI::HTTPConnection>.
 =head2 method
 
 The method supplied by the server, such as C<POST>, or C<undef> if absent.
+
+=head2 accepts
+
+    my $can_send_json = $req->accepts('application/json');
+
+True if the client accepts this response media type. The request body
+can be JSON while the client prefers an HTML reply. Use L</is_json> to
+check the input and L</preferred_type> to choose among several replies.
+
+=head2 preferred_type
+
+    my $type = $req->preferred_type('text/html; charset=utf-8', 'application/json');
+
+Returns the best match for Accept exactly as you offered it, or C<undef>
+when nothing matches. List concrete media types in server preference
+order. A missing Accept field selects the first offer. The application
+decides whether to send a 406 or use a fallback.
+
+Both methods leave the body untouched. C<accepts> calls C<preferred_type>
+with a single offer, so overriding C<preferred_type> changes both. See
+L<PAGI::Headers/preferred_type> for the matching rules.
+
+=head2 preferred_language
+
+    my $language = $req->preferred_language('en', 'fr-CA');
+
+Choose a translation using Accept-Language. With these offers, C<fr>
+selects C<fr-CA> and C<en-GB> falls back to C<en>. A request for
+C<fr-FR> alone matches neither offer. You get C<undef> and can choose
+a fallback or return 406.
+See L<PAGI::Headers/preferred_language>.
+
+=head2 preferred_encoding
+
+    my $coding = $req->preferred_encoding('br', 'gzip', 'identity');
+
+Choose among available versions of the response using Accept-Encoding.
+Use C<identity> for the original bytes. A result of C<undef> means
+none of your offers matched. This method selects a content coding.
+It neither compresses bytes nor chooses a character set. See
+L<PAGI::Headers/preferred_encoding>.
 
 =head2 is_json
 
@@ -631,6 +692,65 @@ later abnormal close while handling the response, register a callback
 with C<< $req->connection->on_disconnect(sub ($reason, $detail) { ... }) >>.
 
 =head1 COOKBOOK
+
+=head2 Offer HTML and JSON
+
+Ask once, before doing the work to render either reply. A client that
+accepts both formats can still prefer one over the other.
+
+    use v5.40;
+    use PAGI::Response::HTML;
+    use PAGI::Response::JSON;
+    use PAGI::Response::Text;
+
+    sub get ($self, $req) {
+        my $type = $req->preferred_type('text/html; charset=utf-8', 'application/json');
+        my @vary = (headers => [vary => 'Accept']);
+
+        return PAGI::Response::Text->new(status => 406, content => 'Not Acceptable', @vary)
+            unless defined $type;
+
+        my $count = 2;
+        return PAGI::Response::JSON->new(content => { count => $count }, @vary)
+            if $type eq 'application/json';
+
+        return PAGI::Response::HTML->new(content => "<p>$count notes</p>", @vary);
+    }
+
+To serve a default page even when the client requested another format,
+replace the 406 branch with C<< $type //= 'text/html; charset=utf-8' >>.
+The endpoint makes that choice. See F<examples/request/content-negotiation.pl>.
+
+Include C<Vary: Accept> on every reply that depends on Accept, including
+the 406. If other fields already affect caching, add Accept to the list
+before building the response.
+
+    my @headers = (['vary', 'Origin']);
+    PAGI::Utils::merge_vary(\@headers, 'Accept');
+
+=head2 Serve a translated response
+
+Offer the translations you have for the selected format. This example
+defaults to English when none match. C<Content-Language> identifies
+the translation, and C<Vary> tells caches which request field mattered.
+
+    use v5.40;
+    use utf8;
+    use PAGI::Response::Text;
+
+    sub get ($self, $req) {
+        my $language = $req->preferred_language('en', 'fr-CA') // 'en';
+        return PAGI::Response::Text->new(
+            headers => ['Content-Language' => $language, Vary => 'Accept-Language'],
+            content => $language eq 'fr-CA' ? "Bon appétit !\n" : "Enjoy your meal!\n",
+        );
+    }
+
+F<examples/request/language.pl> shows the other policy, returning 406
+on a miss. It leaves compression to L<PAGI::Middleware::GZip>, which
+adds C<Accept-Encoding> to C<Vary> alongside C<Accept-Language>.
+If you serve precompressed files yourself, select from the codings
+available for that file and include C<Accept-Encoding> in C<Vary>.
 
 =head2 Inspect a request in middleware
 
