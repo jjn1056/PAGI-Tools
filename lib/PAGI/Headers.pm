@@ -148,6 +148,7 @@ my $quoted_value = qr/"$quoted_content"(?=[ \t]*[,;])/;
 # Keep commas inside a quoted value even if junk follows it, unless
 # the apparent closing quote starts the next range's valid value.
 my $bad_value = qr/"$quoted_content(?!$quoted_value)"/;
+my $qvalue = qr/(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)/;
 
 sub _accept_ranges {
     my ($self) = @_;
@@ -161,7 +162,7 @@ sub _accept_ranges {
             my ($type, $params) = _parse_field($1, $media_type, 1);
             next unless defined $type;
             my $q = delete($params->{q}) // 1;
-            next unless $q =~ /\A(?:0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)\z/;
+            next unless $q =~ /\A$qvalue\z/;
             my $rank = $type eq '*/*' ? 0 : $type =~ m{\A[^*]+/\*\z} ? 1 : 2;
             next if $rank == 2 && $type =~ /\*/;
             $params->{charset} =~ tr/A-Z/a-z/ if exists $params->{charset};
@@ -200,6 +201,86 @@ sub preferred_type {
         ($winner, $best) = ($offer, $match);
     }
     return $winner;
+}
+
+# Language ranges and content codings have only a token and an optional weight.
+sub _weights {
+    my ($self, $name) = @_;
+    return $self->{$name} if exists $self->{$name};
+    my $fields = $self->get_all($name);
+    my %weights;
+    for my $field (@$fields) {
+        for (split /,/, $field) {
+            next unless /\A[ \t]*($token)[ \t]*(?:;[ \t]*[Qq]=($qvalue)[ \t]*)?\z/;
+            $weights{lc $1} = $2 // 1;
+        }
+    }
+    # An absent header and an explicitly empty field have different defaults.
+    return $self->{$name} = @$fields ? \%weights : undef;
+}
+
+my $language_tag = qr/\A[a-z]{1,8}(?:-[a-z0-9]{1,8})*\z/iaa;
+
+sub _match_language {
+    my ($weights, $tag) = @_;
+    # Try fr-CA before fr. An explicit zero ends the search too.
+    my @parts = split /-/, $tag;
+    my $depth = @parts;
+    while (@parts) {
+        my $q = $weights->{join '-', @parts};
+        return ($q, scalar @parts) if defined $q;
+        pop @parts;
+    }
+
+    # A request for fr-CA can use an offer of fr. Don't add fr to the
+    # client's ranges or it would also match an offer of fr-FR.
+    my $fallback = 0;
+    for my $range (keys %$weights) {
+        next unless index($range, "$tag-") == 0 && $range =~ $language_tag;
+        $fallback = $weights->{$range} if $weights->{$range} > $fallback;
+    }
+    return ($fallback, $depth) if $fallback > 0;
+    return ($weights->{'*'} // 0, 0);
+}
+
+sub preferred_language {
+    my ($self, @offers) = @_;
+    my $weights = $self->_weights('accept-language');
+    my ($winner, $best, $depth) = (undef, 0, 0);
+    for my $offer (@offers) {
+        next unless $offer =~ $language_tag;
+        return $offer unless $weights;
+        my ($q, $matched) = _match_language($weights, lc $offer);
+        next if $q == 0 || $q < $best;
+        next if $q == $best && $matched <= $depth;
+        ($winner, $best, $depth) = ($offer, $q, $matched);
+    }
+    return $winner;
+}
+
+sub preferred_encoding {
+    my $self = shift;
+    my @offers = grep { /\A$token\z/ && $_ ne '*' } @_;
+    my $weights = $self->_weights('accept-encoding');
+    # Without a field, any coding is acceptable. Prefer plain bytes.
+    unless ($weights) {
+        my ($plain) = grep { lc $_ eq 'identity' } @offers;
+        return $plain // $offers[0];
+    }
+
+    my ($winner, $plain);
+    my $best = 0;
+    for my $offer (@offers) {
+        my $name = lc $offer;
+        if ($name eq 'identity' && !exists $weights->{identity}) {
+            $plain //= $offer if ($weights->{'*'} // 1) > 0;
+            next;
+        }
+        my $q = $weights->{$name} // $weights->{'*'} // 0;
+        next unless $q > $best;
+        ($winner, $best) = ($offer, $q);
+    }
+    return $winner // $plain;
 }
 
 1;
@@ -305,6 +386,54 @@ their case. A zero weight excludes the offer even if a wildcard allows it.
 Among acceptable offers the highest weight wins, then the most specific
 match, then the first offer. See L<PAGI::Request/preferred_type> and
 L<RFC 9110 section 12.5.1|https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.1>.
+
+=head2 preferred_language
+
+    my $headers = PAGI::Headers->new([
+        ['Accept-Language' => 'fr, en;q=0.5, fr-FR;q=0'],
+    ]);
+    my $language = $headers->preferred_language('en', 'fr-FR', 'fr-CA');
+    # fr-CA
+
+Offer the language tags you can serve. With no Accept-Language field,
+the first offer wins. An empty field alone gives no match.
+
+For each offer, first try L<RFC 4647 basic filtering|https://www.rfc-editor.org/rfc/rfc4647#section-3.3.1>.
+A request for C<fr> matches C<fr-CA>. Match whole subtags without regard
+to case. The longest matching language range supplies the weight, even
+when it is zero.
+
+If no named range matches, a more specific request can fall back to
+the offered tag. For example, C<fr-CA> can use C<fr>, but never selects
+C<fr-FR> on its own. Use the highest positive weight among those more
+specific requests. C<*> covers the remaining offers.
+
+    # The endpoint offers fr and en.
+    # Accept-Language: fr-CA, en;q=0.8            -> fr
+    # Accept-Language: fr-CA, fr;q=0.2, en;q=0.8  -> en
+    # Accept-Language: fr-CA, fr;q=0, en;q=0.8    -> en
+
+The highest positive weight wins. Break ties by the number of matched
+subtags, then offer order. Return the original offer or C<undef>.
+
+=head2 preferred_encoding
+
+    my $coding = $headers->preferred_encoding('br', 'gzip', 'identity');
+
+Offer the HTTP content codings you can serve. C<identity> means the
+original bytes. With no Accept-Encoding field, any coding is acceptable.
+Prefer C<identity> if offered, otherwise take the first offer. With an
+empty field only C<identity> is acceptable.
+
+An explicit weight overrides C<*>. The highest positive weight wins,
+with ties in offer order. When the client leaves C<identity> out, it is
+a fallback unless C<*;q=0> excludes it. Return the original offer or
+C<undef> if none qualify. See
+L<RFC 9110 section 12.5.3|https://www.rfc-editor.org/rfc/rfc9110.html#section-12.5.3>.
+
+Both language and coding selection read all occurrences of their field,
+ignore malformed entries and use the last valid weight for a repeated
+name. Each call chooses from the offers you pass it.
 
 =head2 content_type
 

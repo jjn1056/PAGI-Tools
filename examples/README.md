@@ -33,6 +33,21 @@ Open <http://127.0.0.1:5000/> and change `Accept` to compare two replies.
 run_example request/daily-special/app.pl
 ```
 
+The [translated lunch greeting](request/language.pl) chooses the language.
+GZip chooses whether to compress it. Look for both request headers in
+`Vary`. Asking for `fr` gets `fr-CA`. Asking for `en-GB` with a lower
+preference for French gets `en`. The last request gets a 406 because
+the endpoint doesn't serve German.
+
+```sh
+run_example request/language.pl
+# In the client terminal
+curl -i "$base/"
+curl -i --compressed -H 'Accept-Language: fr, en;q=0.5' "$base/"
+curl -i -H 'Accept-Language: en-GB, fr;q=0.8' "$base/"
+curl -i -H 'Accept-Language: de' "$base/"
+```
+
 ## Why run one worker?
 
 The [SSE presence endpoint](endpoint/sse.pl) keeps its open streams in a

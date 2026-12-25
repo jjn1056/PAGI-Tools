@@ -2,6 +2,11 @@
 
 Unreleased
 
+  - PAGI::Request and PAGI::Headers now offer preferred_language and
+    preferred_encoding. A request for fr-CA can fall back to fr while
+    respecting any explicit weight for fr. GZip uses the same
+    Accept-Encoding selection as applications. See examples/request/language.pl.
+
   - PAGI::Request accepts and preferred_type choose among concrete
     response media types using Accept, including weights, exclusions
     and media type parameters. PAGI::Headers offers preferred_type

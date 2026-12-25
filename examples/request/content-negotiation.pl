@@ -4,7 +4,6 @@
 # curl -i -H 'Accept: application/json' http://127.0.0.1:5000/
 # curl -i -H 'Accept: image/png' http://127.0.0.1:5000/
 use v5.40;
-use PAGI::Lifespan;
 
 package Notes {
     use parent 'PAGI::App::Endpoint::HTTP';
@@ -27,4 +26,4 @@ package Notes {
     }
 }
 
-PAGI::Lifespan->wrap(Notes->new);
+Notes->new;

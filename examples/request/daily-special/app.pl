@@ -1,7 +1,6 @@
 #!/usr/bin/env perl
 # pagi-server -Ilib --host 127.0.0.1 --port 5000 --app examples/request/daily-special/app.pl
 use v5.40;
-use PAGI::Lifespan;
 
 package DailySpecial {
     use parent 'PAGI::App::Endpoint::HTTP';
@@ -66,4 +65,4 @@ HTML
     }
 }
 
-PAGI::Lifespan->wrap(DailySpecial->new);
+DailySpecial->new;
