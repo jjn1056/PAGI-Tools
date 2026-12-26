@@ -2,6 +2,10 @@
 
 Unreleased
 
+  - PAGI::Request and PAGI::Headers expose not_modified for checking
+    a known ETag or Last-Modified before generating a response. The
+    ConditionalGet cookbook shows when this saves a database query.
+
   - PAGI::Middleware::Stash shares values across copies of a request
     scope. PAGI::Stash adds the optional stash helper and get_many.
     Install the middleware or supply the hash before the first lookup.

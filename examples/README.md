@@ -48,6 +48,24 @@ curl -i -H 'Accept-Language: en-GB, fr;q=0.8' "$base/"
 curl -i -H 'Accept-Language: de' "$base/"
 ```
 
+## Save the transfer or skip the lookup
+
+Run `run_example middleware/conditional-get.pl`. Try these three requests,
+then switch to `run_example request/conditional-get.pl` and repeat them.
+
+```sh
+curl -i "$base/"                               # 200, 24 bytes
+curl -i -H 'If-None-Match: "menu-7"' "$base/"  # 304, no body
+curl -i -H 'If-None-Match: "menu-6"' "$base/"  # 200, 24 bytes
+```
+
+The replies are the same. The [middleware](middleware/conditional-get.pl)
+compares the ETag after the app has prepared its response. The
+[endpoint](request/conditional-get.pl) knows the published revision
+before loading the menu. Watch stderr for `Loading menu 7` on the first
+and third requests only. The example uses a small table in place of a
+database query.
+
 ## Share a value with logging middleware
 
 Run `run_example middleware/stash.pl` and watch the server terminal.

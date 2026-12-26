@@ -24,6 +24,13 @@ sub prepare {
 sub method { return $_[0]->scope->{method} }
 sub receive { return $_[0]{receive} }
 
+sub not_modified {
+    my ($self, @validators) = @_;
+    my $method = $self->method // '';
+    return 0 unless $method eq 'GET' || $method eq 'HEAD';
+    return $self->headers->not_modified(@validators);
+}
+
 sub preferred_type {
     my ($self, @offers) = @_;
     return $self->headers->preferred_type(@offers);
@@ -333,6 +340,18 @@ headers, query parameters, or the URI, use L<PAGI::HTTPConnection>.
 =head2 method
 
 The method supplied by the server, such as C<POST>, or C<undef> if absent.
+
+=head2 not_modified
+
+    my $same = $req->not_modified(etag => '"menu-7"');
+
+For GET and HEAD, compare the request with the current C<etag> or
+C<last_modified> value, or both, using L<PAGI::Headers/not_modified>.
+Returns false for other methods. The application decides what to send.
+
+Check access and choose the representation first. If you already know
+its revision, you can return a 304 before loading the data. See
+L<PAGI::Middleware::ConditionalGet/Skip the database query>.
 
 =head2 accepts
 

@@ -35,8 +35,9 @@ sub call {
         my $status = $event->{status};
         return $send->($event) if $status < 200 || $status >= 300 || $status == 204 || $status == 205;
         my $headers = PAGI::Headers->new($event->{headers});
-        return $send->($event) unless $request->_not_modified(
-            $headers->get_single('etag'), $headers->get_single('last-modified'),
+        return $send->($event) unless $request->not_modified(
+            etag          => $headers->get_single('etag'),
+            last_modified => $headers->get_single('last-modified'),
         );
         return $replacement = _send_304($send, $event);
     };
@@ -68,14 +69,18 @@ PAGI::Middleware::ConditionalGet - Answer a matching GET or HEAD with 304 Not Mo
 
 =head1 DESCRIPTION
 
-The first GET returns the menu and its ETag. When the client asks again
-with C<If-None-Match: "menu-7">, it can reuse the copy it has. The
-middleware sends a 304 with no body. Change the tag when the menu changes.
+If your application already sends an ETag or Last-Modified, wrap it in
+ConditionalGet to save sending the same body twice. The client keeps
+the cached copy. Your application supplies the current tag or date.
 
-Your app still runs. ConditionalGet decides when it sees the response
-headers, without reading or buffering the body. It saves sending the
-body to the client. If preparing the menu is expensive, the application
-can check its revision before doing that work.
+The application still runs on every request that reaches it. ConditionalGet
+wraps C<$send> and makes its decision when it sees C<http.response.start>.
+By then the application may have queried the database and rendered the
+whole page. Even a streaming producer can keep generating chunks that
+the middleware discards. ConditionalGet never buffers the body.
+
+To avoid that work when you already know the current revision, see
+L</Skip the database query>.
 
 Only HTTP GET and HEAD responses with a 2xx status other than 204 or 205
 are eligible. L<PAGI::Response::File> already handles conditional requests
@@ -95,6 +100,117 @@ The 304 keeps Cache-Control, Content-Location, Date, ETag, Expires,
 Last-Modified and Vary. The original body and trailers are discarded.
 
 =head1 COOKBOOK
+
+=head2 Watch the browser check its copy
+
+Run F<examples/middleware/conditional-get.pl>. Here are the three
+exchanges from that example, with unrelated headers omitted.
+
+The first time the browser asks for the menu, it gets all 24 bytes
+and a tag identifying this version.
+
+    GET / HTTP/1.1
+    Host: localhost:5000
+
+    HTTP/1.1 200 OK
+    ETag: "menu-7"
+    Cache-Control: no-cache
+    Content-Type: text/plain; charset=utf-8
+    Content-Length: 24
+
+    Today's soup is tomato.
+
+C<no-cache> allows the browser to store the menu but requires it to
+check before reusing it. On the next visit the browser sends the tag
+back. It wants the body only if the current tag differs.
+
+    GET / HTTP/1.1
+    Host: localhost:5000
+    If-None-Match: "menu-7"
+
+    HTTP/1.1 304 Not Modified
+    ETag: "menu-7"
+    Cache-Control: no-cache
+
+That's the entire reply. The application offered a 200 with the same
+ETag, so the middleware sent a 304 and discarded the 24 bytes. The
+browser displays the copy it saved on the first visit.
+
+Another browser still has yesterday's menu. Its tag differs, so the
+middleware passes the application's 200 through unchanged.
+
+    GET / HTTP/1.1
+    Host: localhost:5000
+    If-None-Match: "menu-6"
+
+    HTTP/1.1 200 OK
+    ETag: "menu-7"
+    Cache-Control: no-cache
+    Content-Type: text/plain; charset=utf-8
+    Content-Length: 24
+
+    Today's soup is tomato.
+
+=head2 Skip the database query
+
+Suppose the shop publishes a numbered menu. Each worker already knows
+which revision to serve. A query loads the soup for that revision.
+Check the tag I<before> running the query with
+L<PAGI::Request/not_modified>. This endpoint works on its own.
+
+    use v5.40;
+
+    package Menu {
+        use parent 'PAGI::App::Endpoint::HTTP';
+        use Class::Tiny qw(revision load_soup);
+        use Future::AsyncAwait;
+        use PAGI::Response;
+        use PAGI::Response::Text;
+
+        async sub get ($self, $req) {
+            my $revision = $self->revision;
+            my $etag = qq{"menu-$revision"};
+            my $headers = [etag => $etag, 'cache-control' => 'no-cache'];
+
+            return PAGI::Response->new(status => 304, headers => $headers)
+                if $req->not_modified(etag => $etag);
+
+            my $soup = await $self->load_soup->($revision);
+            return PAGI::Response::Text->new(
+                headers => $headers, content => "Today's soup is $soup.\n",
+            );
+        }
+    }
+
+    sub menu_app ($db, $published_revision) {
+        return Menu->new(
+            revision  => $published_revision,
+            load_soup => sub ($revision) { $db->soup_for_revision($revision) },
+        );
+    }
+
+Here C<soup_for_revision> is your application's query and returns a
+Future. Both replies carry the same ETag and cache policy. Run
+F<examples/request/conditional-get.pl> for a version with an in-memory
+table. Try the three requests above. Only the first and third print
+C<Loading menu 7> on the server.
+
+Check access and establish that the requested menu exists before
+returning a 304. The tag must change whenever the response bytes change,
+including when you edit the template. Keep the published revision
+current across workers and load that exact revision on a miss.
+
+If finding the current revision takes a query, you still pay for that
+query. You can save the larger query and the rendering. If the only
+way to get a tag is to hash the finished page, the middleware can still
+save the transfer.
+
+=head2 Let the browser skip the request
+
+Even a 304 takes a round trip. If the shop can live with a menu up to
+a minute out of date, replace C<no-cache> on both replies with
+C<max-age=60>. The browser can reuse a fresh copy without contacting
+the server. Once it expires, the ETag lets the browser check again.
 
 =head2 Keep Vary, CORS and security headers on a 304
 
@@ -122,7 +238,8 @@ ConditionalGet too, including middleware that sets cookies.
 
 =head1 SEE ALSO
 
-L<PAGI::Middleware>, L<PAGI::Response::File>,
-L<RFC 9110, section 15.4.5|https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5>
+L<PAGI::Middleware>, L<PAGI::Response::File>, L<PAGI::Headers/not_modified>,
+L<RFC 9110, section 15.4.5|https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5>,
+L<RFC 9111, section 5.2.2|https://www.rfc-editor.org/rfc/rfc9111.html#section-5.2.2>
 
 =cut

@@ -65,15 +65,15 @@ sub _http_date {
     return HTTP::Date::str2time($wire, 'GMT');
 }
 
-# File and ConditionalGet have already selected a GET or HEAD response.
 # If-None-Match decides alone, even when it doesn't parse (RFC 9110 13.1).
 my $opaque = qr/"[\x21\x23-\x7e\x80-\xff]*"/;
-sub _not_modified {
-    my ($self, $etag, $last_modified) = @_;
+sub not_modified {
+    my ($self, %current) = @_;
     my $fields = $self->get_all('if-none-match');
     if (@$fields) {
         my $list = join ',', @$fields;
         return 1 if $list =~ /\A[ \t]*\*[ \t]*\z/;
+        my $etag = $current{etag};
         return 0 unless defined $etag && $etag =~ m{\A[ \t]*(?:W/)?($opaque)[ \t]*\z};
         my $wanted = $1;
         # A comma inside a tag is data. Read the whole list before accepting
@@ -86,7 +86,7 @@ sub _not_modified {
         return $match && pos($list) == length $list;
     }
     my $since = _http_date($self->get_single('if-modified-since')) // return 0;
-    my $modified = _http_date($last_modified) // return 0;
+    my $modified = _http_date($current{last_modified}) // return 0;
     return $modified <= $since;
 }
 
@@ -359,6 +359,25 @@ including any commas in that value.
 Returns the value when the field occurs exactly once and C<undef> when
 it is absent or repeated. A single empty field returns the empty string.
 Use C<defined> when the distinction matters.
+
+=head2 not_modified
+
+    my $same = $headers->not_modified(
+        etag          => '"menu-7"',
+        last_modified => 'Sun, 06 Nov 1994 08:49:37 GMT',
+    );
+
+Call this on the request headers once you have selected an existing
+representation for a GET or HEAD. Supply either or both of its current
+response header values, including the quotes around an ETag. A true
+result means you can send C<304 Not Modified>.
+
+C<If-None-Match> takes precedence over C<If-Modified-Since>. A lone
+C<*> matches any existing representation, even one without an ETag.
+See L<PAGI::Middleware::ConditionalGet/CONDITIONS> for the matching rules.
+
+Headers alone cannot tell which method the client used.
+L<PAGI::Request/not_modified> checks the method for you.
 
 =head2 preferred_type
 

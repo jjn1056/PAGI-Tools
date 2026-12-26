@@ -6,6 +6,8 @@
 #
 # The first GET returns the menu and its ETag. Send that tag back to get
 # a 304 with no body. An older tag gets the current menu again.
+# The middleware still calls the app for all three requests. To skip
+# loading the menu on the second request, see examples/request/conditional-get.pl.
 
 use v5.40;
 use PAGI::Lifespan;

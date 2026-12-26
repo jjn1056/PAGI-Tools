@@ -82,7 +82,9 @@ sub start {
     my $ok = $head->status eq '200';
     my $method = $scope->{method} // '';
     if ($ok && ($method eq 'GET' || $method eq 'HEAD')
-            && PAGI::Headers->new($scope->{headers})->_not_modified($etag, $last_modified)) {
+            && PAGI::Headers->new($scope->{headers})->not_modified(
+                etag => $etag, last_modified => $last_modified,
+            )) {
         $head->status(304);
         $head->add(@$_) for @validators;
         return undef;    # no body
