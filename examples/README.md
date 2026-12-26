@@ -48,6 +48,22 @@ curl -i -H 'Accept-Language: en-GB, fr;q=0.8' "$base/"
 curl -i -H 'Accept-Language: de' "$base/"
 ```
 
+## Switch maintenance mode on and off
+
+Run `run_example middleware/maintenance.pl`. The [shop](middleware/maintenance.pl)
+checks for a flag file on each HTTP request. In a second terminal, run these
+commands from the Tools root. If the server has `PAGI_HOME` set, put the
+flag there instead.
+
+```sh
+curl -i "$base/"                          # 200
+touch examples/middleware/maintenance.flag
+curl -i "$base/"                          # 503, Retry-After: 60
+curl -i "$base/health"                    # 200, health check JSON
+rm examples/middleware/maintenance.flag
+curl -i "$base/"                          # 200 again
+```
+
 ## Why run one worker?
 
 The [SSE presence endpoint](endpoint/sse.pl) keeps its open streams in a

@@ -1,5 +1,21 @@
 # Porting handlers from 0.002002
 
+## Showing a maintenance page
+
+[Maintenance](lib/PAGI/Middleware/Maintenance.pm) now sends a plain text
+503 by default. To serve HTML, replace `body` and `content_type` with a
+`response` that sets its own status.
+
+```perl
+use PAGI::Middleware::Maintenance;
+use PAGI::Response::HTML;
+
+my $app = PAGI::Middleware::Maintenance->new(
+    enabled  => 1,
+    response => PAGI::Response::HTML->new(status => 503, content => $html),
+)->wrap($shop);
+```
+
 ## Choosing a response media type
 
 Use the media types you serve in both the offer list and the comparison.

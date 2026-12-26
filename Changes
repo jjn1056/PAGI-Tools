@@ -2,6 +2,10 @@
 
 Unreleased
 
+  - PAGI::Middleware::Maintenance can serve a response or a PAGI app
+    while the site is offline. The default is a plain text 503.
+    See examples/middleware/maintenance.pl to keep a health check live.
+
   - PAGI::Request and PAGI::Headers now offer preferred_language and
     preferred_encoding. A request for fr-CA can fall back to fr while
     respecting any explicit weight for fr. GZip uses the same
