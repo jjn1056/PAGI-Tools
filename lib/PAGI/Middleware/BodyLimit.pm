@@ -33,13 +33,7 @@ async sub call {
 
     my $limit = $self->max_bytes;
     my $length = PAGI::Headers->new($scope->{headers})->get_single('content-length');
-    if (defined $length && $length =~ /\A[ \t]*([0-9]+)[ \t]*\z/) {
-        my $decimal = $1;
-        $decimal =~ s/\A0+(?=[0-9])//;
-        # The declaration can have more digits than a native integer.
-        die _too_large($limit) if length($decimal) > length($limit)
-            || (length($decimal) == length($limit) && $decimal gt $limit);
-    }
+    die _too_large($limit) if defined $length && $length > $limit;
 
     my $seen = 0;
     my $overflow;
@@ -89,11 +83,12 @@ Try F<examples/middleware/body-limit.pl> to count the bytes in a POST.
 The example accepts up to 65,536 bytes. ErrorHandler answers a larger
 body with a plain-text 413.
 
-If a valid Content-Length declares more than the limit, the middleware
-throws before calling the application or pulling a body event. Otherwise
-it counts the body bytes of each C<http.request> event the app reads,
-including the final event. This works with a bare C<$receive>, a
-L<PAGI::Request> reader, and multipart uploads including their framing.
+The server validates request framing. If C<Content-Length> declares more
+than the limit, the middleware throws before calling the application or
+pulling a body event. Otherwise it counts the bytes in each C<http.request>
+event the app reads, including the final event. This works with a bare
+C<$receive>, a L<PAGI::Request> reader, and multipart uploads including
+their framing.
 
 Both paths raise L<PAGI::Exception::RequestBody> with status 413 and
 reason C<too_large>. In the second path, the read that crosses the limit
