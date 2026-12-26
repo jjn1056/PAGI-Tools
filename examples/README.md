@@ -48,6 +48,18 @@ curl -i -H 'Accept-Language: en-GB, fr;q=0.8' "$base/"
 curl -i -H 'Accept-Language: de' "$base/"
 ```
 
+## Share a value with logging middleware
+
+Run `run_example middleware/stash.pl` and watch the server terminal.
+The [order handler](middleware/stash.pl) stores the ID only when it finds
+an order. The logger can read it after the handler returns, even though
+URLMap gave the handler a copy of the scope.
+
+```sh
+curl -i "$base/orders/42"    # 200, logs order=42
+curl -i "$base/orders/99"    # 404, logs order=-
+```
+
 ## Switch maintenance mode on and off
 
 Run `run_example middleware/maintenance.pl`. The [shop](middleware/maintenance.pl)

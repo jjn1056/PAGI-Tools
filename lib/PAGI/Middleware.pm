@@ -113,6 +113,9 @@ event of the connection. A copy keeps your key for the layers inside you.
 The copy is shallow, so what the scope's values point to, the
 C<pagi.connection> object say, is still shared, as it must be.
 
+To read a value the handler writes, put L<PAGI::Middleware::Stash> outside
+both layers. The shared hash then survives any intervening scope copies.
+
 =head1 CONSTRUCTOR ARGUMENTS
 
 C<new> takes your class's own options, and:

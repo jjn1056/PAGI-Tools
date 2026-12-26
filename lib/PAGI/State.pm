@@ -101,6 +101,9 @@ new queue to C<< $state->{queue} >> raises an error.
 
 Ordinary Perl hash reads work, including C<exists>, C<keys> and slices.
 
+To share values that a handler writes during a single request or stream,
+see L<PAGI::Stash>.
+
 =head1 METHODS
 
 =head2 new

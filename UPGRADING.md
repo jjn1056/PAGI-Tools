@@ -1,5 +1,26 @@
 # Porting handlers from 0.002002
 
+## Sharing a stash with middleware
+
+In 0.002002, `PAGI::Stash->new($req)` created the hash on first use.
+If the router had already copied the scope, a logger outside the router
+could miss the handler's writes. Install [Stash](lib/PAGI/Middleware/Stash.pm)
+before both layers.
+
+```perl
+use PAGI::Middleware::Stash;
+use PAGI::Utils qw(with_middleware);
+
+my $app = with_middleware($routes, PAGI::Middleware::Stash->new, OrderLog->new);
+```
+
+The constructor and the optional `stash($req)` helper now die if the hash
+is missing. A framework can supply `'pagi.stash' => {}` itself. Use the
+plain hash in `$scope->{'pagi.stash'}` for enumeration or slicing.
+`get_many` reads required values in order and dies on a missing key.
+For tests, replace `PAGI::Stash->from_data($data)` with
+`PAGI::Stash->new({ 'pagi.stash' => $data })`.
+
 ## Showing a maintenance page
 
 [Maintenance](lib/PAGI/Middleware/Maintenance.pm) now sends a plain text

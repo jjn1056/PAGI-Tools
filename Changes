@@ -2,6 +2,11 @@
 
 Unreleased
 
+  - PAGI::Middleware::Stash shares values across copies of a request
+    scope. PAGI::Stash adds the optional stash helper and get_many.
+    Install the middleware or supply the hash before the first lookup.
+    See UPGRADING.md for the change from 0.002002.
+
   - PAGI::Middleware::Maintenance can serve a response or a PAGI app
     while the site is offline. The default is a plain text 503.
     See examples/middleware/maintenance.pl to keep a health check live.
