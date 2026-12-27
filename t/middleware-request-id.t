@@ -48,6 +48,65 @@ is scalar @generated_for, 2, 'one generator call per fallback';
 is $generated_for[0]{path}, '/orders', 'generator received original request';
 ok !exists $generated_for[0]{'pagi.request_id'}, 'original scope retains its own fields';
 
+subtest 'a new header name takes effect on the next request' => sub {
+    my $mw = PAGI::Middleware::RequestId->new(header => 'X-First', trust_incoming => 1,
+        generator => sub { die 'expected a trusted ID' });
+    my $gate = Future->new;
+    my $wrapped = $mw->wrap(async sub {
+        my ($scope, undef, $send) = @_;
+        await $gate if $scope->{path} eq '/held';
+        await $send->({type => 'http.response.start', status => 200});
+    });
+    my $scope = {type => 'http', headers => [['x-first', 'one'], ['x-next', 'two']]};
+    my ($first, $second);
+    my $running = $wrapped->({%$scope, path => '/held'}, undef, sub { $first = shift; Future->done });
+    ok !$running->is_ready;
+    is $mw->header, 'X-First';
+    is $mw->{_header_key}, 'x-first', 'prepared at construction';
+    is $mw->header('X-Next'), 'X-Next';
+    is $mw->header, 'X-Next';
+    is $mw->{_header_key}, 'x-next', 'prepared on write';
+    $wrapped->({%$scope, path => '/'}, undef, sub { $second = shift; Future->done })->get;
+    $gate->done;
+    $running->get;
+    is $first->{headers}, [['x-first', 'one']];
+    is $second->{headers}, [['x-next', 'two']];
+
+    is $mw->header('X-One', 'X-Two'), 'x-request-id', 'extra arguments reset the Class::Tiny default';
+    is $mw->header, 'x-request-id';
+};
+
+package Local::CustomId {
+    use parent -norequire, 'PAGI::Middleware::RequestId';
+    use Class::Tiny { header => 'X-Custom' };
+}
+my $custom = Local::CustomId->new(app => $app, trust_incoming => 1);
+my $reply = PAGI::Test::Client->new(app => $custom, lowercase_headers => 1)
+    ->get('/', headers => [['x-custom', 'incoming']]);
+is $reply->header('x-custom'), 'incoming', 'a subclass can supply its own default';
+
+subtest 'each trusted layer reads its own scope without a snapshot' => sub {
+    my %options = (trust_incoming => 1, generator => sub { die 'unexpected generation' });
+    my ($outer, $inner);
+    my $next = PAGI::Middleware::RequestId->new(%options)->wrap(sub {
+        $inner = $_[0];
+        return Future->done;
+    });
+    my $stack = PAGI::Middleware::RequestId->new(%options)->wrap(sub {
+        my ($scope, $receive, $send) = @_;
+        $outer = $scope;
+        return $next->({%$scope, headers => [['X-Request-ID', '0']]}, $receive, $send);
+    });
+    my $scope = {type => 'http', headers => [['x-request-id', 'outer']]};
+    no warnings 'redefine', 'once';
+    local *PAGI::HTTPConnection::new = sub { die 'built a connection' };
+    local *PAGI::Headers::new = sub { die 'built a snapshot' };
+    $stack->($scope, undef, undef)->get;
+    is $inner->{'pagi.request_id'}, '0';
+    is $outer->{'pagi.request_id'}, 'outer';
+    is $scope, {type => 'http', headers => [['x-request-id', 'outer']]};
+};
+
 my $pass = PAGI::Middleware::RequestId->new(generator => sub { die 'unexpected generation' });
 for my $type (qw(websocket sse lifespan)) {
     my $scope = { type => $type };

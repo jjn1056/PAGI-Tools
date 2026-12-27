@@ -20,8 +20,20 @@ is $headers->get_single('x-comma'), 'one, two', 'a comma inside one field stays 
 is $headers->get_single('X-BYTES'), $bytes, 'value bytes survive lookup';
 is $pairs->[0][0], 'X-Tag', 'building the reader preserves the source';
 
+subtest 'a single field directly from the pairs' => sub {
+    for my $key (qw(missing X-Tag X-SAME x-empty X-Zero x-comma X-BYTES)) {
+        is([PAGI::Headers->_get_single_from($pairs, $key)], [$headers->get_single($key)], $key);
+    }
+    is([PAGI::Headers->_get_single_from(undef, 'x')], [undef], 'missing list');
+    my $dupes = [['X', ''], ['other', 'a'], ['x', '0']];
+    is(PAGI::Headers->_get_single_from($dupes, 'x'), undef, 'an empty first value counts');
+    is $dupes, [['X', ''], ['other', 'a'], ['x', '0']], 'source pairs unchanged';
+    is(PAGI::Headers->_get_single_from([["\xC9", 'v']], "\xE9"), undef, 'only ASCII folds');
+};
+
 $pairs->[0][1] = 'later';
 pop @$pairs;
+is(PAGI::Headers->_get_single_from($pairs, 'x-same'), 'repeat', 'direct lookup sees the change');
 my $values = $headers->get_all('x-tag');
 $values->[1] = 'edited';
 is $headers->get_all('x-tag'), ['first', 'second'], 'source and result edits leave snapshot intact';

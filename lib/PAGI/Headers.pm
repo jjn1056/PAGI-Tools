@@ -48,6 +48,22 @@ sub get_single {
     return @$values == 1 ? $values->[0] : undef;
 }
 
+# Middleware that needs just one field can read the current pairs without
+# copying them. A second matching pair makes even an empty value ambiguous.
+sub _get_single_from {
+    my ($class, $pairs, $name) = @_;
+    $name =~ tr/A-Z/a-z/ if $name =~ /[A-Z]/;
+    my $length = length $name;
+    my $match;
+    for my $pair (@{ $pairs // [] }) {
+        next unless length($pair->[0]) == $length;
+        next unless ($pair->[0] =~ tr/A-Z/a-z/r) eq $name;
+        return undef if $match;
+        $match = $pair;
+    }
+    return $match ? $match->[1] : undef;
+}
+
 # HTTP::Date also understands non-HTTP dates. Only admit the three wire
 # formats in RFC 9110 5.6.7. The asctime form has no explicit time zone.
 my $day = qr/(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)/;

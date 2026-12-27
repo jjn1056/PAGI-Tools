@@ -74,6 +74,22 @@ subtest 'only a preflight bypasses the app' => sub {
     is $calls, 3;
 };
 
+subtest 'repeated preflight fields reach the app without a request snapshot' => sub {
+    my $calls = 0;
+    my $app = PAGI::Middleware::CORS->new(origins => [$origin])->wrap(sub {
+        ++$calls;
+        return Future->done;
+    });
+    no warnings 'redefine', 'once';
+    local *PAGI::HTTPConnection::new = sub { die 'built a connection' };
+    local *PAGI::Headers::new = sub { die 'built a snapshot' };
+    for my $extra (['Origin', $origin], ['Access-Control-Request-Method', 'PUT']) {
+        my $fields = [['origin', $origin], [$method, 'PUT'], $extra];
+        $app->({type => 'http', method => 'OPTIONS', headers => $fields}, undef, undef)->get;
+    }
+    is $calls, 2;
+};
+
 subtest 'a reused start event has a separate policy per request' => sub {
     my $start = {type => 'http.response.start', status => 200, trailers => 1, headers => [
         ['set-cookie' => 'a=1'], ['Access-Control-Allow-Origin' => '*'],

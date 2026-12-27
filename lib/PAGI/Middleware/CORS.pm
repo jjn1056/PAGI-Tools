@@ -33,10 +33,9 @@ sub call {
     return $app->($scope, $receive, $send)
         unless $scope->{type} eq 'http' || $scope->{type} eq 'sse';
 
-    my $request = PAGI::Headers->new($scope->{headers});
-    my $origin = $request->get_single('origin');
+    my $origin = PAGI::Headers->_get_single_from($scope->{headers}, 'origin');
     my $preflight = $scope->{method} eq 'OPTIONS' && length($origin)
-        && length($request->get_single('access-control-request-method'));
+        && length(PAGI::Headers->_get_single_from($scope->{headers}, 'access-control-request-method'));
     my $public = grep { $_ eq '*' } @{$self->origins};
     my @fields = $self->_policy_headers($public ? '*' : $origin, $preflight);
 

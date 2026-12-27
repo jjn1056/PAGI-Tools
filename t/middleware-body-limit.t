@@ -22,6 +22,20 @@ subtest 'declared overflow rejects before dispatch' => sub {
     is [$routes, $reads], [0, 0];
 };
 
+subtest 'repeated lengths leave the receive limit in force without a snapshot' => sub {
+    my ($routes, $reads) = (0, 0);
+    my $app = limited(4, sub { ++$routes; return $_[1]->() });
+    my $scope = {%$http, headers => [['Content-Length', '5'], ['content-length', '5']]};
+    no warnings 'redefine', 'once';
+    local *PAGI::HTTPConnection::new = sub { die 'built a connection' };
+    local *PAGI::Headers::new = sub { die 'built a snapshot' };
+    my $error = dies {
+        $app->($scope, sub { ++$reads; Future->done(body_event('12345')) }, $unexpected)->get;
+    };
+    isa_ok $error, ['PAGI::Exception::RequestBody'] or return;
+    is [$routes, $reads, $error->status_code], [1, 1, 413];
+};
+
 subtest 'configured limit stays consistent at dispatch and receive' => sub {
     my $middleware = PAGI::Middleware::BodyLimit->new(max_bytes => '0004');
     is $middleware->max_bytes, 4;

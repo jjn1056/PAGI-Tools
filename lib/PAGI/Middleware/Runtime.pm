@@ -3,14 +3,34 @@ package PAGI::Middleware::Runtime;
 use v5.24;
 use warnings;
 use parent 'PAGI::Middleware';
-use Class::Tiny { header => 'x-runtime', precision => 6 };
+use constant _DEFAULT_HEADER => 'x-runtime';
+
+sub header {
+    return _set_header($_[0], @_ == 2 ? $_[1] : _DEFAULT_HEADER) if @_ > 1;
+    return exists $_[0]{header} ? $_[0]{header} : _DEFAULT_HEADER;
+}
+
+use Class::Tiny { header => _DEFAULT_HEADER, precision => 6 };
 use Time::HiRes ();
+
+sub _set_header {
+    my ($self, $name) = @_;
+    # An overridden getter can choose a different field for every request.
+    $self->{_header_key} = defined $name && !ref $name && $self->can('header') == \&header
+        ? $name =~ tr/A-Z/a-z/r : undef;
+    return $self->{header} = $name;
+}
+
+sub BUILD {
+    my ($self) = @_;
+    _set_header($self, $self->header) if $self->can('header') == \&header;
+}
 
 sub call {
     my ($self, $scope, $receive, $send) = @_;
     return $self->app->($scope, $receive, $send) unless $scope->{type} eq 'http';
 
-    my $name = $self->header =~ tr/A-Z/a-z/r;
+    my $name = $self->{_header_key} // ($self->header =~ tr/A-Z/a-z/r);
     my $started = Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC());
     return $self->app->($scope, $receive, sub {
         my ($event) = @_;

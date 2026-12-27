@@ -39,6 +39,59 @@ my $capture = sub { push @events, $_[0]; Future->done };
     is $events[0]{headers}, [['X-DuRaTiOn', 'upstream']], 'app timing wins regardless of case';
 }
 
+subtest 'a pending response retains its timing header' => sub {
+    my $mw = PAGI::Middleware::Runtime->new(header => 'X-First');
+    my $gate = Future->new;
+    my $timed = $mw->wrap(async sub {
+        my ($scope, undef, $send) = @_;
+        await $gate if $scope->{path} eq '/held';
+        await $send->($start);
+    });
+    local $start->{headers} = [];
+    my @starts;
+    my $save = sub { push @starts, shift; Future->done };
+    my $running = $timed->({type => 'http', path => '/held'}, undef, $save);
+    ok !$running->is_ready;
+    is $mw->header, 'X-First';
+    is $mw->{_header_key}, 'x-first', 'prepared at construction';
+    is $mw->header('X-Next'), 'X-Next';
+    is $mw->header, 'X-Next';
+    is $mw->{_header_key}, 'x-next', 'prepared on write';
+    $timed->({type => 'http', path => '/'}, undef, $save)->get;
+    $gate->done;
+    $running->get;
+    is [map { $_->{headers}[0][0] } @starts], ['x-next', 'x-first'];
+
+    $start->{headers} = [['X-NeXt', 'a'], ['x-next', 'b']];
+    my $warnings = warnings { $timed->({type => 'http', path => '/'}, undef, $save)->get };
+    is scalar @$warnings, 1;
+    is $starts[2]{headers}, [['X-NeXt', 'a'], ['x-next', 'b']], 'both application fields win';
+
+    is $mw->header('X-One', 'X-Two'), 'x-runtime', 'extra arguments reset the Class::Tiny default';
+    is $mw->header, 'x-runtime';
+};
+
+package Local::CustomRuntime {
+    use parent -norequire, 'PAGI::Middleware::Runtime';
+    use Class::Tiny { header => 'X-Elapsed' };
+}
+my $elapsed = PAGI::Test::Client->new(app => Local::CustomRuntime->new(app => $app),
+    lowercase_headers => 1);
+ok defined $elapsed->get('/')->header('x-elapsed'), 'a subclass can supply its own default';
+
+package Local::Timing {
+    use parent -norequire, 'PAGI::Middleware::Runtime';
+    sub header { return $_[0]{current} }
+}
+subtest 'overridden header is read for each request' => sub {
+    my $mw = Local::Timing->new(app => $app);
+    my $client = PAGI::Test::Client->new(app => $mw, lowercase_headers => 1);
+    for my $name ('X-One', 'X-Two') {
+        $mw->{current} = $name;
+        ok defined $client->get('/')->header($name);
+    }
+};
+
 my $release_body = Future->new;
 my $stream = PAGI::Middleware::Runtime->new->wrap(async sub {
     my (undef, undef, $send) = @_;

@@ -12,6 +12,7 @@ use Class::Tiny {
     allowed_methods => sub { [qw(PUT PATCH DELETE)] },
 };
 use Future::AsyncAwait;
+use PAGI::Headers ();
 use PAGI::HTTPConnection ();
 
 sub BUILD {
@@ -27,18 +28,19 @@ sub BUILD {
 }
 
 sub _override_method {
-    my ($self, $conn) = @_;
+    my ($self, $scope) = @_;
     if ($self->check_header) {
-        my $method = $conn->headers->get_single($self->header);
+        my $method = PAGI::Headers->_get_single_from($scope->{headers}, $self->header);
         return $method if defined $method;
     }
-    return $self->check_param ? $conn->query_param($self->param) : undef;
+    return undef unless $self->check_param && length($scope->{query_string} // '');
+    return PAGI::HTTPConnection->new(scope => $scope)->query_param($self->param);
 }
 
 async sub call {
     my ($self, $scope, $receive, $send) = @_;
     if ($scope->{type} eq 'http' && ($scope->{method} // '') =~ /\Apost\z/iaa) {
-        my $method = $self->_override_method(PAGI::HTTPConnection->new(scope => $scope));
+        my $method = $self->_override_method($scope);
         if ($method) {
             $method =~ tr/a-z/A-Z/;
             if (grep { ($_ =~ tr/a-z/A-Z/r) eq $method } @{ $self->allowed_methods }) {

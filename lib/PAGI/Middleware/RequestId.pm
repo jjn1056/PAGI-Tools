@@ -3,14 +3,34 @@ package PAGI::Middleware::RequestId;
 use v5.24;
 use warnings;
 use parent 'PAGI::Middleware';
+use constant _DEFAULT_HEADER => 'x-request-id';
+
+sub header {
+    return _set_header($_[0], @_ == 2 ? $_[1] : _DEFAULT_HEADER) if @_ > 1;
+    return exists $_[0]{header} ? $_[0]{header} : _DEFAULT_HEADER;
+}
+
 use Class::Tiny {
-    header         => 'x-request-id',
+    header         => _DEFAULT_HEADER,
     trust_incoming => 0,
     generator      => sub { \&_generate_id },
 };
 use Crypt::URandom ();
 use Future::AsyncAwait;
-use PAGI::HTTPConnection ();
+use PAGI::Headers ();
+
+sub _set_header {
+    my ($self, $name) = @_;
+    # An overridden getter can choose a different field for every request.
+    $self->{_header_key} = defined $name && !ref $name && $self->can('header') == \&header
+        ? $name =~ tr/A-Z/a-z/r : undef;
+    return $self->{header} = $name;
+}
+
+sub BUILD {
+    my ($self) = @_;
+    _set_header($self, $self->header) if $self->can('header') == \&header;
+}
 
 my $counter = 0;
 sub _generate_id {
@@ -23,12 +43,9 @@ async sub call {
     my ($self, $scope, $receive, $send) = @_;
     return await $self->app->($scope, $receive, $send) unless $scope->{type} eq 'http';
 
-    my $name = $self->header =~ tr/A-Z/a-z/r;
-    my $id;
-    if ($self->trust_incoming) {
-        my $conn = PAGI::HTTPConnection->new(scope => $scope);
-        $id = $conn->headers->get_single($name);
-    }
+    my $name = $self->{_header_key} // ($self->header =~ tr/A-Z/a-z/r);
+    my $id = $self->trust_incoming
+        ? PAGI::Headers->_get_single_from($scope->{headers}, $name) : undef;
     $id //= $self->generator->($scope);
 
     my $send_with_id = sub {
@@ -116,6 +133,6 @@ random bytes. Its counter is process-local too.
 
 =head1 SEE ALSO
 
-L<PAGI::Middleware>, L<PAGI::HTTPConnection>, L<PAGI::Headers/get_single>
+L<PAGI::Middleware>, L<PAGI::Headers/get_single>
 
 =cut

@@ -32,7 +32,7 @@ async sub call {
     return await $self->app->($scope, $receive, $send) unless $scope->{type} eq 'http';
 
     my $limit = $self->max_bytes;
-    my $length = PAGI::Headers->new($scope->{headers})->get_single('content-length');
+    my $length = PAGI::Headers->_get_single_from($scope->{headers}, 'content-length');
     die _too_large($limit) if defined $length && $length > $limit;
 
     my $seen = 0;

@@ -60,7 +60,20 @@ is routed_scope(PAGI::Middleware::MethodOverride->new(%config, check_param => 0)
     'PUT', 'header alone with a custom name';
 routed_scope(PAGI::Middleware::MethodOverride->new(%config, check_param => 0),
     { %$custom, headers => [] }, 0);
-routed_scope(PAGI::Middleware::MethodOverride->new(%config, check_param => 0, check_header => 0), $custom, 0);
+subtest 'only query fallback needs a connection' => sub {
+    no warnings 'redefine', 'once';
+    local *PAGI::HTTPConnection::new = sub { die 'unnecessary query work' };
+    for my $value ('put', '', 'GET', '0') {
+        my $scope = {type => 'http', method => 'POST', headers => [[$header, $value]],
+            query_string => '_method=DELETE'};
+        my $changed = $value eq 'put';
+        is routed_scope($mw, $scope, $changed)->{method}, $changed ? 'PUT' : 'POST';
+    }
+    routed_scope($mw, {type => 'http', method => 'POST'}, 0);
+    routed_scope(PAGI::Middleware::MethodOverride->new(%config, check_param => 0), $custom, 1);
+    routed_scope(PAGI::Middleware::MethodOverride->new(%config, check_param => 0, check_header => 0),
+        $custom, 0);
+};
 
 for my $key (qw(check_form body_buffer)) {
     like dies { PAGI::Middleware::MethodOverride->new($key => 0) }, qr/$key.*never reads the body/,
