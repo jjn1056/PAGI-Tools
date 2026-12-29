@@ -17,18 +17,16 @@ async sub call {
     my $checks = $self->checks;
     my %results;
     my $healthy = 1;
+    my $first_error;
     for my $name (sort keys %$checks) {
-        my $passed = eval { await Future->wrap(scalar $checks->{$name}->()) };
-        my $error = $@;
-        my $result = $results{$name} = { status => $passed ? 'ok' : 'error' };
-        unless ($passed) {
-            $healthy = 0;
-            if (ref $error || length $error) {
-                my $message = "$error";
-                $message =~ s/\s+\z//;
-                $result->{message} = $message;
-            }
-        }
+        my $passed;
+        my $completed = eval {
+            $passed = await Future->wrap(scalar $checks->{$name}->());
+            1;
+        };
+        $first_error //= $@ unless $completed;
+        $results{$name} = { status => $passed ? 'ok' : 'error' };
+        $healthy = 0 unless $passed;
     }
 
     my $now = time;
@@ -44,6 +42,9 @@ async sub call {
         headers => [['cache-control', 'no-cache']],
         content => $report,
     )->call($scope, $receive, $send);
+
+    die $first_error if defined $first_error;
+    return;
 }
 
 1;
@@ -80,13 +81,17 @@ Each check takes no arguments and returns a true or false value, or a
 Future yielding one. The app runs the checks in name order and waits
 for each before starting the next. A false value, an exception or a
 failed Future makes the response a 503. Subsequent checks still run.
-Exception and failure messages appear in the JSON response, so use
-messages appropriate for whoever can reach the endpoint.
+The report contains no exception messages.
+
+A false return simply marks a check as unhealthy. If a check throws or
+its Future fails, Healthcheck rethrows the first exception in check
+order after sending the complete report so the server can log it.
+Later failures still appear in the report by name and status.
 
 The report includes C<status> (C<ok> or C<error>), a Unix C<timestamp>
 and C<uptime> in seconds since the module was loaded. C<version> appears
 when supplied. When you supply checks, C<checks> maps each name to its
-C<status> and, on an exception or failed Future, its C<message>.
+own C<status>.
 
 =head1 SEE ALSO
 

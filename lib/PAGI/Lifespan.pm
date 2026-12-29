@@ -4,6 +4,7 @@ use v5.24;
 use warnings;
 use Future ();
 use Future::AsyncAwait;
+use PAGI::Exception::_Diagnostic ();
 use PAGI::Utils ();
 
 sub wrap {
@@ -26,7 +27,9 @@ async sub _run_hook {
         $work->get;
         1;
     };
-    return $ok ? undef : "$@";
+    return undef if $ok;
+    my $error = $@;
+    return PAGI::Exception::_Diagnostic::text($error);
 }
 
 async sub _run_cleanup {
@@ -152,7 +155,10 @@ An exception, a failed Future or an independently cancelled callback
 Future fails the phase. The wrapper still attempts every remaining
 cleanup before sending one result to the server. The failure message
 lists the hook error first, followed by each C<cleanup failed: > message
-in the order the errors occurred.
+in the order the errors occurred. If an exception cannot be converted
+to a string, its entry reads C<[unprintable ClassName]>. A failed startup
+still sends C<lifespan.startup.failed>, so a server in auto mode knows
+to stop.
 
 Both callbacks receive the same mutable C<$state> hash when the server
 supports lifespan state. Put a shared resource there during startup. The

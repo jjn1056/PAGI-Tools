@@ -8,6 +8,7 @@ use Time::HiRes ();
 use PAGI::Lifespan;
 use PAGI::Test::Client;
 use Test::Lib;
+use PAGITest::BrokenException ();
 use PAGITest::LowercaseHeaders;
 
 # Net against a regression that hangs the suite. Neither the old nor the fixed
@@ -353,6 +354,37 @@ subtest 'auto: lifespan.startup.failed still stops startup' => sub {
     ok !$client->{started}, 'the client is not started';
 };
 
+subtest 'empty and zero messages still signal a failed phase' => sub {
+    for my $phase ('startup', 'shutdown') {
+        for my $message ('', '0') {
+            my $app = async sub {
+                my ($scope, $receive, $send) = @_;
+                await $receive->();
+                if ($phase eq 'shutdown') {
+                    await $send->({type => 'lifespan.startup.complete'});
+                    await $receive->();
+                }
+                await $send->({type => "lifespan.$phase.failed", message => $message});
+            };
+            for my $mode ('auto', 1) {
+                my $client = PAGI::Test::Client->new(app => $app, lifespan => $mode);
+                my $err = dies {
+                    with_timeout(5, sub {
+                        $client->start;
+                        $client->stop if $phase eq 'shutdown';
+                    });
+                };
+                my $case = "$phase failed with '$message' in mode $mode";
+                if (length $message) {
+                    like $err, qr/\A0/, $case;
+                } else {
+                    is $err, "lifespan $phase failed\n", $case;
+                }
+            }
+        }
+    }
+};
+
 subtest 'auto: an application that supports lifespan gets all of it' => sub {
     ($startup_called, $shutdown_called) = (0, 0);
     my $client = PAGI::Test::Client->new(app => $lifespan_app, lifespan => 'auto');
@@ -417,6 +449,22 @@ subtest 'auto mode reports a startup failure after cleanup' => sub {
     my $auto = PAGI::Test::Client->new(app => $app, lifespan => 'auto');
     like dies { with_timeout(20, sub { $auto->start }) }, qr/redis offline/;
     is $closes, 1;
+};
+
+subtest 'a broken startup diagnostic stops auto and strict clients' => sub {
+    for my $mode ('auto', 1) {
+        my $closes = 0;
+        my $app = PAGI::Lifespan->wrap($http_only_app, startup => sub {
+            my ($state, $defer) = @_;
+            $defer->(sub { ++$closes });
+            die Local::DatabaseError->new;
+        });
+        my $client = PAGI::Test::Client->new(app => $app, lifespan => $mode);
+        like dies { with_timeout(20, sub { $client->start }) },
+            qr/\[unprintable Local::DatabaseError\]/, "lifespan $mode";
+        is $closes, 1;
+        ok !$client->{started};
+    }
 };
 
 subtest 'stop reports a failed deferred close' => sub {

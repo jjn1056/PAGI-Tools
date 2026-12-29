@@ -1,9 +1,12 @@
 use v5.24;
 use warnings;
 use Test2::V0;
+use Test::Lib;
+use PAGITest::BrokenException ();
 use Future;
 
 use PAGI::Exception::HTTP;
+use PAGI::Exception::RequestBody;
 use PAGI::Headers;
 
 package Local::Cause {
@@ -95,16 +98,61 @@ subtest 'reason phrases, as the string shows them' => sub {
     is "" . PAGI::Exception::HTTP->new(status_code => $_), "$_ $phrase{$_}", "$_" for sort keys %phrase;
 };
 
-package Local::BadCause {
-    use overload '""' => sub { die "cause string died\n" }, fallback => 1;
-    sub new { bless {}, shift }
-}
-
 subtest 'true even when its cause cannot be a string' => sub {
-    my $error = PAGI::Exception::HTTP->new(status_code => 503, cause => Local::BadCause->new);
+    my $error = PAGI::Exception::HTTP->new(status_code => 503, cause => Local::DatabaseError->new);
     ok lives { ok !!$error, 'true' }, 'without asking the cause for its string';
     my $future = Future->fail($error);
     is(($future->failure)[0], exact_ref($error), 'so it can fail a Future');
+};
+
+subtest 'a broken cause keeps its identity' => sub {
+    for my $inner (undef, Local::DatabaseError->new) {
+        my $bad = Local::DatabaseError->new($inner);
+        my $http = PAGI::Exception::HTTP->new(status_code => 503, cause => $bad);
+        local $/ = 'x';
+        local $@ = "outer\n";
+        my $rendered = "$http";
+        my ($saved, $separator) = ($@, $/);
+        is $rendered, '503 Service Unavailable (cause: [unprintable Local::DatabaseError])';
+        is $saved, "outer\n";
+        is $separator, 'x';
+        is $http->cause, exact_ref($bad);
+        is $bad->{calls}, 1;
+        is $inner->{calls}, 0 if defined $inner;
+    }
+
+    my $body = PAGI::Exception::RequestBody->new(
+        status_code => 400, reason => 'invalid_json', cause => Local::DatabaseError->new);
+    is "$body", '400 Bad Request (cause: [unprintable Local::DatabaseError])';
+};
+
+subtest 'only HTTP removes one final LF' => sub {
+    for my $case (
+        [undef, ''], ['', ' (cause: )'], ['0', ' (cause: 0)'],
+        ["\x{2603}\nline\n\n", " (cause: \x{2603}\nline\n)"],
+    ) {
+        my ($cause, $suffix) = @$case;
+        my $http = PAGI::Exception::HTTP->new(status_code => 503, cause => $cause);
+        local $/ = 'x';
+        local $@ = "outer\n";
+        my $rendered = "$http";
+        my ($saved, $separator) = ($@, $/);
+        is $rendered, "503 Service Unavailable$suffix";
+        is $saved, "outer\n";
+        is $separator, 'x';
+    }
+};
+
+subtest 'text preserves the active exception' => sub {
+    for my $input ('', '0', "\x{2603}\nline\n\n", Local::DatabaseError->new) {
+        local $/ = 'x';
+        local $@ = $input;
+        my $text = PAGI::Exception::_Diagnostic::text($@);
+        my ($saved, $separator) = ($@, $/);
+        is $text, ref($input) ? '[unprintable Local::DatabaseError]' : $input;
+        is $saved, ref($input) ? exact_ref($input) : $input;
+        is $separator, 'x';
+    }
 };
 
 done_testing;

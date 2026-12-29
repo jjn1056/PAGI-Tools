@@ -1,6 +1,7 @@
 use strict; use warnings; use Test::More; use Future::AsyncAwait;
 use PAGI::Test::Client;
 use Test::Lib;
+use PAGITest::BrokenException ();
 use PAGITest::LowercaseHeaders;
 
 my ($seen, $completed);
@@ -158,25 +159,56 @@ subtest 'errors after the terminal send preserve completion and exception policy
     }
 };
 
-subtest 'a failing completion callback cannot strand the awaiting application' => sub {
-    my (@events, @warnings);
-    local $SIG{__WARN__} = sub { push @warnings, @_ };
-    my $client = PAGI::Test::Client->new(raise_app_exceptions => 1, app => async sub {
-        my ($scope, $receive, $send) = @_;
-        my $conn = $scope->{'pagi.connection'};
-        $conn->on_complete(sub { die "callback failed\n" });
-        $conn->on_end(sub { push @events, 'end' });
-        await $send->({ type => 'http.response.start', status => 200, headers => [] });
-        await $send->({ type => 'http.response.body', body => 'ok', more => 0 });
-        await $conn->end_future;
-        push @events, 'resumed';
-    });
-    my $response = eval { $client->get('/') };
-    is $@, '', 'callback failure is isolated from application';
-    is $response && $response->status, 200, 'response remains successful';
-    is_deeply \@events, [qw(end resumed)], 'other notifications and application proceed';
-    is scalar @warnings, 1, 'only callback error is warned';
-    like $warnings[0], qr/pagi.connection callback error: callback failed/, 'callback warning preserved';
+for my $case (
+    ['a failing completion callback cannot strand the awaiting application',
+        "callback failed\n", 'callback failed', 0],
+    ['a broken callback cannot strand observers',
+        Local::DatabaseError->new, '[unprintable Local::DatabaseError]', 1],
+) {
+    my ($name, $error, $diagnostic, $early) = @$case;
+    subtest $name => sub {
+        local $PAGI::Test::_Drive::TIMEOUT = 1;
+        my ($end, @events, @warnings);
+        local $SIG{__WARN__} = sub { push @warnings, @_ };
+        my $client = PAGI::Test::Client->new(raise_app_exceptions => 1, app => async sub {
+            my ($scope, $receive, $send) = @_;
+            my $conn = $scope->{'pagi.connection'};
+            $end = $conn->end_future if $early;
+            $conn->on_complete(sub { die $error });
+            $conn->on_complete(sub { push @events, 'next' });
+            $conn->on_end(sub { push @events, 'end' });
+            await $send->({ type => 'http.response.start', status => 200, headers => [] });
+            await $send->({ type => 'http.response.body', body => 'ok', more => 0 });
+            $end //= $conn->end_future;
+            await $end;
+            push @events, 'resumed';
+        });
+        my $response = eval { $client->get('/') };
+        my $caught = $@;
+        is $caught, '', 'callback failure is isolated from application';
+        is_deeply $response && [$response->status, $response->body], [200, 'ok'];
+        is_deeply \@events, [qw(next end resumed)], 'other notifications and application proceed';
+        ok $end->is_done, 'the pending observer settled';
+        is scalar @warnings, 1, 'only callback error is warned';
+        is index($warnings[0], "pagi.connection callback error: $diagnostic"), 0 if @warnings;
+    };
+}
+
+subtest 'late callbacks restore the active exception' => sub {
+    my $conn = PAGI::Test::ConnectionState->new;
+    $conn->_mark_complete;
+    for my $throws (0, 1) {
+        my @warnings;
+        local $SIG{__WARN__} = sub { push @warnings, @_ };
+        my $cb = $throws ? sub { die Local::DatabaseError->new } : sub { return };
+        my $saved = eval {
+            local $@ = "outer\n";
+            $conn->on_complete($cb);
+            return $@;
+        };
+        is $saved, "outer\n";
+        is scalar(@warnings), $throws ? 1 : 0;
+    }
 };
 
 done_testing;

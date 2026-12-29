@@ -9,6 +9,7 @@ use Carp qw(croak);
 use Scalar::Util qw(blessed weaken);
 use Encode ();
 
+use PAGI::Exception::_Diagnostic ();
 use PAGI::Utils::_SendValidation;
 use PAGI::Test::ConnectionState;
 use PAGI::Test::Response;
@@ -245,7 +246,8 @@ sub _request {
     my $error = $response->exception;
     if (defined $error) {
         die $error if $self->{raise_app_exceptions};
-        warn "exception after response completed: $error" if $conn->response_complete;
+        warn "exception after response completed: " . PAGI::Exception::_Diagnostic::text($error)
+            if $conn->response_complete;
     }
     return $self->_finish_response($response);
 }
@@ -613,11 +615,9 @@ sub start {
     # under test, not something this canonical test client should tolerate.
     my $sv = PAGI::Utils::_SendValidation->new(scope_type => 'lifespan');
 
-    # Resolves when the app signals startup: done on lifespan.startup.complete,
-    # failed (with the app's message) on lifespan.startup.failed. $shutdown is
-    # the symmetric counterpart for stop() below, created here (not in stop())
-    # because both phases share this one $send closure over the app's single
-    # long-lived lifespan coroutine.
+    # A completed phase returns no values. A failed phase returns its
+    # message, even '' or '0', which Future::PP would reject in ->fail.
+    # Both phases share the same send callback.
     my $startup  = Future->new;
     my $shutdown = Future->new;
     my $send = async sub {
@@ -632,15 +632,13 @@ sub start {
             $startup->done unless $startup->is_ready;
         }
         elsif ($type eq 'lifespan.startup.failed') {
-            $startup->fail($event->{message} // "lifespan startup failed\n")
-                unless $startup->is_ready;
+            $startup->done($event->{message} // '') unless $startup->is_ready;
         }
         elsif ($type eq 'lifespan.shutdown.complete') {
             $shutdown->done unless $shutdown->is_ready;
         }
         elsif ($type eq 'lifespan.shutdown.failed') {
-            $shutdown->fail($event->{message} // "lifespan shutdown failed\n")
-                unless $shutdown->is_ready;
+            $shutdown->done($event->{message} // '') unless $shutdown->is_ready;
         }
     };
 
@@ -684,11 +682,10 @@ sub stop {
 # Waits for $result_future (the startup or shutdown result Future built in
 # start()) or for the app's lifespan coroutine to unwind, whichever comes
 # first, driving the event loop up to a timeout when the app suspended on
-# real off-loop I/O. A signaled result is returned through ->get, which
-# rethrows a .failed result. An app that unwound without signaling this
-# phase's result declined lifespan if this is startup in auto mode (returns
-# false); otherwise its own exception is rethrown, or the protocol violation
-# reported. Returns true when the phase completed.
+# real off-loop I/O. An explicit failure always stops the phase.
+# An app that unwinds without signaling startup declines lifespan in
+# auto mode (return false). Otherwise rethrow the app's exception or
+# report the protocol violation. Return true on successful completion.
 sub _await_lifespan_phase {
     my ($self, $result_future, $phase_name) = @_;
     my $app_future = $self->{lifespan_future};
@@ -706,8 +703,10 @@ sub _await_lifespan_phase {
     }
 
     if ($result_future->is_ready) {
-        $result_future->get;
-        return 1;
+        my ($error) = $result_future->get;
+        return 1 unless defined $error;
+        die $error if length $error;
+        die "lifespan $phase_name failed\n";
     }
 
     return 0 if $phase_name eq 'startup' && $self->{lifespan} eq 'auto';
@@ -1232,9 +1231,14 @@ L<Test2::V0>'s C<warning>, so the test output stays clean:
     );
     is $res->status, 500;
 
-When true, application exceptions propagate to the test. With either
-setting, a C<pagi.disconnected> failure whose first detail and recorded
-disconnect reason are both C<client_closed> is an ordinary departure.
+If the exception cannot be converted to a string, the warning shows
+C<[unprintable ClassName]>. C<< $response->exception >> still holds the
+original exception. With C<raise_app_exceptions> enabled, the client
+throws that exception without preparing a warning.
+
+With either setting, a C<pagi.disconnected> failure whose first detail
+and recorded disconnect reason are both C<client_closed> is an ordinary
+departure.
 It leaves C<< $response->exception >> undefined.
 
     my $client = PAGI::Test::Client->new(
@@ -1676,8 +1680,9 @@ Waits for the app to signal C<lifespan.startup.complete> before returning. If
 the startup hook awaits real off-loop I/O (via L<Future::IO>), C<start> drives
 the event loop until it completes rather than giving up. If startup B<fails>
 (the app sends C<lifespan.startup.failed>, e.g. because a startup hook died),
-C<start> C<die>s with the failure message instead of returning silently. A
-startup that never signals within a few seconds C<die>s with a timeout error.
+C<start> dies with the failure message, even if it is C<"0">. For a
+missing or empty message, the error is C<lifespan startup failed>.
+A startup that never signals within a few seconds dies with a timeout error.
 An application that declines lifespan fails C<start> with its own exception
 (strict) or runs without lifespan (C<'auto'>); see L</lifespan>.
 
@@ -1696,9 +1701,9 @@ Triggers lifespan.shutdown and waits for the app to signal
 C<lifespan.shutdown.complete> before returning -- symmetric with C<start>'s
 handling of startup in every respect: a shutdown hook awaiting real off-loop
 I/O is driven the same way, a B<failed> shutdown (C<lifespan.shutdown.failed>)
-C<die>s with the failure message instead of returning silently, and a
-shutdown that never signals within a few seconds C<die>s with a timeout
-error.
+dies with the failure message, and a shutdown that never signals within
+a few seconds dies with a timeout error. For a missing or empty failure
+message the error is C<lifespan shutdown failed>.
 
 =head2 state
 

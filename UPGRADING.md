@@ -1,5 +1,60 @@
 # Porting handlers from 0.002002
 
+## When an exception cannot print itself
+
+If you used to catch a failure from an exception's string overload,
+look at the original exception instead. For example, a database error
+can now appear in the log as
+
+    503 Service Unavailable (cause: [unprintable Local::DatabaseError])
+
+The default HTTP body is still `Service Unavailable`. The buffered test
+client warns once and returns the response. Read `$response->exception`
+for the HTTP exception and `$response->exception->cause` for the database
+error. With `raise_app_exceptions` enabled, the client throws the original
+exception without formatting a warning.
+
+The same marker can appear in callback warnings and in the disconnect
+detail when an application failure ends an open WebSocket or SSE scope.
+An exception after a clean close leaves the disconnect detail undefined.
+A failed callback no longer stops the remaining notifications when its
+exception cannot print.
+If work and cleanup fail independently, `with_cleanup` warns about cleanup
+and preserves the work failure.
+
+If a startup hook throws an unprintable exception, `PAGI::Lifespan`
+now sends `lifespan.startup.failed` after cleanup. A server in auto
+mode stops startup. Previously the missing signal could let the worker
+start without the resources it needed.
+
+The test client also honors explicit startup and shutdown failures when
+the message is empty or `"0"`. An empty message gets a phase-specific
+error. With Future::PP, auto mode could previously start the application
+after a failed startup with either message.
+
+Only the conversion to text is protected. The handling of failures in
+your warning handlers and loggers is unchanged.
+
+## Health check reports
+
+[PAGI::App::Healthcheck](lib/PAGI/App/Healthcheck.pm) still runs every
+check and sends HTTP 503 if any fail. Monitors that read
+`checks.<name>.message` should use `checks.<name>.status` instead.
+Each entry now contains only its status, even for an HTTP exception
+with a public message.
+
+    {"db":{"status":"error"},"worker":{"status":"ok"}}
+
+Return false for an expected readiness failure. If a check throws or
+its Future fails, Healthcheck now rethrows the first exception in name
+order after sending the report. The server can log it on every poll.
+The reference server closes the HTTP/1.1 connection after the rethrow.
+
+Code awaiting the application can now see a failed Future after a
+complete 503. The buffered test client warns and stores the exception
+in `$response->exception`. With `raise_app_exceptions` enabled, it throws
+the exception instead.
+
 ## Handling a failed error response
 
 If a renderer, fallback or send fails, [ErrorHandler](lib/PAGI/Middleware/ErrorHandler.pm)

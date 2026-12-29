@@ -10,6 +10,7 @@ use File::Spec ();
 use Future ();
 use Future::AsyncAwait;
 use overload ();
+use PAGI::Exception::_Diagnostic ();
 use Scalar::Util ();
 
 our @EXPORT_OK = qw(app_home elapsed abort_after with_cleanup with_middleware);
@@ -97,7 +98,7 @@ async sub with_cleanup {
         my $cleanup_error = $@;
         die $cleanup_error unless $failed;
         $label //= 'cleanup';
-        warn "$label failed: $cleanup_error";
+        warn "$label failed: " . PAGI::Exception::_Diagnostic::text($cleanup_error);
     }
     die $error unless $ok;
     return @result;
@@ -341,10 +342,12 @@ error, even if the client also left. A C<pagi.disconnected> failure
 counts as a disconnect only when its reason matches this connection.
 
 Successful cleanup preserves any original failure. If cleanup fails
-after success or a disconnect, the cleanup error reaches the caller.
+after success or a matching disconnect, the cleanup error reaches the
+caller unchanged.
 If two independent operations fail, the work error reaches the caller
 and the cleanup error produces a warning. An optional fourth argument
-names the cleanup operation in that warning.
+names the cleanup operation in that warning. If the cleanup exception
+cannot be converted to a string, the warning shows C<[unprintable ClassName]>.
 
 Here C<stop> wakes an idle reader. C<with_cleanup> waits for the work
 to settle even if the connection ends. Cancelling the returned Future
