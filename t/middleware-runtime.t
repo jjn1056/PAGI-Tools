@@ -40,7 +40,9 @@ my $capture = sub { push @events, $_[0]; Future->done };
 }
 
 subtest 'a pending response retains its timing header' => sub {
-    my $mw = PAGI::Middleware::Runtime->new(header => 'X-First');
+    my $mw;
+    is warnings { $mw = PAGI::Middleware::Runtime->new(header => 'X-First') }, [];
+    is $mw->header, 'x-first', 'constructor stores the lowercase name';
     my $gate = Future->new;
     my $timed = $mw->wrap(async sub {
         my ($scope, undef, $send) = @_;
@@ -52,11 +54,12 @@ subtest 'a pending response retains its timing header' => sub {
     my $save = sub { push @starts, shift; Future->done };
     my $running = $timed->({type => 'http', path => '/held'}, undef, $save);
     ok !$running->is_ready;
-    is $mw->header, 'X-First';
-    is $mw->{_header_key}, 'x-first', 'prepared at construction';
-    is $mw->header('X-Next'), 'X-Next';
-    is $mw->header, 'X-Next';
-    is $mw->{_header_key}, 'x-next', 'prepared on write';
+    my $name = 'X-Next';
+    my $result;
+    is warnings { $result = $mw->header($name) }, [];
+    is $name, 'X-Next', 'the caller keeps the original string';
+    is $result, 'x-next', 'setter returns the lowercase name';
+    is $mw->header, 'x-next', 'getter returns the lowercase name';
     $timed->({type => 'http', path => '/'}, undef, $save)->get;
     $gate->done;
     $running->get;
@@ -73,7 +76,7 @@ subtest 'a pending response retains its timing header' => sub {
 
 package Local::CustomRuntime {
     use parent -norequire, 'PAGI::Middleware::Runtime';
-    use Class::Tiny { header => 'X-Elapsed' };
+    use Class::Tiny { header => 'x-elapsed' };
 }
 my $elapsed = PAGI::Test::Client->new(app => Local::CustomRuntime->new(app => $app),
     lowercase_headers => 1);
@@ -86,7 +89,7 @@ package Local::Timing {
 subtest 'overridden header is read for each request' => sub {
     my $mw = Local::Timing->new(app => $app);
     my $client = PAGI::Test::Client->new(app => $mw, lowercase_headers => 1);
-    for my $name ('X-One', 'X-Two') {
+    for my $name ('x-one', 'x-two') {
         $mw->{current} = $name;
         ok defined $client->get('/')->header($name);
     }

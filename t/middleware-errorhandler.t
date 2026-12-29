@@ -265,25 +265,24 @@ subtest 'lifespan passes straight through' => sub {
     like dies { $declining->start }, qr/no lifespan here/, "a lifespan app's own error goes on as it is";
 };
 
-subtest 'an answer that dies: one error naming both' => sub {
-    my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub { die "bad answer\n" });
-    my $failed = get(throws(http_error(status_code => 404)), $handler);
-    like $failed->exception, qr/bad answer .*while answering: 404 Not Found/;
-
-    my $res = PAGI::Test::Client->new(app => Local::BadAnswer->new->wrap(throws(http_error(status_code => 404))))->get('/');
+subtest 'a renderer or response_for failure reaches the caller unchanged' => sub {
+    my $error = http_error(status_code => 404);
+    my $failure = bless {}, 'Local::TemplateError';
+    my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub { die $failure });
+    my $res = get(throws($error), $handler);
     is $res->status, 500, "the client's 500";
-    is $res->exception, "the error handler's answer failed: bad answer (while answering: 404 Not Found)\n",
-        'the failure, then the error it was answering';
+    is $res->exception, exact_ref($failure), 'the renderer exception itself';
 
-    $res = PAGI::Test::Client->new(app => Local::NotAResponse->new->wrap(throws(http_error(status_code => 404))))->get('/');
-    like $res->exception, qr/\Athe error handler's answer failed: .+ \(while answering: 404 Not Found\)\n\z/s,
-        'an answer that is not a response fails the same way';
+    $res = get(throws($error), Local::BadAnswer->new);
+    is $res->exception, "bad answer\n", 'the string thrown by response_for';
+};
 
-    $res = PAGI::Test::Client->new(app => Local::AnswersWithAnApp->new->wrap(throws(http_error(status_code => 404))))
-        ->get('/');
-    is $res->status, 500, 'an answer with no status: nothing of it is sent';
-    like $res->exception, qr/\Athe error handler's answer failed: .+ \(while answering: 404 Not Found\)\n\z/s,
-        'and it fails the same way, the error it was answering named';
+subtest 'an invalid answer fails before anything is sent' => sub {
+    for my $handler (Local::NotAResponse->new, Local::AnswersWithAnApp->new) {
+        my $res = get(throws(http_error(status_code => 404)), $handler);
+        is $res->status, 500, 'the client can still send its 500';
+        ok defined $res->exception, 'the caller sees the error';
+    }
 };
 
 subtest 'an app that dies before returning a Future' => sub {

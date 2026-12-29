@@ -6,8 +6,11 @@ use parent 'PAGI::Middleware';
 use constant _DEFAULT_HEADER => 'x-request-id';
 
 sub header {
-    return _set_header($_[0], @_ == 2 ? $_[1] : _DEFAULT_HEADER) if @_ > 1;
-    return exists $_[0]{header} ? $_[0]{header} : _DEFAULT_HEADER;
+    my ($self, $name) = @_;
+    return $self->{header} if @_ == 1 && exists $self->{header};
+    return $self->{header} = _DEFAULT_HEADER unless @_ == 2;
+    $name =~ tr/A-Z/a-z/ if defined $name;
+    return $self->{header} = $name;
 }
 
 use Class::Tiny {
@@ -19,17 +22,9 @@ use Crypt::URandom ();
 use Future::AsyncAwait;
 use PAGI::Headers ();
 
-sub _set_header {
-    my ($self, $name) = @_;
-    # An overridden getter can choose a different field for every request.
-    $self->{_header_key} = defined $name && !ref $name && $self->can('header') == \&header
-        ? $name =~ tr/A-Z/a-z/r : undef;
-    return $self->{header} = $name;
-}
-
 sub BUILD {
-    my ($self) = @_;
-    _set_header($self, $self->header) if $self->can('header') == \&header;
+    my ($self, $args) = @_;
+    header($self, $args->{header}) if exists $args->{header};
 }
 
 my $counter = 0;
@@ -43,7 +38,7 @@ async sub call {
     my ($self, $scope, $receive, $send) = @_;
     return await $self->app->($scope, $receive, $send) unless $scope->{type} eq 'http';
 
-    my $name = $self->{_header_key} // ($self->header =~ tr/A-Z/a-z/r);
+    my $name = $self->header;
     my $id = $self->trust_incoming
         ? PAGI::Headers->_get_single_from($scope->{headers}, $name) : undef;
     $id //= $self->generator->($scope);
@@ -89,7 +84,13 @@ ID once if the client expects a single field. Other scope types pass through.
 =head2 header
 
 Names the field to read and send. The default is C<x-request-id>.
-The outgoing field name is lowercase.
+The constructor and C<header> setter store the name in lowercase.
+For example, C<< $mw->header('X-Trace-ID') >> and a subsequent
+C<< $mw->header >> both return C<x-trace-id>. The ID itself keeps
+its original bytes.
+
+If you override C<header>, return a lowercase field name. C<call> uses
+that name as supplied.
 
 =head2 trust_incoming
 

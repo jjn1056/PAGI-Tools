@@ -17,10 +17,6 @@ use PAGI::HTTPConnection ();
 
 sub BUILD {
     my ($self, $args) = @_;
-    Carp::croak("MethodOverride 'check_form' was removed: it never reads the body; put the method in the form's action URL (?_method=DELETE)")
-        if exists $args->{check_form};
-    Carp::croak("MethodOverride 'body_buffer' was removed: it never reads the body")
-        if exists $args->{body_buffer};
     my %known = map { $_ => 1 } Class::Tiny->get_all_attributes_for(ref $self);
     for my $name (sort keys %$args) {
         Carp::croak("MethodOverride has unknown option '$name'") unless $known{$name};

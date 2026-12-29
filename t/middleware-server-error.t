@@ -63,6 +63,21 @@ subtest 'losing the 500 body preserves the original failure' => sub {
     is [map { $_->{type} } @sent], [qw(http.response.start http.response.body)];
 };
 
+subtest 'a failed send keeps its category and details for both 4xx and 5xx' => sub {
+    for my $status (404, 503) {
+        my $scope = scope();
+        my $body_sent = Future->new;
+        my @sent;
+        my $error = PAGI::Exception::HTTP->new(status_code => $status);
+        my $app = PAGI::Middleware::ServerError->new->wrap(sub { die $error });
+        my $work = $app->($scope, undef, recorder($scope, \@sent, $body_sent));
+        is $sent[0]{status}, $status;
+        ok !$work->is_ready;
+        $body_sent->fail("write failed\n", 'output', 'disk full');
+        is [$work->failure], ["write failed\n", 'output', 'disk full'];
+    }
+};
+
 subtest 'a renderer or an HTTP exception takes precedence over fallback' => sub {
     my $calls = 0;
     my $handler = PAGI::Middleware::ServerError->new(
@@ -142,7 +157,7 @@ subtest 'a mistaken 4xx fallback cannot swallow a crash' => sub {
     is scalar $work->failure, "bug\n";
 };
 
-subtest 'a broken callback leaves both errors visible without retrying' => sub {
+subtest 'a callback failure propagates unchanged without retrying' => sub {
     for my $which (qw(renderer fallback)) {
         my @calls;
         my $app = PAGI::Middleware::ServerError->new(
@@ -150,7 +165,7 @@ subtest 'a broken callback leaves both errors visible without retrying' => sub {
             fallback => sub { push @calls, 'fallback'; die "template\n" },
         )->wrap(sub { die "original\n" });
         my $work = $app->(scope(), undef, sub { die 'unexpected send' });
-        like scalar($work->failure), qr/template.*original/;
+        is scalar($work->failure), "template\n";
         is \@calls, $which eq 'renderer' ? ['renderer'] : [qw(renderer fallback)];
     }
 };
@@ -196,7 +211,7 @@ subtest 'the emergency response bypasses a failing session or template' => sub {
         my $work = $app->($scope, undef, recorder($scope, \@sent));
         if ($case eq 'outside') {
             is [$saves, scalar @sent], [2, 0], 'both replies tried the broken save';
-            like scalar $work->failure, qr/save failed/;
+            is scalar($work->failure), "save failed\n";
             next;
         }
         is [map { $_->{type} } @sent], [qw(http.response.start http.response.body)], $case;
@@ -206,8 +221,7 @@ subtest 'the emergency response bypasses a failing session or template' => sub {
             ok $work->is_done;
         } else {
             is [$sent[0]{status}, $sent[1]{body}], [500, 'Internal Server Error'];
-            like scalar $work->failure, qr/$case failed/;
-            like scalar $work->failure, qr/404/ if $case eq 'template';
+            is scalar($work->failure), "$case failed\n";
         }
     }
 };

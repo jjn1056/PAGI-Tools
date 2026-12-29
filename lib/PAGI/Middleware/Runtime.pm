@@ -6,31 +6,26 @@ use parent 'PAGI::Middleware';
 use constant _DEFAULT_HEADER => 'x-runtime';
 
 sub header {
-    return _set_header($_[0], @_ == 2 ? $_[1] : _DEFAULT_HEADER) if @_ > 1;
-    return exists $_[0]{header} ? $_[0]{header} : _DEFAULT_HEADER;
+    my ($self, $name) = @_;
+    return $self->{header} if @_ == 1 && exists $self->{header};
+    return $self->{header} = _DEFAULT_HEADER unless @_ == 2;
+    $name =~ tr/A-Z/a-z/ if defined $name;
+    return $self->{header} = $name;
 }
 
 use Class::Tiny { header => _DEFAULT_HEADER, precision => 6 };
 use Time::HiRes ();
 
-sub _set_header {
-    my ($self, $name) = @_;
-    # An overridden getter can choose a different field for every request.
-    $self->{_header_key} = defined $name && !ref $name && $self->can('header') == \&header
-        ? $name =~ tr/A-Z/a-z/r : undef;
-    return $self->{header} = $name;
-}
-
 sub BUILD {
-    my ($self) = @_;
-    _set_header($self, $self->header) if $self->can('header') == \&header;
+    my ($self, $args) = @_;
+    header($self, $args->{header}) if exists $args->{header};
 }
 
 sub call {
     my ($self, $scope, $receive, $send) = @_;
     return $self->app->($scope, $receive, $send) unless $scope->{type} eq 'http';
 
-    my $name = $self->{_header_key} // ($self->header =~ tr/A-Z/a-z/r);
+    my $name = $self->header;
     my $started = Time::HiRes::clock_gettime(Time::HiRes::CLOCK_MONOTONIC());
     return $self->app->($scope, $receive, sub {
         my ($event) = @_;
@@ -77,9 +72,12 @@ its value takes precedence and the middleware issues a warning.
 
 =head1 CONSTRUCTOR ARGUMENTS
 
-C<header> names the timing header, default C<x-runtime>. The middleware
-writes the name in lowercase. C<precision> gives the number of decimal
-places in seconds, default 6.
+C<header> names the timing header, default C<x-runtime>. The constructor
+and C<header> setter store the name in lowercase. Both reading and
+setting C<header> return the lowercase name. If you override C<header>,
+return a lowercase field name. C<call> uses that name as supplied.
+
+C<precision> gives the number of decimal places in seconds, default 6.
 
     my $timed = PAGI::Middleware::Runtime->new(
         app => $app, header => 'server-runtime', precision => 3,

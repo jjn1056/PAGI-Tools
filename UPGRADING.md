@@ -1,5 +1,29 @@
 # Porting handlers from 0.002002
 
+## Handling a failed error response
+
+If a renderer, fallback or send fails, [ErrorHandler](lib/PAGI/Middleware/ErrorHandler.pm)
+and [ServerError](lib/PAGI/Middleware/ServerError.pm) now pass that failure
+to the caller directly. Code that matched the combined diagnostic should
+inspect the exception itself. A renderer that needs the original application
+error in its logs can record it before building the response.
+
+A successful 5xx response or a disconnect while sending it still leaves
+the caller with the original application error.
+
+## Reading a configured header name
+
+[RequestId](lib/PAGI/Middleware/RequestId.pm) and
+[Runtime](lib/PAGI/Middleware/Runtime.pm) accept mixed-case field names.
+Compare the result of `header` with the lowercase spelling. For example,
+after `new(header => 'X-Trace-ID')`, both `$mw->header` and
+`$mw->header('X-Trace-ID')` return `x-trace-id`. Response field names
+were already lowercase. Request ID values keep their original bytes.
+
+If a subclass overrides `header`, return a lowercase name from that
+method. Both middleware use the returned name directly. For example,
+change a subclass default of `'X-Elapsed'` to `'x-elapsed'`.
+
 ## Sharing a stash with middleware
 
 In 0.002002, `PAGI::Stash->new($req)` created the hash on first use.

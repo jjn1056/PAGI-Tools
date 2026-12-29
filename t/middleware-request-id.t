@@ -32,7 +32,7 @@ my $mw = PAGI::Middleware::RequestId->new(
     generator => sub { push @generated_for, $_[0]; return 'local' },
 );
 $client = PAGI::Test::Client->new(app => $mw, lowercase_headers => 1);
-for my $value ('upstream', '0', '', "\x85\xA0\xC3\xA0\xC9") {
+for my $value ('UpStream', '0', '', "\x85\xA0\xC3\xA0\xC9") {
     my $res = $client->get('/', headers => [['X-Correlation-Id', $value]]);
     is $res->content, $value, 'one incoming value preserved byte for byte';
     is $res->header_all('x-correlation-id'), [$value], 'custom header on response';
@@ -49,8 +49,10 @@ is $generated_for[0]{path}, '/orders', 'generator received original request';
 ok !exists $generated_for[0]{'pagi.request_id'}, 'original scope retains its own fields';
 
 subtest 'a new header name takes effect on the next request' => sub {
-    my $mw = PAGI::Middleware::RequestId->new(header => 'X-First', trust_incoming => 1,
-        generator => sub { die 'expected a trusted ID' });
+    my $mw;
+    is warnings { $mw = PAGI::Middleware::RequestId->new(header => 'X-First', trust_incoming => 1,
+        generator => sub { die 'expected a trusted ID' }) }, [];
+    is $mw->header, 'x-first', 'constructor stores the lowercase name';
     my $gate = Future->new;
     my $wrapped = $mw->wrap(async sub {
         my ($scope, undef, $send) = @_;
@@ -61,11 +63,12 @@ subtest 'a new header name takes effect on the next request' => sub {
     my ($first, $second);
     my $running = $wrapped->({%$scope, path => '/held'}, undef, sub { $first = shift; Future->done });
     ok !$running->is_ready;
-    is $mw->header, 'X-First';
-    is $mw->{_header_key}, 'x-first', 'prepared at construction';
-    is $mw->header('X-Next'), 'X-Next';
-    is $mw->header, 'X-Next';
-    is $mw->{_header_key}, 'x-next', 'prepared on write';
+    my $name = 'X-Next';
+    my $result;
+    is warnings { $result = $mw->header($name) }, [];
+    is $name, 'X-Next', 'the caller keeps the original string';
+    is $result, 'x-next', 'setter returns the lowercase name';
+    is $mw->header, 'x-next', 'getter returns the lowercase name';
     $wrapped->({%$scope, path => '/'}, undef, sub { $second = shift; Future->done })->get;
     $gate->done;
     $running->get;
@@ -78,7 +81,7 @@ subtest 'a new header name takes effect on the next request' => sub {
 
 package Local::CustomId {
     use parent -norequire, 'PAGI::Middleware::RequestId';
-    use Class::Tiny { header => 'X-Custom' };
+    use Class::Tiny { header => 'x-custom' };
 }
 my $custom = Local::CustomId->new(app => $app, trust_incoming => 1);
 my $reply = PAGI::Test::Client->new(app => $custom, lowercase_headers => 1)

@@ -75,11 +75,8 @@ subtest 'only query fallback needs a connection' => sub {
         $custom, 0);
 };
 
-for my $key (qw(check_form body_buffer)) {
-    like dies { PAGI::Middleware::MethodOverride->new($key => 0) }, qr/$key.*never reads the body/,
-        "explains removed option $key";
-}
-like dies { PAGI::Middleware::MethodOverride->new(bogus => 1) }, qr/unknown option 'bogus'/, 'unknown option';
+like dies { PAGI::Middleware::MethodOverride->new(check_headers => 0) },
+    qr/unknown option 'check_headers'/, 'a typo cannot silently leave header overrides enabled';
 
 package Local::Override {
     use parent -norequire, 'PAGI::Middleware::MethodOverride';

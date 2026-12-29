@@ -27,24 +27,14 @@ async sub call {
     die $error if $connection->response_started || defined $connection->disconnect_reason
         || _disconnected($error);
 
-    # The answer's status is read before it's sent, inside the eval, so an
-    # answer that isn't a Response fails as C6 says, before sending anything.
-    my ($response, $server_error);
-    my $answered = eval {
-        $response = $self->response_for($error, $scope);
-        if ($response) {
-            $server_error = $response->status >= 500;
-            await $response->call($scope, $receive, $send);
-        }
-        1;
-    };
-    unless ($answered) {
+    my $response = $self->response_for($error, $scope) or die $error;
+    my $server_error = $response->status >= 500;
+    my $sent = eval { await $response->call($scope, $receive, $send); 1 };
+    unless ($sent) {
         my $failure = $@;
-        # A lost reply must not hide an independent server error.
-        die $server_error ? $error : $failure if _disconnected($failure);
-        die _answer_failed($failure, $error);
+        # A disconnect while sending a 5xx must not hide the application error.
+        die $failure unless $server_error && _disconnected($failure);
     }
-    die $error unless $response;
     die $error if $server_error;
     return;
 }
@@ -69,14 +59,6 @@ sub response_for {
         content => $error->client_message // PAGI::Exception::HTTP::_reason_phrase($status),
         headers => $error->headers,
     );
-}
-
-# Perl has no exception chaining, so one error carries both: the answer's
-# failure, then the error it was answering.
-sub _answer_failed {
-    my ($failure, $error) = @_;
-    s/\n\z// for my ($was, $now) = ("$error", "$failure");
-    return "the error handler's answer failed: $now (while answering: $was)\n";
 }
 
 1;
@@ -219,11 +201,14 @@ L<HTTP::Throwable> is the same, with its own method names.
 
 =head1 WHEN THE ANSWER FAILS
 
-If C<response_for>, or sending its answer, dies, the error it was answering
-would be lost: Perl has no exception chaining. So ErrorHandler throws one
-error naming both, for the server to report:
+If C<response_for> dies or sending the response fails, the caller gets
+that failure unchanged. For example, if a 404 template dies, an outer
+handler sees the template exception. A renderer that needs to record
+the original error can log it before rendering.
 
-    the error handler's answer failed: <the failure> (while answering: <the error>)
+If the client disconnects while receiving a 5xx response, the original
+application error still goes to the server. For a response below 500,
+the caller gets the disconnect with its category and details.
 
 =head1 WHERE TO WRAP IT
 

@@ -87,8 +87,8 @@ A bare C<return>, C<undef> or a response outside that range selects
 the default plain-text 500. Use C<renderer> to translate a known
 exception into a 4xx.
 
-If either callback dies, this handler reports both errors to its
-caller without trying another callback. Keep the fallback independent
+If either callback dies, its exception passes through unchanged.
+The handler tries no further callbacks. Keep the fallback independent
 of services that might have failed.
 
 =head1 COOKBOOK
