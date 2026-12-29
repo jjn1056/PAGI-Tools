@@ -99,6 +99,34 @@ subtest 'a thrown HTTP error is answered as plain text, and ends there' => sub {
     is [$res->header('www-authenticate'), $res->header('retry-after')], ['Bearer', '30'], 'its headers are sent';
 };
 
+package Local::RateLimit {
+    sub status_code    { 429 }
+    sub client_message { 'Try again later.' }
+    sub headers        { [['retry-after', '30']] }
+}
+
+package Local::RateLimitHandler {
+    use parent -norequire, 'PAGI::Middleware::ErrorHandler';
+
+    sub _is_http_exception {
+        my ($self, $error) = @_;
+        return 1 if Scalar::Util::blessed($error) && $error->isa('Local::RateLimit');
+        return $self->SUPER::_is_http_exception($error);
+    }
+}
+
+subtest 'a subclass can recognize another exception for the default plain text answer' => sub {
+    my $error = bless {}, 'Local::RateLimit';
+    is get(throws($error))->exception, exact_ref($error), 'the default handler lets it through';
+
+    my $handler = Local::RateLimitHandler->new;
+    my $res = get(throws($error), $handler);
+    is [$res->status, $res->content, $res->header('retry-after'), $res->exception],
+        [429, 'Try again later.', '30', undef];
+    is get(throws(http_error(status_code => 404)), $handler)->content, 'Not Found',
+        'the parent still recognizes PAGI HTTP exceptions';
+};
+
 subtest 'a renderer can answer an application exception' => sub {
     my $gone = Local::Gone->new;
     my ($inner_scope, $context, @seen);

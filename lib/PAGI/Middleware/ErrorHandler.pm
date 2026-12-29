@@ -45,6 +45,11 @@ sub _disconnected {
         && ($error->category // '') eq 'pagi.disconnected';
 }
 
+sub _is_http_exception {
+    my ($self, $error) = @_;
+    return Scalar::Util::blessed($error) && $error->isa('PAGI::Exception::HTTP');
+}
+
 # Give the renderer first choice, then answer HTTP errors in plain text.
 sub response_for {
     my ($self, $error, $scope) = @_;
@@ -52,7 +57,7 @@ sub response_for {
         my $response = $renderer->($error, $scope);
         return $response if defined $response;
     }
-    return unless Scalar::Util::blessed($error) && $error->isa('PAGI::Exception::HTTP');
+    return unless $self->_is_http_exception($error);
     my $status = $error->status_code;
     return PAGI::Response::Text->new(
         status  => $status,
@@ -190,9 +195,14 @@ for a plain C<die> doesn't keep the error from the server.
 
 =head2 Other HTTP exception classes
 
-Only L<PAGI::Exception::HTTP> is answered by default. An exception class
-written for Plack, such as L<HTTP::Exception>, is an error nobody answers
-until your C<response_for> says how:
+Only L<PAGI::Exception::HTTP> is answered by default. A subclass can
+override the private method C<_is_http_exception($error)> to use the same
+plain-text answer for another exception class. The exception must supply
+C<status_code>, C<client_message> and C<headers>. The message and headers
+go to the client.
+
+For classes with different accessors, such as L<HTTP::Exception>, build
+the response in C<response_for>.
 
     return PAGI::Response::Text->new(status => $error->code, content => $error->status_message)
         if blessed $error && $error->isa('HTTP::Exception::Base');
