@@ -1,5 +1,59 @@
 # Porting handlers from 0.002002
 
+## When an exception cannot print itself
+
+If you used to catch a failure from an exception's string overload,
+look at the original exception instead. For example, a database error
+can now appear in the log as
+
+    503 Service Unavailable (cause: [unprintable Local::DatabaseError])
+
+The default HTTP body is still `Service Unavailable`. The buffered test
+client warns once and returns the response. Read `$response->exception`
+for the HTTP exception and `$response->exception->cause` for the database
+error. With `raise_app_exceptions` enabled, the client throws the original
+exception without formatting a warning.
+
+The same marker can appear in callback warnings and in the disconnect
+detail when an application failure ends an open WebSocket or SSE scope.
+An exception after a clean close leaves the disconnect detail undefined.
+A failed callback no longer stops the remaining notifications when its
+exception cannot print.
+If work and cleanup fail independently, `with_cleanup` warns about cleanup
+and preserves the work failure.
+
+If a startup hook throws an unprintable exception, `PAGI::Lifespan`
+now sends `lifespan.startup.failed` after cleanup. A server in auto
+mode stops startup. Previously the missing signal could let the worker
+start without the resources it needed.
+
+The test client also honors explicit startup and shutdown failures when
+the message is empty or `"0"`. An empty message gets a phase-specific
+error. With Future::PP, auto mode could previously start the application
+after a failed startup with either message.
+
+Only the conversion to text is protected. The handling of failures in
+your warning handlers and loggers is unchanged.
+
+### Health check reports
+
+[PAGI::App::Healthcheck](lib/PAGI/App/Healthcheck.pm) returns HTTP 503
+if any check fails. Use each check's `status` to tell which ones failed.
+If an exception cannot be converted to text, that check has no `message`
+and the remaining checks still run. For example, the `checks` member
+can contain
+
+    {"db":{"status":"error"},"worker":{"status":"ok"}}
+
+For an HTTP exception, the check keeps its own status code and public
+message or reason phrase. The report no longer includes the private cause.
+
+    {"db":{"status":"error","message":"503 Offline"},"worker":{"status":"ok"}}
+
+If the database check reports `401 Sign in`, the overall response is still
+503. Record private details in your application logs. Ordinary exception
+messages remain visible to anyone who can reach the endpoint.
+
 ## Handling a failed error response
 
 If a renderer, fallback or send fails, [ErrorHandler](lib/PAGI/Middleware/ErrorHandler.pm)

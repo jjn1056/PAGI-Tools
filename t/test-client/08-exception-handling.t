@@ -5,8 +5,11 @@ use Test2::V0;
 use Future;
 use Future::AsyncAwait;
 
+use PAGI::Exception::HTTP;
+use PAGI::Middleware::ErrorHandler;
 use PAGI::Test::Client;
 use Test::Lib;
+use PAGITest::BrokenException ();
 use PAGITest::LowercaseHeaders;
 
 # App that throws an exception
@@ -264,6 +267,69 @@ subtest 'app with only response.start (no body) still works' => sub {
     my $res = $client->get('/');
 
     is $res->status, 204, 'status is 204';
+};
+
+sub fails_after_ok {
+    my ($error) = @_;
+    return async sub {
+        my ($scope, $receive, $send) = @_;
+        await $send->({type => 'http.response.start', status => 200, headers => []});
+        await $send->({type => 'http.response.body', body => 'ok', more => 0});
+        die $error;
+    };
+}
+
+subtest 'a completed reply survives a broken diagnostic' => sub {
+    my $marker = '[unprintable Local::DatabaseError]';
+    for my $case (
+        [503, 'Service Unavailable', "503 Service Unavailable (cause: $marker)"],
+        [200, 'ok', $marker],
+    ) {
+        my ($status, $body, $diagnostic) = @$case;
+        for my $raise (0, 1) {
+            my $bad = Local::DatabaseError->new;
+            my $thrown = $status == 503
+                ? PAGI::Exception::HTTP->new(status_code => 503, cause => $bad) : $bad;
+            my $app = $status == 503
+                ? PAGI::Middleware::ErrorHandler->new->wrap(async sub { die $thrown })
+                : fails_after_ok($thrown);
+            my %opts = $raise ? (raise_app_exceptions => 1) : ();
+            my $client = PAGI::Test::Client->new(app => $app, %opts);
+            my @warnings;
+            local $SIG{__WARN__} = sub { push @warnings, $_[0] };
+            my $res = eval { $client->get('/') };
+            my $caught = $@;
+            if ($raise) {
+                is $caught, exact_ref($thrown), "rethrow the original error after $status";
+                is \@warnings, [];
+                is $bad->{calls}, 0;
+            } else {
+                is $caught, '', "return the completed $status" or next;
+                is [$res->status, $res->body], [$status, $body];
+                is $res->exception, exact_ref($thrown);
+                is scalar(@warnings), 1;
+                is index($warnings[0], "exception after response completed: $diagnostic"), 0;
+                is $bad->{calls}, 1;
+            }
+        }
+    }
+};
+
+subtest 'a warning handler can still fail' => sub {
+    my $client = PAGI::Test::Client->new(app => fails_after_ok(Local::DatabaseError->new));
+    my $handler_error = bless {}, 'Local::WarningError';
+    local $SIG{__WARN__} = sub { die $handler_error };
+    is dies { $client->get('/') }, exact_ref($handler_error);
+};
+
+subtest 'a throw before start needs no warning' => sub {
+    my $bad = Local::DatabaseError->new;
+    my $client = PAGI::Test::Client->new(app => async sub { die $bad });
+    my $res;
+    is warnings { $res = $client->get('/') }, [];
+    is $res->status, 500;
+    is $res->exception, exact_ref($bad);
+    is $bad->{calls}, 0;
 };
 
 done_testing;

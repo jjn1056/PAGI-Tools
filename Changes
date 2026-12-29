@@ -2,6 +2,15 @@
 
 Unreleased
 
+  - PAGI::App::Healthcheck keeps running checks and returns a JSON 503
+    when an exception cannot print itself. It omits that check's message
+    and keeps private HTTP exception causes out of the report.
+
+  - When an exception's string overload dies, diagnostics now show
+    [unprintable ClassName]. The test client keeps completed responses,
+    with_cleanup preserves the work error and a failed lifespan startup
+    still stops the worker in auto mode. See UPGRADING.md.
+
   - PAGI::Middleware::ErrorHandler and PAGI::Middleware::ServerError
     now pass rendering and send failures through unchanged. A disconnect
     while sending a 5xx still preserves the original application error.

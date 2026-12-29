@@ -7,6 +7,7 @@ use Future::IO;
 
 use PAGI::Test::Client;
 use Test::Lib;
+use PAGITest::BrokenException ();
 use PAGITest::LowercaseHeaders;
 
 # PAGI::Test::Client records the disconnect detail PAGI::Server records for
@@ -25,6 +26,56 @@ sub ended {
     eval { $client->$protocol('/'); 1 };
     return $c;
 }
+
+for my $protocol ('websocket', 'sse') {
+    subtest "a broken diagnostic ends the $protocol stream" => sub {
+        local $PAGI::Test::_Drive::TIMEOUT = 1;
+        my $bad = Local::DatabaseError->new;
+        my ($conn, $end);
+        my $client = PAGI::Test::Client->new(app => async sub {
+            my ($scope, $receive, $send) = @_;
+            $conn = $scope->{'pagi.connection'};
+            $end = $conn->end_future;
+            if ($protocol eq 'websocket') {
+                await $receive->();
+                await $send->({type => 'websocket.accept'});
+            } else {
+                await $send->({type => 'sse.start'});
+            }
+            die $bad;
+        });
+
+        my $caught = dies { $client->$protocol('/') };
+        is $caught, exact_ref($bad);
+        is $conn->disconnect_reason, 'server_error';
+        is $conn->disconnect_detail, '[unprintable Local::DatabaseError]';
+        ok $end->is_done;
+        is scalar($end->get), 'server_error' if $end->is_done;
+        is $bad->{calls}, 1;
+    };
+}
+
+subtest 'a throw after sse.close leaves a clean end intact' => sub {
+    local $PAGI::Test::_Drive::TIMEOUT = 1;
+    my $bad = Local::DatabaseError->new;
+    my ($conn, $end);
+    my $client = PAGI::Test::Client->new(app => async sub {
+        my ($scope, $receive, $send) = @_;
+        $conn = $scope->{'pagi.connection'};
+        $end = $conn->end_future;
+        await $send->({type => 'sse.start'});
+        await $send->({type => 'sse.close'});
+        die $bad;
+    });
+
+    my $caught = dies { $client->sse('/') };
+    is $caught, exact_ref($bad);
+    is $conn->disconnect_reason, undef;
+    is $conn->disconnect_detail, undef;
+    ok $end->is_done;
+    is scalar($end->get), undef if $end->is_done;
+    is $bad->{calls}, 0;
+};
 
 subtest 'an SSE app that dies after sse.start' => sub {
     # Connection.pm:7451, via _detail_from_error (:43-51): the first line,

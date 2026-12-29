@@ -6,6 +6,8 @@ use parent 'PAGI::App';
 use Class::Tiny qw(version), { checks => sub { {} } };
 use Future ();
 use Future::AsyncAwait;
+use Scalar::Util ();
+use PAGI::Exception::HTTP ();
 use PAGI::Response::JSON ();
 
 my $started = time;
@@ -24,9 +26,8 @@ async sub call {
         unless ($passed) {
             $healthy = 0;
             if (ref $error || length $error) {
-                my $message = "$error";
-                $message =~ s/\s+\z//;
-                $result->{message} = $message;
+                my $message = _check_message($error);
+                $result->{message} = $message if defined $message;
             }
         }
     }
@@ -44,6 +45,27 @@ async sub call {
         headers => [['cache-control', 'no-cache']],
         content => $report,
     )->call($scope, $receive, $send);
+}
+
+# The report is public. Omit a message we cannot render.
+sub _check_message {
+    my ($error) = @_;
+    local $@;
+    my $message = eval {
+        # A categorized failure may wrap another Future::Exception.
+        my $value = $error;
+        my %seen;
+        while (Scalar::Util::blessed($value) && $value->isa('Future::Exception')) {
+            return undef if $seen{Scalar::Util::refaddr($value)}++;
+            $value = $value->message;
+        }
+        Scalar::Util::blessed($value) && $value->isa('PAGI::Exception::HTTP')
+            ? PAGI::Exception::HTTP::_status_and_message($value)
+            : "$error";
+    };
+    return undef unless defined $message;
+    $message =~ s/\s+\z//;
+    return $message;
 }
 
 1;
@@ -86,7 +108,10 @@ messages appropriate for whoever can reach the endpoint.
 The report includes C<status> (C<ok> or C<error>), a Unix C<timestamp>
 and C<uptime> in seconds since the module was loaded. C<version> appears
 when supplied. When you supply checks, C<checks> maps each name to its
-C<status> and, on an exception or failed Future, its C<message>.
+C<status> and an optional C<message>. If the exception cannot be converted
+to text, the check still fails and the next check runs. For a
+L<PAGI::Exception::HTTP>, the message includes its status and client
+message or reason phrase. The cause stays private.
 
 =head1 SEE ALSO
 

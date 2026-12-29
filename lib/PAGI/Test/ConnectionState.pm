@@ -3,6 +3,7 @@ use strict;
 use warnings;
 use Future;
 use Scalar::Util qw(weaken);
+use PAGI::Exception::_Diagnostic ();
 
 =head1 NAME
 
@@ -74,6 +75,12 @@ Returns the free-text diagnostic for an abnormal end, or C<undef>. The value
 is diagnostic only and is never a branching key. See
 L<PAGI::Spec::Www/"Connection Object Interface">.
 
+When an application failure ends an open WebSocket or SSE scope, the
+detail is C<[unprintable ClassName]> if the exception cannot be converted
+to a string. The client rethrows the original exception. If the scope has
+already ended, the recorded outcome stays unchanged. For example, an
+exception after C<sse.close> leaves C<disconnect_detail> undefined.
+
 =cut
 
 sub disconnect_detail { return $_[0]->{_detail} }
@@ -144,6 +151,10 @@ keep the registration and call C<remove>.
 Removal is synchronous and safe to repeat, even while delivery is queued.
 After the scope ends, a matching callback runs immediately and any
 new registration is inert.
+
+If a callback dies, the client warns and continues with the remaining
+callbacks and Future observers. An exception that cannot be converted to
+a string appears as C<[unprintable ClassName]> in the warning.
 
 =head2 on_complete
 
@@ -303,7 +314,11 @@ sub _deliver_notifications {
 # callback does not prevent the others from running.
 sub _fire {
     my ($cb, @args) = @_;
-    eval { $cb->(@args); 1 } or warn "pagi.connection callback error: $@";
+    local $@;
+    unless (eval { $cb->(@args); 1 }) {
+        my $error = $@;
+        warn "pagi.connection callback error: " . PAGI::Exception::_Diagnostic::text($error);
+    }
     return;
 }
 
@@ -390,7 +405,8 @@ sub abort {
 # Perl's " at FILE line N." tail.
 sub _detail_from_error {
     my ($error) = @_;
-    my ($first) = split /\n/, ($error // '');
+    return undef unless defined $error;
+    my ($first) = split /\n/, PAGI::Exception::_Diagnostic::text($error);
     return undef unless defined $first;
     $first =~ s/ at \S+ line \d+\.?\s*\z//;
     $first =~ s/\s+\z//;

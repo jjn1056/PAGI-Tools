@@ -3,6 +3,7 @@ package PAGI::Exception::HTTP;
 use v5.24;
 use warnings;
 use Carp ();
+use PAGI::Exception::_Diagnostic ();
 use PAGI::Headers ();
 use Class::Tiny;   # new, BUILDARGS and BUILD; the fields are this class's own
 use overload
@@ -42,15 +43,19 @@ sub cause          { $_[0]{cause} }
 # A new copy each time, so changing it changes nothing here.
 sub headers { [ map { [@$_] } @{ $_[0]{headers} } ] }
 
-# What a log shows: the status, the message or the reason phrase, then the
-# cause, without its trailing newline.
-sub _as_string {
+# Healthcheck can report this part without exposing the cause.
+sub _status_and_message {
     my ($self) = @_;
     my $message = $self->{client_message};
     $message = _reason_phrase($self->{status_code}) unless defined $message && length $message;
-    my $string = "$self->{status_code} $message";
+    return "$self->{status_code} $message";
+}
+
+sub _as_string {
+    my ($self) = @_;
+    my $string = _status_and_message($self);
     if (defined $self->{cause}) {
-        (my $cause = "$self->{cause}") =~ s/\n\z//;
+        (my $cause = PAGI::Exception::_Diagnostic::text($self->{cause})) =~ s/\n\z//;
         $string .= " (cause: $cause)";
     }
     return $string;
@@ -106,8 +111,10 @@ PAGI::Exception::HTTP - An HTTP error to throw from deep in an application
     PAGI::Exception::HTTP->throw(status_code => 401, client_message => 'Sign in first.',
         headers => ['WWW-Authenticate' => 'Bearer']);
 
+    # On failure, save the exception before doing any more work.
+    my $cause = $@;
     PAGI::Exception::HTTP->throw(status_code => 503, client_message => 'Notes are resting; try again soon.',
-        cause => $@);
+        cause => $cause);
 
 =head1 INHERITANCE
 
@@ -190,15 +197,22 @@ The cause given, or undef.
 
 =head1 STRINGIFICATION
 
-The error is its string in a log or a C<die> message: the status, the
-message or else the reason phrase, then the cause, without its trailing
-newline:
+The log shows the status and the client message or reason phrase.
+If you supply a cause, its text follows with one final LF removed.
 
     404 Not Found
     409 That name is taken.
     503 Service Unavailable (cause: database: connection refused)
 
-It's always true in boolean context, so it can fail a L<Future>.
+If a cause dies while converting to a string, the log shows the class
+of that cause. The C<cause> accessor still returns the original object.
+
+    503 Service Unavailable (cause: [unprintable Local::DatabaseError])
+
+An HTTP exception is always true in boolean context. Give your own
+exception classes a C<< bool => sub { 1 } >> overload too if they can fail
+a L<Future>. Otherwise a boolean check can invoke the string overload
+before PAGI gets the exception.
 
 =head1 SEE ALSO
 

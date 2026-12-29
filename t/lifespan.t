@@ -1,6 +1,8 @@
 use v5.24;
 use warnings;
 use Test2::V0;
+use Test::Lib;
+use PAGITest::BrokenException ();
 use Future;
 use Scalar::Util qw(refaddr);
 use PAGI::Lifespan;
@@ -162,6 +164,27 @@ subtest 'failed startup waits for acquired resources' => sub {
         is $sent, [{type => 'lifespan.startup.failed', message => $message}];
         ok $run->is_done;
         is \@trace, [qw(open_db open_redis close_db)], 'no shutdown after failed startup';
+    }
+};
+
+subtest 'startup fails once after every deferred close' => sub {
+    my $marker = '[unprintable Local::DatabaseError]';
+    for my $close_fails (0, 1) {
+        my @trace;
+        my $app = PAGI::Lifespan->wrap(sub { die 'unexpected request' }, startup => sub {
+            my ($state, $defer) = @_;
+            $defer->(sub { push @trace, 'db' });
+            $defer->(sub {
+                push @trace, 'cache';
+                die Local::DatabaseError->new if $close_fails;
+            });
+            die Local::DatabaseError->new;
+        });
+        my ($run, $sent) = stages($app, {type => 'lifespan', state => {}}, 'startup');
+        ok $run->is_done;
+        is \@trace, [qw(cache db)];
+        my $message = $close_fails ? "$marker\ncleanup failed: $marker" : $marker;
+        is $sent, [{type => 'lifespan.startup.failed', message => $message}];
     }
 };
 

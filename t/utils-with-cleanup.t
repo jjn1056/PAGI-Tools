@@ -1,6 +1,8 @@
 use v5.24;
 use warnings;
 use Test2::V0;
+use Test::Lib;
+use PAGITest::BrokenException ();
 use Future;
 use PAGI::Test::ConnectionState;
 use PAGI::Utils qw(with_cleanup);
@@ -64,6 +66,33 @@ for my $case (
         is [$call->failure], $expected, 'keep category and all details';
     };
 }
+
+subtest 'unprintable cleanup after a storage failure' => sub {
+    my $conn = PAGI::Test::ConnectionState->new;
+    my $bad = Local::DatabaseError->new;
+    my $cleanup = Future->new;
+    my $call = with_cleanup($conn, sub { Future->fail(@audit) }, sub { $cleanup });
+    my $warnings = warnings { $cleanup->fail($bad) };
+    ok $call->is_failed;
+    is [$call->failure], \@audit, 'work keeps its category and details' if $call->is_failed;
+    is $warnings, [match qr/\Acleanup failed: \[unprintable Local::DatabaseError\]/];
+    is $bad->{calls}, 1;
+};
+
+subtest 'a primary cleanup failure is never formatted' => sub {
+    for my $disconnected (0, 1) {
+        my $conn = PAGI::Test::ConnectionState->new;
+        $conn->_mark_disconnected('client_closed') if $disconnected;
+        my $work = $disconnected ? Future->fail(@lost) : Future->done;
+        my $cleanup = Future->new;
+        my $bad = Local::DatabaseError->new;
+        my $call = with_cleanup($conn, sub { $work }, sub { $cleanup });
+        is warnings { $cleanup->fail($bad) }, [];
+        ok $call->is_failed;
+        is scalar($call->failure), exact_ref($bad) if $call->is_failed;
+        is $bad->{calls}, 0;
+    }
+};
 
 subtest 'immediate failures and synchronous exceptions' => sub {
     my $conn = PAGI::Test::ConnectionState->new;
