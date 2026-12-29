@@ -35,24 +35,25 @@ after a failed startup with either message.
 Only the conversion to text is protected. The handling of failures in
 your warning handlers and loggers is unchanged.
 
-### Health check reports
+## Health check reports
 
-[PAGI::App::Healthcheck](lib/PAGI/App/Healthcheck.pm) returns HTTP 503
-if any check fails. Use each check's `status` to tell which ones failed.
-If an exception cannot be converted to text, that check has no `message`
-and the remaining checks still run. For example, the `checks` member
-can contain
+[PAGI::App::Healthcheck](lib/PAGI/App/Healthcheck.pm) still runs every
+check and sends HTTP 503 if any fail. Monitors that read
+`checks.<name>.message` should use `checks.<name>.status` instead.
+Each entry now contains only its status, even for an HTTP exception
+with a public message.
 
     {"db":{"status":"error"},"worker":{"status":"ok"}}
 
-For an HTTP exception, the check keeps its own status code and public
-message or reason phrase. The report no longer includes the private cause.
+Return false for an expected readiness failure. If a check throws or
+its Future fails, Healthcheck now rethrows the first exception in name
+order after sending the report. The server can log it on every poll.
+The reference server closes the HTTP/1.1 connection after the rethrow.
 
-    {"db":{"status":"error","message":"503 Offline"},"worker":{"status":"ok"}}
-
-If the database check reports `401 Sign in`, the overall response is still
-503. Record private details in your application logs. Ordinary exception
-messages remain visible to anyone who can reach the endpoint.
+Code awaiting the application can now see a failed Future after a
+complete 503. The buffered test client warns and stores the exception
+in `$response->exception`. With `raise_app_exceptions` enabled, it throws
+the exception instead.
 
 ## Handling a failed error response
 

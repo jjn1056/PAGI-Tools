@@ -2,9 +2,9 @@
 
 Unreleased
 
-  - PAGI::App::Healthcheck keeps running checks and returns a JSON 503
-    when an exception cannot print itself. It omits that check's message
-    and keeps private HTTP exception causes out of the report.
+  - PAGI::App::Healthcheck now omits check messages from its JSON.
+    After sending the 503 report it rethrows the first exception so the
+    server can log it. A false return alone still gives a quiet 503.
 
   - When an exception's string overload dies, diagnostics now show
     [unprintable ClassName]. The test client keeps completed responses,

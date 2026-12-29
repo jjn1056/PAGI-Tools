@@ -43,17 +43,11 @@ sub cause          { $_[0]{cause} }
 # A new copy each time, so changing it changes nothing here.
 sub headers { [ map { [@$_] } @{ $_[0]{headers} } ] }
 
-# Healthcheck can report this part without exposing the cause.
-sub _status_and_message {
+sub _as_string {
     my ($self) = @_;
     my $message = $self->{client_message};
     $message = _reason_phrase($self->{status_code}) unless defined $message && length $message;
-    return "$self->{status_code} $message";
-}
-
-sub _as_string {
-    my ($self) = @_;
-    my $string = _status_and_message($self);
+    my $string = "$self->{status_code} $message";
     if (defined $self->{cause}) {
         (my $cause = PAGI::Exception::_Diagnostic::text($self->{cause})) =~ s/\n\z//;
         $string .= " (cause: $cause)";
