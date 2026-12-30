@@ -57,9 +57,12 @@ sub app_failure {
     my ($app, $connection) = @_;
     return undef unless $app->is_failed;
     my (undef, $category, $reason) = $app->failure;
-    return undef if ($category // '') eq 'pagi.disconnected'
-        && ($reason // '') eq 'client_closed'
-        && ($connection->disconnect_reason // '') eq 'client_closed';
+    # A failing comparison of application-supplied metadata cannot establish
+    # a disconnect. Keep the original failure in that case.
+    local $@;
+    return undef if ($connection->disconnect_reason // '') eq 'client_closed' && eval {
+        ($category // '') eq 'pagi.disconnected' && ($reason // '') eq 'client_closed';
+    };
     eval { $app->get };
     return $@;
 }

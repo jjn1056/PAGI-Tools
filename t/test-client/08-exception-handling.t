@@ -4,8 +4,10 @@ use warnings;
 use Test2::V0;
 use Future;
 use Future::AsyncAwait;
+use Scalar::Util qw(refaddr);
 
 use PAGI::Exception::HTTP;
+use PAGI::Lifespan;
 use PAGI::Middleware::ErrorHandler;
 use PAGI::Test::Client;
 use Test::Lib;
@@ -330,6 +332,121 @@ subtest 'a throw before start needs no warning' => sub {
     is $res->status, 500;
     is $res->exception, exact_ref($bad);
     is $bad->{calls}, 0;
+};
+
+package Local::CallbackError {
+    use overload '""' => sub { die "formatter died\n" }, fallback => 1;
+}
+
+# Leave each transport open until the client finishes the callback.
+my $open_app = async sub {
+    my ($scope, $receive, $send) = @_;
+    if ($scope->{type} eq 'websocket') {
+        await $receive->();
+        await $send->({type => 'websocket.accept'});
+        await $receive->();
+    } elsif ($scope->{type} eq 'sse') {
+        await $send->({type => 'sse.start', status => 200, headers => []});
+        while ((await $receive->())->{type} ne 'sse.disconnect') {}
+    } else {
+        await $send->({type => 'http.response.start', status => 200, headers => []});
+        await $send->({type => 'http.response.body', body => 'partial', more => 1});
+        await $scope->{'pagi.connection'}->disconnect_future;
+    }
+};
+
+sub check_callback {
+    my ($method, $throws) = @_;
+    my ($handle, $calls, $shutdown);
+    my $thrown = bless {}, 'Local::CallbackError';
+    my $callback = sub {
+        $handle = shift;
+        ++$calls;
+        die $thrown if $throws;
+        return 0;
+    };
+    my $invoke;
+    if ($method eq 'run') {
+        my $wrapped = PAGI::Lifespan->wrap($working_app, shutdown => sub { ++$shutdown });
+        $invoke = sub { PAGI::Test::Client->run($wrapped, $callback) };
+    } else {
+        my $client = PAGI::Test::Client->new(app => $open_app);
+        $invoke = sub { $client->$method('/', $callback) };
+    }
+
+    local $SIG{ALRM} = sub { die "timeout during $method\n" };
+    alarm 10;
+    if ($throws) {
+        my $ok = eval { $invoke->(); 1 };
+        my $caught = $@;
+        alarm 0;
+        ok !$ok, "$method callback died";
+        # exact_ref itself invokes the object's overload.
+        is refaddr($caught), refaddr($thrown), "$method rethrows the original object";
+    } else {
+        my $outer = bless {}, 'Local::Outer';
+        my ($result, $after);
+        { local $@ = $outer; $result = $invoke->(); $after = $@ }
+        alarm 0;
+        is $after, exact_ref($outer), "$method preserves the enclosing exception";
+        is $result, '', 'run keeps its empty success result' if $method eq 'run';
+    }
+    is $calls, 1, "$method callback ran once";
+    if ($method eq 'run') {
+        is $shutdown, 1, 'shutdown ran once';
+    } else {
+        ok $handle->is_closed, "$method transport closed";
+    }
+}
+
+subtest 'successful calls preserve the enclosing exception' => sub {
+    my $client = PAGI::Test::Client->new(app => $working_app);
+    my $outer = bless {}, 'Local::Outer';
+    my ($response, $after);
+    { local $@ = $outer; $response = $client->get('/'); $after = $@ }
+    is $after, exact_ref($outer), 'GET preserves the enclosing exception';
+    is $response->status, 200;
+    check_callback($_, 0) for qw(run websocket sse stream);
+};
+
+subtest 'cleanup precedes rethrow' => sub {
+    for my $method (qw(run websocket sse stream)) {
+        subtest $method => sub { check_callback($method, 1) };
+    }
+};
+
+subtest 'unprintable disconnect metadata cannot hide a completed response' => sub {
+    for my $failure ([Local::DatabaseError->new, 'client_closed'],
+                     ['pagi.disconnected', Local::DatabaseError->new]) {
+        my $app = async sub {
+            my ($scope, $receive, $send) = @_;
+            await $send->({type => 'http.response.start', status => 200, headers => []});
+            await $send->({type => 'http.response.body', body => 'ok'});
+            await Future->fail("audit failed\n", @$failure);
+        };
+        my $client = PAGI::Test::Client->new(app => $app);
+        my $res;
+        like warning { $res = $client->get('/') }, qr/exception after response completed: audit failed/;
+        is [$res->status, $res->body], [200, 'ok'];
+        isa_ok $res->exception, ['Future::Exception'];
+        is $res->exception->message, "audit failed\n";
+    }
+};
+
+subtest 'a failed reason comparison after peer loss preserves the audit failure' => sub {
+    my $reason = Local::DatabaseError->new;
+    my $client = PAGI::Test::Client->new(app => async sub {
+        my ($scope) = @_;
+        await $scope->{'pagi.connection'}->end_future;
+        await Future->fail("audit failed\n", 'pagi.disconnected', $reason);
+    });
+    my $stream = $client->stream('/');
+    $stream->close;
+    my $res = $stream->response;
+    is $res->disconnect_reason, 'client_closed';
+    is $res->exception->message, "audit failed\n";
+    my ($detail) = $res->exception->details;
+    is $detail, exact_ref($reason);
 };
 
 done_testing;
