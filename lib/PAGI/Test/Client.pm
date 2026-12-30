@@ -211,6 +211,7 @@ sub _http_exchange {
 # A one-shot request: the application run to its end, and the whole response.
 sub _request {
     my ($self, $method, $path, %opts) = @_;
+    local $@;
     my $exchange = $self->_http_exchange($method, $path, %opts);
     my ($scope, $receive, $send) = @{$exchange}{qw(scope receive send)};
     my $response = $exchange->{response};
@@ -335,6 +336,7 @@ sub _finish_response {
 
 sub websocket {
     my ($self, $path, @rest) = @_;
+    local $@;
 
     require PAGI::Test::WebSocket;
 
@@ -415,7 +417,7 @@ sub websocket {
     $ws->_start;
 
     if ($callback) {
-        eval { $callback->($ws) };
+        my $ok = eval { $callback->($ws); 1 };
         my $err = $@;
         # Finish the socket for the test: the peer's Close (a no-op if the
         # callback sent one), then the transport, which manual close mode
@@ -425,7 +427,7 @@ sub websocket {
             $ws->_complete_close;
         }
         PAGI::Test::_Drive::drain_cleanup($ws);
-        die $err if $err;
+        die $err unless $ok;
         $ws->_raise_app_failure;
         return;
     }
@@ -436,6 +438,7 @@ sub websocket {
 
 sub sse {
     my ($self, $path, @rest) = @_;
+    local $@;
 
     require PAGI::Test::SSE;
 
@@ -542,11 +545,11 @@ sub sse {
     }
 
     if ($callback) {
-        eval { $callback->($sse) };
+        my $ok = eval { $callback->($sse); 1 };
         my $err = $@;
         $sse->_transport_closed(reason => 'client_closed') unless $sse->is_closed;
         PAGI::Test::_Drive::drain_cleanup($sse);
-        die $err if $err;
+        die $err unless $ok;
         $sse->_raise_app_failure;
         return;
     }
@@ -561,6 +564,7 @@ sub sse {
 # client leaves when it returns.
 sub stream {
     my ($self, $path, @rest) = @_;
+    local $@;
     my $callback = @rest % 2 ? pop @rest : undef;
     my %opts = @rest;
     my $method = delete $opts{method} // 'GET';
@@ -724,15 +728,17 @@ sub _state_copy { my ($self) = @_; return { %{ $self->{state} } } }
 
 sub run {
     my ($class, $app, $callback) = @_;
+    local $@;
 
     my $client = $class->new(app => $app, lifespan => 1);
     $client->start;
 
-    eval { $callback->($client) };
+    my $ok = eval { $callback->($client); 1 };
     my $err = $@;
 
     $client->stop;
-    die $err if $err;
+    die $err unless $ok;
+    return '';
 }
 
 # With root_path, the requested URL is the browser's: the client removes

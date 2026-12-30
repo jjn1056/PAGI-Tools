@@ -20,9 +20,13 @@ async sub call {
         await $app->($scope, $receive, $send);
         return;
     }
-    my $done = eval { await $app->($scope, $receive, $send); 1 };
-    return if $done;
-    my $error = $@;
+    my $error;
+    {
+        local $@;
+        my $done = eval { await $app->($scope, $receive, $send); 1 };
+        return if $done;
+        $error = $@;
+    }
     my $connection = $scope->{'pagi.connection'};
     die $error if $connection->response_started || defined $connection->disconnect_reason
         || _disconnected($error);
@@ -41,8 +45,9 @@ async sub call {
 
 sub _disconnected {
     my ($error) = @_;
-    return Scalar::Util::blessed($error) && $error->isa('Future::Exception')
-        && ($error->category // '') eq 'pagi.disconnected';
+    return unless Scalar::Util::blessed($error) && $error->isa('Future::Exception');
+    local $@;
+    return eval { ($error->category // '') eq 'pagi.disconnected' };
 }
 
 sub _is_http_exception {

@@ -6,6 +6,9 @@ use Future;
 use Future::AsyncAwait;
 use Scalar::Util ();
 use PAGI::Test::Client;
+use PAGI::Test::ConnectionState;
+use Test::Lib;
+use PAGITest::BrokenException ();
 
 use PAGI::Exception::HTTP;
 use PAGI::Exception::RequestBody;
@@ -329,6 +332,49 @@ subtest 'only the layers outside it add to its answer' => sub {
     is $outside->get('/')->header('x-layer'), 'yes', 'a layer outside it: its header is on the 404';
     my $inside = PAGI::Test::Client->new(app => PAGI::Middleware::ErrorHandler->new->wrap(Local::AddHeader->new->wrap($app)));
     is $inside->get('/')->header('x-layer'), undef, 'a layer inside it: not';
+};
+
+subtest 'renderer gets the error by argument' => sub {
+    for my $case (qw(sync ready pending)) {
+        my $error = http_error(status_code => 503);
+        my $gate = Future->new;
+        $gate->fail($error) if $case eq 'ready';
+        my $app = $case eq 'sync' ? sub { die $error } : sub { $gate };
+        my ($ambient, $seen, @events);
+        my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub {
+            $ambient = $@;
+            $seen = $_[0];
+            return PAGI::Response::Text->new(status => 503, content => 'unavailable');
+        });
+        my $scope = { type => 'http', method => 'GET', 'pagi.connection' => PAGI::Test::ConnectionState->new };
+        my $send = sub { push @events, $_[0]; return Future->done };
+        my $future = $handler->wrap($app)->($scope, sub { Future->done }, $send);
+        if ($case eq 'pending') {
+            ok !$future->is_ready, 'still waiting for the application';
+            is \@events, [], 'no answer yet';
+            $gate->fail($error);
+        }
+        is $seen, exact_ref($error), "$case renderer receives the original exception";
+        ok !ref($ambient), "$case renderer does not inherit the caught object in \$@";
+        is $events[0]{status}, 503, "$case sent the status";
+        is $events[-1]{type}, 'http.response.body', "$case sent the body before rethrow";
+        ok $future->is_failed, "$case rethrows after the 503";
+        is scalar($future->failure), exact_ref($error) if $future->is_failed;
+    }
+};
+
+subtest 'a category that cannot be compared still reaches the renderer' => sub {
+    my $category = Local::DatabaseError->new;
+    my $app = sub { Future->fail("audit failed\n", $category, 'client_closed') };
+    my $seen;
+    my $handler = PAGI::Middleware::ErrorHandler->new(renderer => sub {
+        $seen = shift;
+        return PAGI::Response::Text->new(status => 409, content => 'conflict');
+    });
+    my $response = get($app, $handler);
+    is $response->status, 409;
+    isa_ok $seen, ['Future::Exception'];
+    is $seen->category, exact_ref($category) if defined $seen;
 };
 
 done_testing;
