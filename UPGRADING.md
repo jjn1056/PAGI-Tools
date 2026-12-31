@@ -1,5 +1,40 @@
 # Porting handlers from 0.002002
 
+## Mounting a PSGI application
+
+Pass your existing coderef to `PAGI::App::WrapPSGI->new(psgi_app => $app)`.
+The [example](examples/app/psgi-bridge.pl) mounts it under `/legacy` next
+to a native health check. The adapter expects HTTP and runs synchronously
+in the worker. Use BodyLimit to cap buffered uploads.
+
+**Check header names in clients and proxies.** WrapPSGI skips request
+headers whose names contain an underscore when building the PSGI environment.
+For example, `X_User` and `X-User` would both map to `HTTP_X_USER`. Only
+`X-User` reaches the PSGI app, even if the client sends `X_User` alone.
+Change the client or proxy to send `X-User`. Your PSGI code can keep reading
+`$env->{HTTP_X_USER}`. The original PAGI request headers and the app's
+response headers are unaffected by this rule.
+
+Repeated ordinary request fields now reach PSGI in order, joined with a
+comma and a space. Previous versions kept only the last value. Multiple
+Set-Cookie response fields remain separate.
+
+The PSGI environment describes the body in `psgi.input`. PAGI already
+removes chunk framing, so WrapPSGI omits `HTTP_TRANSFER_ENCODING` and
+fills in a missing `CONTENT_LENGTH` for nonempty bodies. This lets form
+parsers read chunked uploads and HTTP/2 requests without a length.
+
+Return an array of byte strings or a handle with `getline` and `close` in
+the body slot. Replace any pull coderef in that slot. Middleware can now
+see multiple body events where it used to see one. WrapPSGI takes over
+closing a handle when you hand it off.
+
+Top-level response callbacks still work. Respond and close any writer
+before returning. The adapter buffers writes in memory until then.
+A missing response or an unclosed writer now raises an error before
+headers are sent. Earlier versions could finish silently or send a partial
+response as a success.
+
 ## Proxy trust, hosts and redirects
 
 Install ReverseProxy, TrustedHosts and HTTPSRedirect explicitly, in that

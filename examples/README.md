@@ -66,6 +66,30 @@ before loading the menu. Watch stderr for `Loading menu 7` on the first
 and third requests only. The example uses a small table in place of a
 database query.
 
+## Mount an existing PSGI application
+
+Run the [PSGI bridge](app/psgi-bridge.pl) to serve two HTTP applications
+in one worker. TrustedHosts checks both. URLMap mounts the native health
+check at `/health` and the PSGI application at `/legacy`. Both mounts
+match path prefixes. WrapPSGI accepts HTTP only.
+
+```sh
+run_example app/psgi-bridge.pl
+# In the client terminal
+curl -i "$base/health"
+curl "$base/legacy/orders"
+printf 'a\000\377' | curl -sS --data-binary @- "$base/legacy" | od -An -tx1
+curl -i -H 'Host: other.test' "$base/legacy"
+```
+
+The orders request prints `/legacy` and `/orders` on separate lines.
+The POST echoes the three bytes `61 00 ff`. The last request gets a 400
+before the legacy application runs.
+
+Replace `$legacy` with your PSGI coderef. Blocking work in the application
+holds up this worker. See the [migration notes](../UPGRADING.md#mounting-a-psgi-application)
+for callback and request header rules.
+
 ## Keep the public URL behind a proxy
 
 Run `run_example middleware/behind-proxy.pl` on loopback. In this

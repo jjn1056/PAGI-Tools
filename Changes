@@ -2,6 +2,12 @@
 
 Unreleased
 
+  - WrapPSGI returns for synchronous PSGI applications. It streams
+    response handles, supplies missing lengths for nonempty uploads,
+    joins repeated request fields and reports incomplete callbacks.
+    Request header names containing underscores are skipped during PSGI
+    conversion. See UPGRADING.md before migrating.
+
   - ReverseProxy, TrustedHosts and HTTPSRedirect return with explicit
     proxy trust, exact Host and port matching, 307 redirects and a shared
     refusal callback. PAGI::Headers->valid_host_from checks raw pairs.
