@@ -119,13 +119,17 @@ sub _collect_response {
 }
 
 package PAGI::App::WrapPSGI::_Handle {
+    use constant _READ_SIZE => 64 * 1024;
+
     sub next_item {
         my ($self) = @_;
-        local $/ = \65536;
+        local $/ = \_READ_SIZE;
         my $fh = $self->{fh};
+        # Older Perls can set $! on a failed getline but clear the handle's error flag.
+        local $! = 0;
         my $chunk = $fh->getline;
         die "read PSGI response body: $!"
-            if !defined $chunk && Scalar::Util::openhandle($fh) && $fh->error;
+            if !defined $chunk && Scalar::Util::openhandle($fh) && ($! || $fh->error);
         return Future->done($chunk);
     }
 
