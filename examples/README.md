@@ -66,6 +66,41 @@ before loading the menu. Watch stderr for `Loading menu 7` on the first
 and third requests only. The example uses a small table in place of a
 database query.
 
+## Keep the public URL behind a proxy
+
+Run `run_example middleware/behind-proxy.pl` on loopback. In this
+[example](middleware/behind-proxy.pl), curl plays the part of a trusted
+proxy. Use a test machine where you trust the other local processes.
+
+```sh
+curl -i -H 'Host: chat.example.com' "$base/health"          # 200
+curl -i -H 'Host: chat.example.com' "$base/health/details"  # 307
+curl -i -H 'Host: other.example' "$base/health"             # 400
+curl -i -H 'Host: chat.example.com' "$base/rooms/7"         # 307
+curl -i -H 'Host: shop.example.com:8443' \
+    -H 'X-Forwarded-Proto: https' -H 'X-Forwarded-For: 203.0.113.9' \
+    "$base/rooms/7"
+```
+
+The last request prints `https://shop.example.com:8443/rooms/7`. The
+proxy passed the public port in Host and the allowlist includes that
+exact authority. Forwarding the public scheme prevents a redirect loop.
+
+ReverseProxy and TrustedHosts wrap every route. The app checks for the
+exact HTTP path `/health` before calling HTTPSRedirect. A URLMap mount
+at `/health` would also catch paths below it.
+
+In deployment, restrict access to the listener and list only trusted
+proxy addresses or networks. The last trusted proxy must set or remove
+`X-Forwarded-For` and `X-Forwarded-Proto`. If you trust a Unix socket path,
+restrict who can connect to it. Every process with access can supply
+these fields.
+
+Put AccessLog just inside ReverseProxy to log the effective address and
+any HTTP refusals from TrustedHosts or HTTPSRedirect. Put Maintenance
+inside ReverseProxy for client IP bypass rules. Use SecurityHeaders on
+the secure routes for HSTS on HTTP and SSE.
+
 ## Share a value with logging middleware
 
 Run `run_example middleware/stash.pl` and watch the server terminal.

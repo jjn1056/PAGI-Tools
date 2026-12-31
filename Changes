@@ -2,6 +2,15 @@
 
 Unreleased
 
+  - ReverseProxy, TrustedHosts and HTTPSRedirect return with explicit
+    proxy trust, exact Host and port matching, 307 redirects and a shared
+    refusal callback. PAGI::Headers->valid_host_from checks raw pairs.
+    See UPGRADING.md for removed options and changes to forwarded fields.
+
+  - PAGI::Test::Client now adds Host: testserver to HTTP requests only
+    when neither request nor client headers supply Host. Explicit
+    duplicate fields remain available for testing.
+
   - PAGI::App::Healthcheck now omits check messages from its JSON.
     After sending the 503 report it rethrows the first exception so the
     server can log it. A false return alone still gives a quiet 503.

@@ -241,17 +241,21 @@ on the slot it is given to:
     Mount app                           an application       an application
                                         ($scope, $receive,   (via to_app)
                                         $send)
-    refuse (CSRF, TrustedHosts,         a handler taking     an application
-    HTTPSRedirect, ReverseProxy,        one Request          (via to_app)
-    RateLimit, ContentNegotiation,
+    refuse (TrustedHosts,               a callback taking    return the response
+    HTTPSRedirect, ReverseProxy)        ($scope, $reason)    from the callback
+    refuse (CSRF, RateLimit,            a handler taking     an application
+    ContentNegotiation,                 one Request          (via to_app)
     WrapCGI, File, Requires),
     Maintenance response,
     ErrorHandler handler
     URLMap mounts and default,          an application       an application
     Cascade, Builder's app
 
-A slot that answers a request takes a handler; a slot that hosts an
-application takes an application. Objects mean the same everywhere. Two small adapters cross between the slots:
+For TrustedHosts, HTTPSRedirect and ReverseProxy, the optional `refuse`
+callback returns a response or `undef` for a plain text 400.
+See the [migration examples](UPGRADING.md#proxy-trust-hosts-and-redirects).
+
+Two adapters let you reuse handlers and applications across slots.
 
 - `as_app_object($app)` ([PAGI::Utils](https://metacpan.org/pod/PAGI%3A%3AUtils)) marks an existing
 three-argument application so it can sit in a Route or `http_default`.
