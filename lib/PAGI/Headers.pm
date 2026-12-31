@@ -4,6 +4,7 @@ use v5.24;
 use warnings;
 use Carp ();
 use Scalar::Util ();
+use Socket qw(AF_INET6 inet_pton);
 use PAGI::Utils ();
 
 # Report malformed headers at the caller that supplied them.
@@ -62,6 +63,36 @@ sub _get_single_from {
         $match = $pair;
     }
     return $match ? $match->[1] : undef;
+}
+
+sub valid_host_from {
+    my ($class, $pairs) = @_;
+    return $class->_valid_host_value($class->_get_single_from($pairs, 'host'));
+}
+
+# Check the authority without normalizing it. An allowlist may distinguish
+# a bare name from the same name with an explicit port.
+sub _valid_host_value {
+    my ($class, $value) = @_;
+    return undef unless defined $value && !ref($value);
+    my ($host, $port) = $value =~ /\A(\[[0-9a-fA-F:.]+\]|[A-Za-z0-9_.~-]+)(?::([0-9]+))?\z/;
+    return undef unless defined $host;
+    if (defined $port) {
+        $port =~ s/\A0+//;
+        return undef if length($port) > 5 || (length($port) == 5 && $port gt '65535');
+    }
+    if ($host =~ /\A\[(.+)\]\z/) {
+        return undef unless defined inet_pton(AF_INET6, $1);
+    } elsif ($host =~ /\A[0-9.]+\z/) {
+        my @octets = split /\./, $host, -1;
+        return undef unless @octets == 4;
+        for my $octet (@octets) {
+            return undef unless $octet =~ /\A(?:0|[1-9][0-9]{0,2})\z/ && $octet <= 255;
+        }
+    } else {
+        return undef if $host =~ /\A\.|\.\./;
+    }
+    return $value;
 }
 
 # HTTP::Date also understands non-HTTP dates. Only admit the three wire
@@ -375,6 +406,20 @@ including any commas in that value.
 Returns the value when the field occurs exactly once and C<undef> when
 it is absent or repeated. A single empty field returns the empty string.
 Use C<defined> when the distinction matters.
+
+=head2 valid_host_from
+
+    my $host = PAGI::Headers->valid_host_from($scope->{headers});
+
+Read the current header pairs without making a headers object. Return the
+original value of a single valid Host field, including its spelling and any
+explicit port. A missing, repeated or malformed Host returns C<undef>.
+
+The host can be a name with nonempty ASCII labels (letters, digits,
+underscore, hyphen and tilde) and an optional final dot, a dotted decimal
+IPv4 address or a bracketed IPv6 address. A port must be decimal and in
+the range 0 to 65535. This checks syntax only. Use
+L<PAGI::Middleware::TrustedHosts> to restrict which hosts may reach an app.
 
 =head2 not_modified
 

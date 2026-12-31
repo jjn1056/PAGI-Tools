@@ -171,6 +171,21 @@ subtest 'headers - multi-value request replaces multi-value default' => sub {
     is(\@accept, ['application/json', 'application/xml'], 'request multi-value replaced default multi-value');
 };
 
+subtest 'HTTP supplies testserver only when no Host was given' => sub {
+    my $client = PAGI::Test::Client->new(app => $echo_app);
+    my $hosts = sub {
+        my $res = $client->get('/', @_);
+        return [find_headers($res->json->{headers}, 'host')];
+    };
+    is $hosts->(), ['testserver'], 'implicit Host';
+    is $hosts->(headers => {Host => 'shop.test'}), ['shop.test'], 'explicit request Host';
+    is $hosts->(headers => [['Host', 'a'], ['host', 'b']]), ['a', 'b'], 'preserve both in order';
+
+    $client = PAGI::Test::Client->new(app => $echo_app, headers => {HOST => 'default.test'});
+    is $hosts->(), ['default.test'], 'client Host replaces the fallback';
+    is $hosts->(headers => {host => 'override.test'}), ['override.test'], 'request wins';
+};
+
 subtest 'query - hash with single values (baseline)' => sub {
     my $client = PAGI::Test::Client->new(app => $echo_app);
     my $res = $client->get('/search', query => { q => 'perl' });

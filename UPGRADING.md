@@ -1,5 +1,83 @@
 # Porting handlers from 0.002002
 
+## Proxy trust, hosts and redirects
+
+Install ReverseProxy, TrustedHosts and HTTPSRedirect explicitly, in that
+order when using all three. Each works on its own. The
+[runnable example](examples/middleware/behind-proxy.pl) shows how to keep
+a health check reachable over HTTP without skipping the Host check.
+
+* **ReverseProxy** requires a nonempty `trusted_proxies` array. List
+  loopback explicitly if needed. Remove `trust_all`. Use IP addresses,
+  CIDR networks or an absolute Unix listener path with restricted access.
+  IPv4 and IPv4-mapped IPv6 are distinct. The last trusted proxy must set
+  or strip `X-Forwarded-For` and `X-Forwarded-Proto`.
+* The client is now the first untrusted address walking right to left
+  through X-Forwarded-For, or the leftmost address if all are trusted.
+  The forwarded client port is zero (unknown). The original pair, if
+  present, is in `pagi.original_client`. X-Real-IP has no effect.
+  Use a single `http` or `https` value for X-Forwarded-Proto. WebSockets
+  see `ws` or `wss`.
+* **Pass the public authority in Host**, including any explicit port.
+  ReverseProxy no longer rewrites it from forwarded host or port fields.
+  The listener in `server` and the header list stay unchanged.
+* **TrustedHosts** checks HTTP, SSE and WebSocket requests. Remove
+  `allow_empty`. Supply a nonempty `hosts` array. List `example.com`,
+  `example.com:80` and `example.com:443` separately to admit all three.
+  A leading `*.` matches one or more labels and the port must still
+  match. Applications can call `PAGI::Headers->valid_host_from($pairs)`
+  for the original, syntactically valid Host or `undef`.
+* **HTTPSRedirect** now uses 307 instead of the default 301, including
+  before an SSE stream starts. A client following it keeps the method.
+  Remove `redirect_code`. Location drops ports 80 and 443 and keeps
+  other explicit ports. Missing or invalid Host yields a 400 even when
+  `server` is present. Enforce allowed hosts first. Point WebSocket
+  clients directly at `wss`.
+* Replace `exclude` with a route or exact path check. Move `hsts` and
+  `hsts_max_age` to SecurityHeaders. The old enabled policy with its
+  default age becomes `strict_transport_security => 'max-age=31536000; includeSubDomains'`.
+
+Previously a refusal handler could take a Request.
+
+```perl
+use v5.40;
+use PAGI::Response qw(response);
+
+my $refuse = sub ($request) {
+    return response('JSON', {error => 'Bad Request'}, status => 400);
+};
+```
+
+Now pass a callback returning a response to any of the three middleware.
+If you used a fixed response object, return it from the callback.
+
+```perl
+use v5.40;
+use PAGI::Response::JSON;
+
+my $refuse = sub ($scope, $reason) {
+    return PAGI::Response::JSON->new(
+        status  => 400,
+        content => {error => $reason},
+    );
+};
+```
+
+ReverseProxy reports `invalid_client` or `invalid_scheme`. TrustedHosts
+reports `invalid_host`. HTTPSRedirect reports `invalid_host` or
+`invalid_target`. The scope can contain rejected input. Return `undef`
+or omit the callback for the plain text 400 `Bad Request`. Subclasses
+can override `bad_request($scope, $reason)`.
+
+## HTTP test client Host defaults
+
+A request with `headers => {Host => 'shop.test'}` used to contain both
+`testserver` and `shop.test`. HTTP now uses `testserver` only when neither
+the request nor the client supplies Host. Request headers still replace
+client defaults. To test a duplicate, supply both fields explicitly.
+
+    $client->get('/', headers => [['Host', 'testserver'], ['Host', 'shop.test']]);
+
 ## When an exception cannot print itself
 
 If you used to catch a failure from an exception's string overload,

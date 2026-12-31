@@ -923,9 +923,6 @@ sub _build_headers {
 
     my @headers;
 
-    # Default headers
-    push @headers, ['host', 'testserver'];
-
     # Normalize client default headers
     my $default_pairs = _normalize_pairs($self->{headers});
 
@@ -948,6 +945,9 @@ sub _build_headers {
     for my $pair (@$request_pairs) {
         push @headers, [lc($pair->[0]), $pair->[1]];
     }
+
+    # Supply a Host only if neither the request nor the client gave one.
+    unshift @headers, ['host', 'testserver'] unless grep { $_->[0] eq 'host' } @headers;
 
     # Add cookies
     if (keys %{$self->{cookies}}) {
@@ -1360,7 +1360,9 @@ Additional headers for this request. Supports multiple formats:
     headers => [['X-Custom', 'first'], ['X-Custom', 'second']]
 
 Request headers with the same name as client default headers will B<replace>
-the defaults (not append).
+the defaults (not append). HTTP supplies C<Host: testserver> only when
+neither the request nor the client supplied a Host field. To test duplicate
+Host fields, pass both pairs explicitly.
 
 =item query => { ... } or [ [...], [...] ]
 
