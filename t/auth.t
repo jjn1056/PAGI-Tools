@@ -79,6 +79,14 @@ subtest 'named constructors own the flag and use the subclass constructor' => su
     }
 };
 
+sub no_guest { return }
+
+subtest 'an empty list cannot shift the authentication flag' => sub {
+    like dies { PAGI::Auth->anonymous(is_authenticated => 1, user => no_guest()) }, qr/pairs/;
+    like dies { PAGI::Auth->authenticated(user => 1, scopes => no_guest()) }, qr/pairs/;
+    like dies { PAGI::Auth->new(is_authenticated => 0, user => no_guest()) }, qr/pairs/;
+};
+
 subtest 'from returns the installed object or reports a configuration error' => sub {
     my $result = Local::Auth->anonymous;
     my $scope = { 'pagi.auth' => $result };

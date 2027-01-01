@@ -155,7 +155,7 @@ sub authorization {
 
     # Count fields before filtering, but ignore an unrelated scheme before
     # decoding it. A Bearer-only app need not understand a Basic password.
-    my ($scheme, $rest) = $fields->[0] =~ /\A[ \t]*($token)(.*)\z/s;
+    my ($scheme, $rest) = $fields->[0] =~ /\A[ \t]*($token)(?=[ \t]|\z)(.*)\z/s;
     return $class->_new(malformed => 1) unless defined $scheme;
     $scheme =~ tr/A-Z/a-z/;
     return $class->_new if defined $wanted && $scheme ne ($wanted =~ tr/A-Z/a-z/r);

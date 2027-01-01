@@ -9,7 +9,9 @@ sub authenticated { my $class = shift; return $class->new(@_, is_authenticated =
 sub anonymous     { my $class = shift; return $class->new(@_, is_authenticated => 0) }
 
 sub new {
-    my ($class, %args) = @_;
+    my $class = shift;
+    Carp::croak('Authentication options must be name/value pairs') if @_ % 2;
+    my %args = @_;
     my $flag = $args{is_authenticated};
     Carp::croak('is_authenticated must be 0 or 1')
         unless defined $flag && !ref($flag) && ($flag eq '0' || $flag eq '1');

@@ -23,6 +23,7 @@ for my $case (
     [[$editor, $editor], 400, 'invalid_request'],
     [[$basic, $editor], 400, 'invalid_request'],
     [[$editor, $basic], 400, 'invalid_request'],
+    [{Authorization => 'Be@rer token'}, 400, 'invalid_request'],
     [{Authorization => 'Bearer'}, 400, 'invalid_request'],
     [{Authorization => "Bearer\talice-editor"}, 400, 'invalid_request'],
     [bearer('alice editor'), 400, 'invalid_request'],

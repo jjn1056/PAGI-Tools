@@ -36,8 +36,11 @@ subtest 'duplicates are malformed before filtering' => sub {
         is $h->bearer_token, undef;
         is $h->basic_auth, undef;
     }
-    for my $bad ('', '  ', '@bad token') {
-        ok fields($bad)->authorization('Bearer')->is_malformed;
+    for my $bad ('', '  ', '@bad token', 'Be@rer token', 'Basic: abc') {
+        for my $field (fields($bad)->authorization, fields($bad)->authorization('Bearer')) {
+            ok $field->is_malformed;
+            is $field->scheme, undef;
+        }
     }
 };
 

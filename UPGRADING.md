@@ -34,10 +34,21 @@ Future. For a rejected credential, supply your own `failure` value to
 Futures propagate. Wrap Authentication with ErrorHandler if it should
 answer HTTP exceptions raised by the backend.
 
-Move the connection shortcuts to `$conn->headers->bearer_token` or
-`$conn->headers->basic_auth`. Use `$conn->headers->authorization('Bearer')`
-and check `is_malformed` when you need to distinguish bad syntax from
-absence. Replace the exported `www_authenticate(...)` with
+Move `$conn->bearer_token` to `$conn->headers->bearer_token`.
+The old `my ($user, $pass) = $conn->basic_auth` returned a pair.
+Now `$conn->headers->basic_auth` returns an object or `undef`.
+
+The `raise_on_error` option is gone. To handle malformed credentials
+separately, use `authorization` with the scheme your backend accepts.
+
+```perl
+my $field = $conn->headers->authorization('Basic');
+return PAGI::Auth->anonymous(failure => 'invalid_request') if $field->is_malformed;
+return PAGI::Auth->anonymous unless $field->has_credentials;
+return verify_password($field->username, $field->password);
+```
+
+Replace the exported `www_authenticate(...)` with
 `PAGI::Headers->www_authenticate(...)`. The [Notes app](examples/auth-notes/README.md)
 shows the full flow. JWT verification, token exchange and on-behalf-of
 flows stay in application code.
