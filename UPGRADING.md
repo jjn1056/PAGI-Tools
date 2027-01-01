@@ -1,5 +1,47 @@
 # Porting handlers from 0.002002
 
+## Authentication on the rebuild branch
+
+If you used the authentication helpers on `main`, replace `auth($req)`
+with `PAGI::Auth->from($req)`. The same method accepts a raw scope, an
+HTTP connection, a WebSocket or an SSE connection. A missing `pagi.auth`
+result means the middleware is missing or misconfigured.
+
+```perl
+my $auth = PAGI::Auth->from($req);
+return challenge($auth->failure) unless $auth->is_authenticated;
+return forbidden() unless $auth->has_all_scopes('notes:read', 'notes:write');
+```
+
+In a backend, replace `auth_result(...)` with
+`PAGI::Auth->authenticated(user => $user, scopes => \@grants)` and
+`unauth_result(...)` with `PAGI::Auth->anonymous`. A guest defaults to
+`undef`. Pass `user => $guest` if both kinds of user should answer methods
+like `display_name`. Check `$auth->is_authenticated` even when you supply
+a guest. Normal applications never need `new`. Direct construction for
+tests or special initialization requires an explicit `is_authenticated`
+of `0` or `1`.
+
+Read grants on the result with `scopes`, `has_scope`, `has_all_scopes`
+and `has_any_scope`. The constructor and `scopes` copy the list. The old
+`credentials` object held the grants. Now `credentials` is optional
+application data, such as a verified token record. Keep it private.
+
+Pass `backend => sub ($conn) { $store->authenticate($conn) }` to
+`PAGI::Middleware::Authentication`. Return one result directly or via a
+Future. For a rejected credential, supply your own `failure` value to
+`anonymous`. A handler decides whether to challenge. Exceptions and failed
+Futures propagate. Wrap Authentication with ErrorHandler if it should
+answer HTTP exceptions raised by the backend.
+
+Move the connection shortcuts to `$conn->headers->bearer_token` or
+`$conn->headers->basic_auth`. Use `$conn->headers->authorization('Bearer')`
+and check `is_malformed` when you need to distinguish bad syntax from
+absence. Replace the exported `www_authenticate(...)` with
+`PAGI::Headers->www_authenticate(...)`. The [Notes app](examples/auth-notes/README.md)
+shows the full flow. JWT verification, token exchange and on-behalf-of
+flows stay in application code.
+
 ## Mounting a PSGI application
 
 Pass your existing coderef to `PAGI::App::WrapPSGI->new(psgi_app => $app)`.

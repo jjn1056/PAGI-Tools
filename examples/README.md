@@ -22,6 +22,12 @@ run_example() {
 Stop the server with Ctrl-C before changing apps. Each table links to the
 file to run.
 
+## Authentication
+
+Run `run_example auth-notes/app.pl` to try [public and protected notes](auth-notes/README.md).
+Alice has two tokens. Both can read the same notes, but only the editor
+can publish. The example also shows a guest view and a service account.
+
 ## Choosing a response format
 
 Start with the [HTML and JSON endpoint](request/content-negotiation.pl)
