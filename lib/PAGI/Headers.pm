@@ -145,6 +145,67 @@ my $quoted_content = qr/(?:$quoted_text++|$quoted_pair)*+/;
 
 my $media_type = qr{$token/$token};
 
+sub authorization {
+    my ($self, $wanted) = @_;
+    require PAGI::Headers::Authorization;
+    my $class = 'PAGI::Headers::Authorization';
+    my $fields = $self->get_all('authorization');
+    return $class->_new unless @$fields;
+    return $class->_new(malformed => 1) unless @$fields == 1;
+
+    # Count fields before filtering, but ignore an unrelated scheme before
+    # decoding it. A Bearer-only app need not understand a Basic password.
+    my ($scheme, $rest) = $fields->[0] =~ /\A[ \t]*($token)(.*)\z/s;
+    return $class->_new(malformed => 1) unless defined $scheme;
+    $scheme =~ tr/A-Z/a-z/;
+    return $class->_new if defined $wanted && $scheme ne ($wanted =~ tr/A-Z/a-z/r);
+
+    if ($scheme eq 'bearer') {
+        return $class->_new(scheme => $scheme, token => $1)
+            if $rest =~ m{\A +([A-Za-z0-9._~+/-]+=*)[ \t]*\z};
+    } elsif ($scheme eq 'basic') {
+        # The decoder tolerates garbage, so check the alphabet and padding first.
+        my ($encoded) = $rest =~ m{\A +([A-Za-z0-9+/]+={0,2})[ \t]*\z};
+        if (defined $encoded && length($encoded) % 4 == 0) {
+            require MIME::Base64;
+            my $bytes = MIME::Base64::decode_base64($encoded);
+            my ($username, $password) = split /:/, $bytes, 2;
+            return $class->_new(scheme => $scheme, username => $username, password => $password)
+                if defined $password && $bytes !~ /[\x00-\x1f\x7f]/;
+        }
+    } else {
+        return $class->_new(scheme => $scheme);
+    }
+    return $class->_new(scheme => $scheme, malformed => 1);
+}
+
+sub bearer_token { $_[0]->authorization('Bearer')->token }
+
+sub basic_auth {
+    my $field = $_[0]->authorization('Basic');
+    return $field->has_credentials ? $field : undef;
+}
+
+sub www_authenticate {
+    my ($class, $scheme, @params) = @_;
+    Carp::croak('www_authenticate requires an HTTP authentication scheme')
+        unless defined $scheme && !ref($scheme) && $scheme =~ /\A$token\z/;
+    Carp::croak('www_authenticate requires parameter pairs') if @params % 2;
+
+    my (%seen, @parts);
+    while (@params) {
+        my ($name, $value) = splice @params, 0, 2;
+        Carp::croak('Invalid challenge parameter name')
+            unless defined $name && !ref($name) && $name =~ /\A$token\z/;
+        Carp::croak('Repeated challenge parameter') if $seen{$name =~ tr/A-Z/a-z/r}++;
+        Carp::croak('Invalid challenge parameter value')
+            unless defined $value && !ref($value) && $value =~ /\A[\t\x20-\x7e\x80-\xff]*\z/;
+        $value =~ s/(["\\])/\\$1/g;
+        push @parts, $name . '="' . $value . '"';
+    }
+    return @parts ? $scheme . ' ' . join(', ', @parts) : $scheme;
+}
+
 sub _parse_field {
     my ($field, $leading, $accept) = @_;
     return unless defined $field;
@@ -406,6 +467,46 @@ including any commas in that value.
 Returns the value when the field occurs exactly once and C<undef> when
 it is absent or repeated. A single empty field returns the empty string.
 Use C<defined> when the distinction matters.
+
+=head2 authorization
+
+    my $field = $headers->authorization('Bearer');
+    my $any   = $headers->authorization;
+
+Return a L<PAGI::Headers::Authorization> object for one Authorization
+field. A missing field has no credentials. Multiple fields are malformed,
+even if identical. A scheme argument ignores a different identifiable
+scheme before decoding, so C<Basic abc> is malformed for a Basic backend
+but irrelevant to a Bearer backend. Omit the argument to handle both.
+
+Scheme names are ASCII case-insensitive. Basic and Bearer require one or
+more spaces before the credential. Basic uses Base64 and must decode to a
+username and password separated by a colon, without control characters.
+The application owns credential verification.
+
+=head2 bearer_token
+
+Return the Bearer token or C<undef> for missing, unrelated or malformed
+input. Use C<defined> since C<0> is a token. Use C<authorization('Bearer')>
+to distinguish absence from malformed input.
+
+=head2 basic_auth
+
+Return a L<PAGI::Headers::Authorization> with C<username> and C<password>
+when Basic credentials can be read, otherwise C<undef>.
+
+=head2 www_authenticate
+
+    my $headers = [
+        ['WWW-Authenticate', PAGI::Headers->www_authenticate('Basic', realm => 'staff')],
+        ['WWW-Authenticate', PAGI::Headers->www_authenticate('Bearer', realm => 'notes')],
+    ];
+
+This class method formats one challenge. It quotes each parameter value,
+escaping quotes and backslashes, and preserves the order supplied. Names
+must be HTTP tokens and unique within the challenge, ignoring case.
+Values must be header bytes without control characters other than tab.
+Supply a raw field value for schemes requiring a different format.
 
 =head2 valid_host_from
 
