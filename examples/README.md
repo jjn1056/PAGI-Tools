@@ -26,8 +26,8 @@ file to run.
 
 Run `run_example middleware/authentication.pl` for a [Bearer backend with
 a custom user](middleware/authentication.pl). This port of a Starlette
-example keeps the token table on an object. A one-line callback passes the
-connection to its `authenticate` method. The three handlers are ordinary
+example passes a backend object directly to the middleware. Its
+`authenticate` method looks up the token. The three handlers are ordinary
 functions. The local `requires` helper checks the scopes that the backend
 explicitly grants.
 
@@ -47,6 +47,7 @@ values. The example uses the Tools Bearer parser, so repeated Authorization
 fields and malformed tokens get a 401 for invalid header format.
 
 Run `run_example auth-notes/app.pl` to try [public and protected notes](auth-notes/README.md).
+This app wraps an asynchronous callback with `PAGI::Auth::Backend->from_code`.
 Alice has two tokens. Both can read the same notes, but only the editor
 can publish. The example also shows a guest view and a service account.
 

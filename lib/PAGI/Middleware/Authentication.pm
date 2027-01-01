@@ -4,17 +4,26 @@ use v5.24;
 use warnings;
 use parent 'PAGI::Middleware';
 use Carp ();
-use Class::Tiny qw(backend);
 use Future ();
 use Future::AsyncAwait;
 use Scalar::Util ();
 use PAGI::Auth ();
 use PAGI::HTTPConnection ();
 
+sub backend {
+    my ($self, $backend) = @_;
+    return $self->{backend} if @_ == 1;
+    Carp::croak('Authentication requires a backend object with an authenticate method'
+        . ' (wrap callbacks with PAGI::Auth::Backend->from_code)')
+        unless Scalar::Util::blessed($backend) && $backend->can('authenticate');
+    return $self->{backend} = $backend;
+}
+
+use Class::Tiny qw(backend);
+
 sub BUILD {
-    my ($self) = @_;
-    Carp::croak('Authentication requires a backend code reference')
-        unless ref($self->backend) eq 'CODE';
+    my ($self, $args) = @_;
+    $self->backend($args->{backend});
 }
 
 async sub call {
@@ -24,7 +33,7 @@ async sub call {
         unless $type eq 'http' || $type eq 'websocket' || $type eq 'sse';
 
     my $conn = PAGI::HTTPConnection->new(scope => $scope);
-    my @result = await Future->wrap(scalar $self->backend->($conn));
+    my @result = await Future->wrap(scalar $self->backend->authenticate($conn));
     Carp::croak('Authentication backend must return one PAGI::Auth result')
         unless @result == 1 && Scalar::Util::blessed($result[0]) && $result[0]->isa('PAGI::Auth');
 
@@ -42,34 +51,37 @@ PAGI::Middleware::Authentication - Identify the caller before dispatch
 =head1 SYNOPSIS
 
     use v5.40;
-    use Future::AsyncAwait;
-    use PAGI::Auth;
     use PAGI::Middleware::Authentication;
 
+    package MyApp::Backend {
+        use Class::Tiny qw(store);
+        use Future::AsyncAwait;
+        use PAGI::Auth;
+
+        async sub authenticate ($self, $conn) {
+            my $token = $conn->headers->bearer_token;
+            return PAGI::Auth->anonymous unless defined $token;
+            my $user = await $self->store->find_user($token);
+            return PAGI::Auth->anonymous(failure => 'invalid_token')
+                unless defined $user;
+            return PAGI::Auth->authenticated(user => $user);
+        }
+    }
+
     sub application ($app, $store) {
-        my $auth = PAGI::Middleware::Authentication->new(
-            backend => async sub ($conn) {
-                my $field = $conn->headers->authorization('Bearer');
-                return PAGI::Auth->anonymous(failure => 'invalid_request')
-                    if $field->is_malformed;
-                return PAGI::Auth->anonymous unless $field->has_credentials;
-                my $row = await $store->find($field->token);
-                return PAGI::Auth->anonymous(failure => 'invalid_token')
-                    unless defined $row;
-                return PAGI::Auth->authenticated(
-                    user => $row->{user}, scopes => $row->{scopes},
-                );
-            },
-        );
-        return $auth->wrap($app);
+        my $backend = MyApp::Backend->new(store => $store);
+        return PAGI::Middleware::Authentication->new(backend => $backend)->wrap($app);
     }
 
 =head1 DESCRIPTION
 
-The required C<backend> coderef receives one L<PAGI::HTTPConnection>. It can
-inspect headers, cookies and the incoming scope. The wrapped application
-owns the body. A session backend needs its session layer outside this one.
-To adapt an object use C<< backend => sub ($conn) { $object->authenticate($conn) } >>.
+Pass an object with an C<authenticate> method as C<backend>. No inheritance
+is required. To use a callback, wrap it explicitly with
+L<PAGI::Auth::Backend/from_code> when building the application.
+
+The method receives one L<PAGI::HTTPConnection>. It can inspect headers,
+cookies and the incoming scope. The wrapped application owns the body.
+A session backend needs its session layer outside this one.
 
 Return one L<PAGI::Auth> result, directly or through a Future. Both anonymous
 and authenticated callers reach the application. Its handlers retrieve the
@@ -87,7 +99,7 @@ WebSocket connection. A handler can decline or deny before starting or
 accepting. Checking a first WebSocket message or refreshing credentials
 during a stream belongs to the application.
 
-See F<examples/auth-notes/app.pl> for public and protected handlers using
-the same backend.
+See F<examples/middleware/authentication.pl> for a custom backend and
+F<examples/auth-notes/app.pl> for an asynchronous callback adapter.
 
 =cut

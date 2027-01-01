@@ -2,6 +2,7 @@ use v5.40;
 use Future;
 use PAGI::App::URLMap;
 use PAGI::Auth;
+use PAGI::Auth::Backend;
 use PAGI::Headers;
 use PAGI::Middleware::Authentication;
 use PAGI::Middleware::ErrorHandler;
@@ -61,7 +62,7 @@ package NotesDemo {
     use Future::AsyncAwait;
 
     sub token_backend ($store, $guest) {
-        return async sub ($conn) {
+        return PAGI::Auth::Backend->from_code(async sub ($conn) {
             my $field = $conn->headers->authorization('Bearer');
             return PAGI::Auth->anonymous(user => $guest, failure => 'invalid_request')
                 if $field->is_malformed;
@@ -79,7 +80,7 @@ package NotesDemo {
                 scopes      => $record->{scopes},
                 credentials => $record,
             );
-        };
+        });
     }
 
     sub challenge ($failure) {

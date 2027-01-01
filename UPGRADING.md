@@ -27,12 +27,24 @@ and `has_any_scope`. The constructor and `scopes` copy the list. The old
 `credentials` object held the grants. Now `credentials` is optional
 application data, such as a verified token record. Keep it private.
 
-Pass `backend => sub ($conn) { $store->authenticate($conn) }` to
-`PAGI::Middleware::Authentication`. Return one result directly or via a
-Future. For a rejected credential, supply your own `failure` value to
-`anonymous`. A handler decides whether to challenge. Exceptions and failed
-Futures propagate. Wrap Authentication with ErrorHandler if it should
-answer HTTP exceptions raised by the backend.
+Pass an object with an `authenticate($conn)` method to
+`PAGI::Middleware::Authentication`. If your existing backend implements
+that method, pass it directly as `backend => $backend`. No base class is
+required. Bare callbacks are no longer accepted. Wrap one at setup time.
+
+```perl
+use PAGI::Auth::Backend;
+
+my $auth = PAGI::Middleware::Authentication->new(
+    backend => PAGI::Auth::Backend->from_code($verify),
+);
+```
+
+The method or callback receives an HTTP connection and returns one
+`PAGI::Auth` result directly or via a Future. For a rejected credential,
+supply your own `failure` value to `anonymous`. A handler decides when
+to challenge. Exceptions and failed Futures propagate. Wrap Authentication
+with ErrorHandler if it should answer HTTP exceptions raised by the backend.
 
 Move `$conn->bearer_token` to `$conn->headers->bearer_token`.
 The old `my ($user, $pass) = $conn->basic_auth` returned a pair.

@@ -3,6 +3,7 @@ use warnings;
 use Test2::V0;
 use Future::AsyncAwait;
 use PAGI::Auth;
+use PAGI::Auth::Backend;
 use PAGI::Middleware::Authentication;
 use PAGI::Request;
 use PAGI::Response::Text;
@@ -27,10 +28,11 @@ sub identify {
     return PAGI::Auth->anonymous;
 }
 
-my $mw = PAGI::Middleware::Authentication->new(backend => sub {
+my $backend = PAGI::Auth::Backend->from_code(sub {
     $installed = identify(@_);
     return $installed;
 });
+my $mw = PAGI::Middleware::Authentication->new(backend => $backend);
 my %class = (http => 'PAGI::Request', websocket => 'PAGI::WebSocket', sse => 'PAGI::SSE');
 my $app = $mw->wrap(async sub {
     my ($scope, $receive, $send) = @_;

@@ -121,15 +121,15 @@ sub connection {
 }
 my $guest = NotesDemo::Guest->new;
 my $backend = NotesDemo::token_backend($store, $guest);
-is $backend->(connection('unknown'))->get->failure, 'invalid_token';
-is $backend->(connection('expired-token'))->get->failure, 'expired_token';
+is $backend->authenticate(connection('unknown'))->get->failure, 'invalid_token';
+is $backend->authenticate(connection('expired-token'))->get->failure, 'expired_token';
 my $store_error = bless {}, 'Local::Outage';
 {
     package Local::Unavailable;
     sub find { Future->fail($store_error) }
 }
 my $down = bless {}, 'Local::Unavailable';
-my $unavailable = NotesDemo::token_backend($down, $guest)->(connection('alice-reader'));
+my $unavailable = NotesDemo::token_backend($down, $guest)->authenticate(connection('alice-reader'));
 is dies { $unavailable->get }, exact_ref($store_error);
 my $failed = NotesDemo::build_app($down, $library);
 my $scope = { %{connection('alice-reader')->scope}, path => '/notes', method => 'GET',

@@ -113,9 +113,7 @@ my $backend = BearerDemo::BearerAuthBackend->new(tokens => {
     'alice-secret-token' => {user_id => 101, username => 'alice', scopes => ['authenticated']},
     'bob-admin-token'    => {user_id => 102, username => 'bob', scopes => ['authenticated', 'admin']},
 });
-my $auth = PAGI::Middleware::Authentication->new(
-    backend => sub ($conn) { $backend->authenticate($conn) },
-);
+my $auth = PAGI::Middleware::Authentication->new(backend => $backend);
 my $app = $auth->wrap(sub ($scope, $receive, $send) {
     die "Expected an HTTP request\n" unless $scope->{type} eq 'http';
     return dispatch($scope)->call($scope, $receive, $send);

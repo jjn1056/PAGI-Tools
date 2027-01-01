@@ -18,6 +18,28 @@ please include a failing test case demonstrating the issue.
 to discuss the approach. This ensures your time isn't wasted on something that
 might not fit the project's direction.
 
+## One interface per extension point
+
+Choose one calling convention for each extension point. A callback is
+enough for a simple hook such as RequestId's `generator`. When a named
+method is useful, document the method and accept any object that implements
+it. Keep the choice explicit at the call site.
+
+For example, Authentication always calls `$backend->authenticate($conn)`.
+An application with an existing callback can adapt it once during setup.
+
+```perl
+my $backend = PAGI::Auth::Backend->from_code($verify);
+my $auth = PAGI::Middleware::Authentication->new(backend => $backend);
+```
+
+Keep adapters with the interface they implement. Avoid guessing which
+calling convention the caller intended from the type of an argument.
+
+PAGI applications have an established exception. Accept a native application
+coderef or an object that explicitly provides one through `to_app`.
+Use `PAGI::Utils::to_app` for that conversion.
+
 ## Code Style
 
 Follow the existing code style. Key conventions:
