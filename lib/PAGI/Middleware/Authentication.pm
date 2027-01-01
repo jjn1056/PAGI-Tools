@@ -26,11 +26,16 @@ sub BUILD {
     $self->backend($args->{backend});
 }
 
+sub should_authenticate {
+    my ($self, $scope) = @_;
+    my $type = $scope->{type} // '';
+    return $type eq 'http' || $type eq 'websocket' || $type eq 'sse';
+}
+
 async sub call {
     my ($self, $scope, $receive, $send) = @_;
-    my $type = $scope->{type} // '';
     return await $self->app->($scope, $receive, $send)
-        unless $type eq 'http' || $type eq 'websocket' || $type eq 'sse';
+        unless $self->should_authenticate($scope);
 
     my $conn = PAGI::HTTPConnection->new(scope => $scope);
     my @result = await Future->wrap(scalar $self->backend->authenticate($conn));
@@ -91,8 +96,7 @@ Wrap Authentication in L<PAGI::Middleware::ErrorHandler> to handle HTTP
 exceptions raised by either the backend or the application.
 
 Each layer sets C<pagi.auth> on a shallow copy of the scope. A nested
-layer can replace the result for its own application. Lifespan and other
-unrecognized scope types pass through unchanged.
+layer can replace the result for its own application.
 
 The backend runs once for an HTTP request or at the start of an SSE or
 WebSocket connection. A handler can decline or deny before starting or
@@ -101,5 +105,28 @@ during a stream belongs to the application.
 
 See F<examples/middleware/authentication.pl> for a custom backend and
 F<examples/auth-notes/app.pl> for an asynchronous callback adapter.
+
+=head1 SUBCLASSING
+
+=head2 should_authenticate($scope)
+
+Called once per incoming scope, before the middleware builds the connection.
+Return true to run the backend. The default selects C<http>, C<websocket>
+and C<sse>. All other scopes, including C<lifespan>, pass through unchanged.
+
+To add a scope type, delegate the remaining cases to the parent method.
+
+    package MyApp::Authentication {
+        use v5.40;
+        use parent 'PAGI::Middleware::Authentication';
+
+        sub should_authenticate ($self, $scope) {
+            return 1 if ($scope->{type} // '') eq 'custom';
+            return $self->SUPER::should_authenticate($scope);
+        }
+    }
+
+The backend still receives a L<PAGI::HTTPConnection> built from the scope.
+It can read custom fields through C<< $conn->scope >>.
 
 =cut

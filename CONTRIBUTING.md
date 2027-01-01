@@ -36,6 +36,12 @@ my $auth = PAGI::Middleware::Authentication->new(backend => $backend);
 Keep adapters with the interface they implement. Avoid guessing which
 calling convention the caller intended from the type of an argument.
 
+Use duck typing for behavior. For toolkit value objects, name the class
+and accept subclasses. Any object with `authenticate` can be a backend,
+but its result must be an instance of `PAGI::Auth` or a subclass. That
+gives callers a common contract for identity and grants. The application
+chooses how to represent users, verified credentials and failure reasons.
+
 PAGI applications have an established exception. Accept a native application
 coderef or an object that explicitly provides one through `to_app`.
 Use `PAGI::Utils::to_app` for that conversion.

@@ -132,6 +132,37 @@ subtest 'only request and stream scopes authenticate' => sub {
     }
 };
 
+package Local::ExtendedAuth {
+    use parent -norequire, 'PAGI::Middleware::Authentication';
+
+    sub should_authenticate {
+        my ($self, $scope) = @_;
+        return 1 if ($scope->{type} // '') eq 'custom';
+        return $self->SUPER::should_authenticate($scope);
+    }
+}
+
+subtest 'a subclass can add a scope type and keep the defaults' => sub {
+    my $backend = bless {calls => [], result => $alice}, 'Local::Backend';
+    my $seen;
+    my $app = Local::ExtendedAuth->new(backend => $backend)->wrap(sub {
+        $seen = $_[0];
+        return Future->done;
+    });
+
+    for my $type (qw(custom http websocket sse)) {
+        my $scope = {type => $type};
+        $app->($scope, undef, undef)->get;
+        is $seen->{'pagi.auth'}, exact_ref($alice), "$type received the result";
+        ok !exists $scope->{'pagi.auth'}, 'the original scope is unchanged';
+    }
+    for my $scope ({type => 'lifespan'}, {type => 'other'}, {}) {
+        $app->($scope, undef, undef)->get;
+        is $seen, exact_ref($scope), 'pass the original scope through';
+    }
+    is [map { $_->[0]->scope->{type} } @{$backend->{calls}}], [qw(custom http websocket sse)];
+};
+
 subtest 'failures propagate unchanged from either side of dispatch' => sub {
     my $error = bless {}, 'Local::Outage';
     my @lost = ("gone\n", 'pagi.disconnected', 'client_closed', 'extra');
