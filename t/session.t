@@ -1,0 +1,52 @@
+use v5.24;
+use warnings;
+use Test2::V0;
+use PAGI::Session;
+use PAGI::Middleware::Session::Store::Memory;
+
+my $scope = {'pagi.session' => {_id => 'sid'}};
+my $s = PAGI::Session->from($scope);
+my $other = PAGI::Session->from($scope);
+is $s->id, 'sid';
+like dies { PAGI::Session->from({}) }, qr/Session middleware/;
+like dies { $s->get('typo') }, qr/typo/;
+is $s->get('missing', 0), 0;
+is $s->get('missing', undef), undef;
+$s->set(empty => undef, name => 'Ada');
+ok $other->exists('empty');
+is $other->get('empty', 3), undef;
+is $other->get('name'), 'Ada';
+is [sort $s->keys], [qw(empty name)];
+like dies { $s->set('_id' => 'x') }, qr/reserved/;
+like dies { $s->delete('_id') }, qr/reserved/;
+like dies { $s->set('odd') }, qr/pairs/;
+$s->delete('name', 'empty');
+ok !$other->exists('name');
+$s->regenerate;
+ok $scope->{'pagi.session'}{_regenerated};
+$s->destroy;
+ok $scope->{'pagi.session'}{_destroyed};
+like dies { $other->set(x => 1) }, qr/destroyed/;
+
+my $class = 'PAGI::Middleware::Session::Store::Memory';
+my $a = $class->new;
+my $b = $class->new;
+my $data = {_id => 'sid', items => [1]};
+is $a->set('sid', $data)->get, 'sid';
+push @{$data->{items}}, 2;
+is $b->get('sid')->get, undef, 'separate stores';
+my $record = $a->get('sid')->get;
+is $record->{items}, [1], 'set snapshots nested data';
+push @{$record->{items}}, 3;
+is $a->get('sid')->get->{items}, [1], 'get returns a detached copy';
+$a->delete('sid')->get;
+ok $a->set('sid', $record)->is_failed, 'an old request cannot undo logout';
+is $a->get('sid')->get, undef;
+# A request loaded the record while it was still live. The store has
+# since reached its expiry time, before the next periodic cleanup.
+$a->set('expiring', {_id => 'expiring', _expires => time + 120})->get;
+my $pending = $a->get('expiring')->get;
+$a->set('expiring', {_id => 'expiring', _expires => time - 1})->get;
+ok $a->set('expiring', $pending)->is_failed, 'a late write cannot revive an expired record';
+is $a->delete('expiring')->get, 0, 'an expired record cannot be rotated';
+done_testing;

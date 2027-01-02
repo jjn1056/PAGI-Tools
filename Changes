@@ -2,6 +2,17 @@
 
 Unreleased
 
+  - Authentication middleware supplies a PAGI::Auth result to HTTP,
+    WebSocket and SSE handlers. Backends implement authenticate($conn).
+    Wrap callbacks with PAGI::Auth::Backend->from_code. PAGI::Headers
+    reads Bearer and Basic credentials and formats WWW-Authenticate
+    challenges. See UPGRADING.md for changes from main.
+
+  - Session middleware saves changes at HTTP response start. Use
+    PAGI::Session->from($req) for cookie or header sessions. WebSocket
+    and SSE handlers get a read-only snapshot. See UPGRADING.md for
+    store requirements and the two-way header protocol.
+
   - WrapPSGI returns for synchronous PSGI applications. It streams
     response handles, supplies missing lengths for nonempty uploads,
     joins repeated request fields and reports incomplete callbacks.

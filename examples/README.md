@@ -22,6 +22,88 @@ run_example() {
 Stop the server with Ctrl-C before changing apps. Each table links to the
 file to run.
 
+## Authentication
+
+Run `run_example middleware/authentication.pl` for a [Bearer backend with
+a custom user](middleware/authentication.pl). This port of a Starlette
+example passes a backend object directly to the middleware. Its
+`authenticate` method looks up the token. The three handlers are ordinary
+functions. The local `requires` helper checks the scopes that the backend
+explicitly grants.
+
+```sh
+curl -i "$base/"
+curl -i "$base/profile"
+curl -i -H 'Authorization: Bearer wrong' "$base/"
+curl -i -H 'Authorization: Bearer alice-secret-token' "$base/profile"
+curl -i -H 'Authorization: Bearer alice-secret-token' "$base/admin"
+curl -i -H 'Authorization: Bearer bob-admin-token' "$base/admin"
+```
+
+Expect 200, 403, 401, 200, 403 and 200 in order. A guest can visit the
+home page. A bad token gets a JSON 401 even there. Alice can view her
+profile. Only Bob can see the admin metrics. The tokens are public demo
+values. The example uses the Tools Bearer parser, so repeated Authorization
+fields and malformed tokens get a 401 for invalid header format.
+
+Run `run_example auth-notes/app.pl` to try [public and protected notes](auth-notes/README.md).
+This app wraps an asynchronous callback with `PAGI::Auth::Backend->from_code`.
+Alice has two tokens. Both can read the same notes, but only the editor
+can publish. The example also shows a guest view and a service account.
+
+Run `run_example auth-jwt-sandbox/app.pl` with `Crypt::JWT` 0.038 or newer
+for the [JWT sandbox](auth-jwt-sandbox/README.md). Log in once in the
+browser and use the same token to open the vault and browse the catalog.
+One middleware check protects both routes. Compare the role in the signed
+token with the scopes the app grants.
+
+## Sessions
+
+Run `run_example middleware/session.pl`. The [counter](middleware/session.pl)
+uses one worker's memory. In another terminal, save the cookie and reuse
+it to update a visitor's name. The second visit shows Ada. Resetting
+starts the count over. Restarting the worker also clears all visits.
+
+```sh
+jar=$(mktemp)
+curl -i -b "$jar" -c "$jar" "$base/visits"
+curl -i -b "$jar" -c "$jar" -d Ada "$base/name"
+curl -i -b "$jar" -c "$jar" "$base/visits"
+curl -i -b "$jar" -c "$jar" -X POST "$base/reset"
+```
+
+Restart with `PAGI_SESSION_HEADER=X-Session-ID run_example middleware/session.pl`.
+Copy the first response’s X-Session-ID value into `id` for the next request.
+
+```sh
+curl -i "$base/visits"
+id='paste-the-value-here'
+curl -i -H "X-Session-ID: $id" "$base/visits"
+curl -i -H "X-Session-ID: $id" -X POST "$base/reset"
+```
+
+Keep the last received value until you see a replacement. An empty field
+after `POST /reset` means discard it. Use these demo values only on loopback.
+
+### Cookie login
+
+Run `run_example auth-cookie-login/app.pl` and open
+[the profile](http://127.0.0.1:5000/) in a browser. Sign in as `alice`
+with password `demo`. Open the admin report to see a 403. Go back to
+the profile, sign out and try `bob` with the same password. Bob can read
+the report. After signing out, opening either page takes you to sign-in.
+
+In the [login app](auth-cookie-login/app.pl), Session runs before
+Authentication. The login handler verifies the demo credentials, rotates
+the session ID and saves the username. Its 303 redirect triggers a new
+request. The backend reads the username from the session and looks up the
+account's current grants. The report checks `$auth->has_scope('admin')`.
+Signing out destroys the session.
+
+Use this example on loopback with one worker. It has public demo accounts
+and keeps sessions in memory. The two forms check a session-bound token
+in the app itself.
+
 ## Choosing a response format
 
 Start with the [HTML and JSON endpoint](request/content-negotiation.pl)

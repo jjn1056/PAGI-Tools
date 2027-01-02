@@ -1,5 +1,108 @@
 # Porting handlers from 0.002002
 
+## Sessions on the rebuild branch
+
+Replace `session($req)` with `PAGI::Session->from($req)`. Build state and
+store objects directly. The middleware still uses a cookie named
+`pagi_session` and warns once when defaulting to process memory.
+Pass `cookie_name` and `cookie_options` to `State::Cookie` and the secret
+for encrypted records to `Store::Cookie`. The middleware rejects unknown
+options.
+
+```perl
+use PAGI::Middleware::Session;
+use PAGI::Middleware::Session::Store::Memory;
+use PAGI::Middleware::Session::State::Header;
+
+my $sessions = PAGI::Middleware::Session->new(
+    store => PAGI::Middleware::Session::Store::Memory->new,
+    state => PAGI::Middleware::Session::State::Header->new(
+        header_name => 'X-Session-ID',
+    ),
+);
+```
+
+Omit `state` for cookies. Header now sends the value back to the client,
+including replacements on rotation and an empty field on logout. Use a
+dedicated field. Regex extraction and the callback state are omitted.
+For a custom transport implement `extract`, `inject` and `clear`.
+
+Memory is per instance. Share a store explicitly between middleware
+instances. Store reads must return independent records including nested
+values. For a server-side store, `delete` must return a Future resolving
+to 1 when it removed a live record and 0 when the record was already
+gone. A late rotation then fails instead of undoing a logout.
+
+A new visitor has no ID until the first save. Writes after HTTP
+response start and on WebSocket or SSE connections raise an error through
+the helper. Failed requests before start and 5xx responses save nothing.
+See the [session lifecycle](lib/PAGI/Middleware/Session.pm).
+
+## Authentication on the rebuild branch
+
+If you used the authentication helpers on `main`, replace `auth($req)`
+with `PAGI::Auth->from($req)`. The same method accepts a raw scope, an
+HTTP connection, a WebSocket or an SSE connection. A missing `pagi.auth`
+result means the middleware is missing or misconfigured.
+
+```perl
+my $auth = PAGI::Auth->from($req);
+return challenge($auth->failure) unless $auth->is_authenticated;
+return forbidden() unless $auth->has_all_scopes('notes:read', 'notes:write');
+```
+
+In a backend, replace `auth_result(...)` with
+`PAGI::Auth->authenticated(user => $user, scopes => \@grants)` and
+`unauth_result(...)` with `PAGI::Auth->anonymous`. A guest defaults to
+`undef`. Pass `user => $guest` if both kinds of user should answer methods
+like `display_name`. Check `$auth->is_authenticated` even when you supply
+a guest. Normal applications never need `new`. Direct construction for
+tests or special initialization requires an explicit `is_authenticated`
+of `0` or `1`.
+
+Read grants on the result with `scopes`, `has_scope`, `has_all_scopes`
+and `has_any_scope`. The constructor and `scopes` copy the list. The old
+`credentials` object held the grants. Now `credentials` is optional
+application data, such as a verified token record. Keep it private.
+
+Pass an object with an `authenticate($conn)` method to
+`PAGI::Middleware::Authentication`. If your existing backend implements
+that method, pass it directly as `backend => $backend`. No base class is
+required. Bare callbacks are no longer accepted. Wrap one at setup time.
+
+```perl
+use PAGI::Auth::Backend;
+
+my $auth = PAGI::Middleware::Authentication->new(
+    backend => PAGI::Auth::Backend->from_code($verify),
+);
+```
+
+The method or callback receives an HTTP connection and returns one
+`PAGI::Auth` result directly or via a Future. For a rejected credential,
+supply your own `failure` value to `anonymous`. A handler decides when
+to challenge. Exceptions and failed Futures propagate. Wrap Authentication
+with ErrorHandler if it should answer HTTP exceptions raised by the backend.
+
+Move `$conn->bearer_token` to `$conn->headers->bearer_token`.
+The old `my ($user, $pass) = $conn->basic_auth` returned a pair.
+Now `$conn->headers->basic_auth` returns an object or `undef`.
+
+The `raise_on_error` option is gone. To handle malformed credentials
+separately, use `authorization` with the scheme your backend accepts.
+
+```perl
+my $field = $conn->headers->authorization('Basic');
+return PAGI::Auth->anonymous(failure => 'invalid_request') if $field->is_malformed;
+return PAGI::Auth->anonymous unless $field->has_credentials;
+return verify_password($field->username, $field->password);
+```
+
+Replace the exported `www_authenticate(...)` with
+`PAGI::Headers->www_authenticate(...)`. The [Notes app](examples/auth-notes/README.md)
+shows the full flow. JWT verification, token exchange and on-behalf-of
+flows stay in application code.
+
 ## Mounting a PSGI application
 
 Pass your existing coderef to `PAGI::App::WrapPSGI->new(psgi_app => $app)`.

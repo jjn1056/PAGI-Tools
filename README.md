@@ -51,10 +51,12 @@ from the scope alone, in middleware or across HTTP, WebSocket and SSE
 - [PAGI::Middleware](https://metacpan.org/pod/PAGI%3A%3AMiddleware) and the `PAGI::Middleware::*` suite
 - [PAGI::App::File](https://metacpan.org/pod/PAGI%3A%3AApp%3A%3AFile), proxies, health checks, and other ready-made applications
 - [PAGI::Pages](https://metacpan.org/pod/PAGI%3A%3APages) for conventional negotiated HTTP applications
-- [PAGI::Auth](https://metacpan.org/pod/PAGI%3A%3AAuth) for authentication results, installed context, and challenge formatting
-- [PAGI::Middleware::Authentication](https://metacpan.org/pod/PAGI%3A%3AMiddleware%3A%3AAuthentication) for application authentication backends, which read a PAGI::HTTPConnection
+- [PAGI::Session](lib/PAGI/Session.pm) and [Session middleware](lib/PAGI/Middleware/Session.pm) for cookie or header sessions
+- [PAGI::Auth](lib/PAGI/Auth.pm) for the caller's identity and granted scopes
+- [PAGI::Headers](lib/PAGI/Headers.pm) for Basic and Bearer parsing and challenge formatting
+- [PAGI::Middleware::Authentication](lib/PAGI/Middleware/Authentication.pm) to run an application backend once per request or connection
 - [PAGI::Middleware::Requires](https://metacpan.org/pod/PAGI%3A%3AMiddleware%3A%3ARequires) to declare the scopes a route, mount or application requires
-- [PAGI::State](https://metacpan.org/pod/PAGI%3A%3AState), [PAGI::Stash](https://metacpan.org/pod/PAGI%3A%3AStash), [PAGI::Session](https://metacpan.org/pod/PAGI%3A%3ASession), [PAGI::CSRF](https://metacpan.org/pod/PAGI%3A%3ACSRF), and [PAGI::Transport](https://metacpan.org/pod/PAGI%3A%3ATransport)
+- [PAGI::State](https://metacpan.org/pod/PAGI%3A%3AState), [PAGI::Stash](https://metacpan.org/pod/PAGI%3A%3AStash), [PAGI::CSRF](https://metacpan.org/pod/PAGI%3A%3ACSRF), and [PAGI::Transport](https://metacpan.org/pod/PAGI%3A%3ATransport)
 - [PAGI::App::Endpoint::SSE](lib/PAGI/App/Endpoint/SSE.pm) for an event stream with awaited subscription cleanup
 - [PAGI::App::Endpoint::WebSocket](lib/PAGI/App/Endpoint/WebSocket.pm) for an application with async connect, receive and disconnect methods
 - [PAGI::Test::Client](https://metacpan.org/pod/PAGI%3A%3ATest%3A%3AClient) and related in-process testing tools
@@ -147,7 +149,6 @@ package that imported them from `PAGI::Tools`.
     http_connection                               PAGI::HTTPConnection
     app_state                                     PAGI::State
     stash                                         PAGI::Stash
-    session                                       PAGI::Session
     content_negotiation negotiated_type
       respond_to                                  PAGI::ContentNegotiation
     clone_scope wrap_send wrap_receive
