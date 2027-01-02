@@ -17,10 +17,12 @@ is [$home->status, $home->json],
 my $profile = $client->get('/profile');
 is [$profile->status, $profile->text], [403, 'Forbidden'], 'guest lacks the authenticated scope';
 
+my $challenge = 'Bearer realm="demo"';
 my $bad = $client->get('/', headers => {Authorization => 'Bearer wrong'});
 is [$bad->status, $bad->json],
     [401, {error => 'unauthorized', detail => 'Invalid or expired token'}],
     'even the public home rejects an invalid token';
+is $bad->header('WWW-Authenticate'), $challenge, 'challenge a rejected token';
 
 my $me = $client->get('/profile', headers => $alice);
 is [$me->status, $me->json],
@@ -48,6 +50,7 @@ for my $headers (
     [['Authorization', 'Bearer bob-admin-token'], ['Authorization', 'Bearer alice-secret-token']],
 ) {
     my $response = $client->get('/admin', headers => $headers);
+    is $response->header('WWW-Authenticate'), $challenge, 'challenge malformed or non-Bearer input';
     is [$response->status, $response->json], [401, {
         error => 'unauthorized',
         detail => 'Invalid Authorization header format. Expected: Bearer <token>',

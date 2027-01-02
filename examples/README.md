@@ -51,6 +51,12 @@ This app wraps an asynchronous callback with `PAGI::Auth::Backend->from_code`.
 Alice has two tokens. Both can read the same notes, but only the editor
 can publish. The example also shows a guest view and a service account.
 
+Run `run_example auth-jwt-sandbox/app.pl` with `Crypt::JWT` 0.038 or newer
+for the [JWT sandbox](auth-jwt-sandbox/README.md). Log in once in the
+browser and use the same token to open the vault and browse the catalog.
+One middleware check protects both routes. Compare the role in the signed
+token with the scopes the app grants.
+
 ## Choosing a response format
 
 Start with the [HTML and JSON endpoint](request/content-negotiation.pl)

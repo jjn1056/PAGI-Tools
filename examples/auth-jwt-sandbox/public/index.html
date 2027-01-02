@@ -1,0 +1,151 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>PAGI JWT Learning App</title>
+    <style>
+        * { box-sizing: border-box; }
+        body { margin: 0; background: #f5f7f8; color: #182f40; font: 16px/1.5 system-ui, sans-serif; }
+        main { max-width: 1060px; padding: 36px 24px; margin: auto; }
+        h1 { font-size: clamp(1.75rem, 4vw, 2.4rem); letter-spacing: -.035em; margin: 0; }
+        h2 { font-size: 1.1rem; margin: 0; }
+        p { margin: .45rem 0 1rem; color: #496074; }
+        .layout { display: grid; grid-template-columns: 1.1fr 1fr; align-items: start; gap: 24px; }
+        .steps, .result { min-width: 0; border-radius: 12px; }
+        .steps { background: white; border: 1px solid #dce3e7; }
+        section { padding: 20px 24px; }
+        section + section { border-top: 1px solid #dce3e7; }
+        button { background: #06685d; color: white; border: none; padding: 10px 14px;
+                 border-radius: 6px; cursor: pointer; font: 600 .9rem system-ui; margin: 2px 2px 2px 0; }
+        button:hover { background: #044c43; }
+        button:focus-visible { outline: 3px solid #182f40; outline-offset: 3px; }
+        button:disabled { opacity: .6; cursor: wait; }
+        .compare button { background: #e9eff4; color: #182f40; }
+        .compare button:hover { background: #d4e2ea; }
+        code, pre { font: .9rem/1.55 ui-monospace, monospace; overflow-wrap: anywhere; }
+        pre { margin: 12px 0 0; white-space: pre-wrap; }
+        .result { position: sticky; top: 16px; background: #142b3b; color: #f4f9fe; }
+        .result h2 { color: #84e4d1; }
+        #token-status { font-size: .9rem; margin: .6rem 0 0; }
+        .success { color: #06685d; }
+        .error { color: #a21f30; }
+        #token-value { padding: 10px; background: #f5f7f8; font-size: .8rem; }
+        @media (max-width: 800px) {
+            main { padding: 20px 14px; }
+            .layout { grid-template-columns: 1fr; gap: 14px; }
+            section { padding: 16px; }
+        }
+    </style>
+</head>
+<body>
+    <main>
+        <h1>JWT Learning Sandbox</h1>
+        <p>Follow a signed token from login to two routes that share one PAGI authentication check.</p>
+        <div class="layout">
+            <div class="steps">
+                <section aria-labelledby="login-heading">
+                    <h2 id="login-heading">1. Get a token</h2>
+                    <p>This demo signs you in as <code>alice_dev</code> for one hour. Anyone can read the claims in this signed token.</p>
+                    <button id="login-button" type="button">Log in as Alice</button>
+                    <p id="token-status" role="status">No token yet.</p>
+                    <pre id="token-value" hidden></pre>
+                </section>
+
+                <section aria-labelledby="protected-heading">
+                    <h2 id="protected-heading">2. Visit the protected routes</h2>
+                    <p>Try either route before and after login. In the vault, compare Alice’s <code>role</code> claim with the scopes the app grants her.</p>
+                    <button id="protected-button" type="button">Open vault</button>
+                    <button id="catalog-button" type="button">Browse catalog</button>
+                </section>
+
+                <section class="compare" aria-labelledby="failure-heading">
+                    <h2 id="failure-heading">3. Compare refusals</h2>
+                    <p>Watch the status and <code>WWW-Authenticate</code> header change. These requests leave your saved token alone.</p>
+                    <button id="no-token-button" type="button">No token</button>
+                    <button id="bad-token-button" type="button">Invalid token</button>
+                    <button id="malformed-button" type="button">Malformed header</button>
+                </section>
+            </div>
+
+            <section class="result" aria-labelledby="response-heading">
+                <h2 id="response-heading">API response</h2>
+                <pre id="api-response" role="status">Choose a request to see the response.</pre>
+            </section>
+        </div>
+        <p><small>Reloading clears the token from this page. Restarting the app changes the signing key.</small></p>
+    </main>
+
+    <script>
+        let savedToken = "";
+
+        const tokenStatus = document.getElementById('token-status');
+        const tokenValue = document.getElementById('token-value');
+        const apiResponse = document.getElementById('api-response');
+        const buttons = Array.from(document.querySelectorAll('button'));
+
+        async function showRequest(action) {
+            buttons.forEach(button => { button.disabled = true; });
+            try {
+                await action();
+            } catch (error) {
+                apiResponse.textContent = `Request failed: ${error.message}`;
+            } finally {
+                buttons.forEach(button => { button.disabled = false; });
+            }
+        }
+
+        async function login() {
+            savedToken = "";
+            tokenStatus.textContent = 'Requesting a token...';
+            tokenStatus.className = '';
+            tokenValue.textContent = '';
+            tokenValue.hidden = true;
+
+            try {
+                const response = await fetch('/login', { method: 'POST' });
+                const data = await response.json();
+                if (!response.ok || typeof data.token !== 'string' || !data.token) {
+                    throw new Error(data.error || `Login failed (HTTP ${response.status})`);
+                }
+
+                savedToken = data.token;
+                tokenStatus.textContent = 'Token received!';
+                tokenStatus.className = 'success';
+                tokenValue.textContent = savedToken;
+                tokenValue.hidden = false;
+                apiResponse.textContent = `POST /login\nStatus: ${response.status}\n\nThe page will send this token with both protected requests.`;
+            } catch (error) {
+                tokenStatus.textContent = 'No token received.';
+                tokenStatus.className = 'error';
+                throw error;
+            }
+        }
+
+        async function fetchProtected(token, path = '/protected') {
+            const headers = token ? { Authorization: `Bearer ${token}` } : {};
+            const response = await fetch(path, { headers });
+            const body = await response.json();
+            const challenge = response.headers.get('WWW-Authenticate');
+            apiResponse.textContent = [
+                `GET ${path}`,
+                `Status: ${response.status}`,
+                `WWW-Authenticate: ${challenge || '(absent)'}`,
+                '',
+                JSON.stringify(body, null, 2),
+            ].join('\n');
+        }
+
+        function onClick(id, action) {
+            document.getElementById(id).addEventListener('click', () => showRequest(action));
+        }
+
+        onClick('login-button', login);
+        onClick('protected-button', () => fetchProtected(savedToken));
+        onClick('catalog-button', () => fetchProtected(savedToken, '/protected/catalog'));
+        onClick('no-token-button', () => fetchProtected(''));
+        onClick('bad-token-button', () => fetchProtected('absolute-gibberish-token'));
+        onClick('malformed-button', () => fetchProtected('first second'));
+    </script>
+</body>
+</html>

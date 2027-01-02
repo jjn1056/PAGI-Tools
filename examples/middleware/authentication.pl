@@ -6,6 +6,7 @@
 
 use v5.40;
 use PAGI::Auth;
+use PAGI::Headers;
 use PAGI::Lifespan;
 use PAGI::Middleware::Authentication;
 use PAGI::Response::JSON;
@@ -49,6 +50,7 @@ package BearerDemo;
 sub on_auth_error ($detail) {
     return PAGI::Response::JSON->new(
         status  => 401,
+        headers => ['www-authenticate' => PAGI::Headers->www_authenticate('Bearer', realm => 'demo')],
         content => {error => 'unauthorized', detail => $detail},
     );
 }
