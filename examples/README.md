@@ -57,6 +57,34 @@ browser and use the same token to open the vault and browse the catalog.
 One middleware check protects both routes. Compare the role in the signed
 token with the scopes the app grants.
 
+## Sessions
+
+Run `run_example middleware/session.pl`. The [counter](middleware/session.pl)
+uses one worker's memory. In another terminal, save the cookie and reuse
+it to update a visitor's name. The second visit shows Ada. Resetting
+starts the count over. Restarting the worker also clears all visits.
+
+```sh
+jar=$(mktemp)
+curl -i -b "$jar" -c "$jar" "$base/visits"
+curl -i -b "$jar" -c "$jar" -d Ada "$base/name"
+curl -i -b "$jar" -c "$jar" "$base/visits"
+curl -i -b "$jar" -c "$jar" -X POST "$base/reset"
+```
+
+Restart with `PAGI_SESSION_HEADER=X-Session-ID run_example middleware/session.pl`.
+Copy the first response’s X-Session-ID value into `id` for the next request.
+
+```sh
+curl -i "$base/visits"
+id='paste-the-value-here'
+curl -i -H "X-Session-ID: $id" "$base/visits"
+curl -i -H "X-Session-ID: $id" -X POST "$base/reset"
+```
+
+Keep the last received value until you see a replacement. An empty field
+after `POST /reset` means discard it. Use these demo values only on loopback.
+
 ## Choosing a response format
 
 Start with the [HTML and JSON endpoint](request/content-negotiation.pl)

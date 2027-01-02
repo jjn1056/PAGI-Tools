@@ -1,5 +1,43 @@
 # Porting handlers from 0.002002
 
+## Sessions on the rebuild branch
+
+Replace `session($req)` with `PAGI::Session->from($req)`. Build state and
+store objects directly. The middleware still uses a cookie named
+`pagi_session` and warns once when defaulting to process memory.
+Pass `cookie_name` and `cookie_options` to `State::Cookie` and the secret
+for encrypted records to `Store::Cookie`. The middleware rejects unknown
+options.
+
+```perl
+use PAGI::Middleware::Session;
+use PAGI::Middleware::Session::Store::Memory;
+use PAGI::Middleware::Session::State::Header;
+
+my $sessions = PAGI::Middleware::Session->new(
+    store => PAGI::Middleware::Session::Store::Memory->new,
+    state => PAGI::Middleware::Session::State::Header->new(
+        header_name => 'X-Session-ID',
+    ),
+);
+```
+
+Omit `state` for cookies. Header now sends the value back to the client,
+including replacements on rotation and an empty field on logout. Use a
+dedicated field. Regex extraction and the callback state are omitted.
+For a custom transport implement `extract`, `inject` and `clear`.
+
+Memory is per instance. Share a store explicitly between middleware
+instances. Store reads must return independent records including nested
+values. For a server-side store, `delete` must return a Future resolving
+to 1 when it removed a live record and 0 when the record was already
+gone. A late rotation then fails instead of undoing a logout.
+
+A new visitor has no ID until the first save. Writes after HTTP
+response start and on WebSocket or SSE connections raise an error through
+the helper. Failed requests before start and 5xx responses save nothing.
+See the [session lifecycle](lib/PAGI/Middleware/Session.pm).
+
 ## Authentication on the rebuild branch
 
 If you used the authentication helpers on `main`, replace `auth($req)`
