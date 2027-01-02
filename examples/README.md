@@ -85,6 +85,25 @@ curl -i -H "X-Session-ID: $id" -X POST "$base/reset"
 Keep the last received value until you see a replacement. An empty field
 after `POST /reset` means discard it. Use these demo values only on loopback.
 
+### Cookie login
+
+Run `run_example auth-cookie-login/app.pl` and open
+[the profile](http://127.0.0.1:5000/) in a browser. Sign in as `alice`
+with password `demo`. Open the admin report to see a 403. Go back to
+the profile, sign out and try `bob` with the same password. Bob can read
+the report. After signing out, opening either page takes you to sign-in.
+
+In the [login app](auth-cookie-login/app.pl), Session runs before
+Authentication. The login handler verifies the demo credentials, rotates
+the session ID and saves the username. Its 303 redirect triggers a new
+request. The backend reads the username from the session and looks up the
+account's current grants. The report checks `$auth->has_scope('admin')`.
+Signing out destroys the session.
+
+Use this example on loopback with one worker. It has public demo accounts
+and keeps sessions in memory. The two forms check a session-bound token
+in the app itself.
+
 ## Choosing a response format
 
 Start with the [HTML and JSON endpoint](request/content-negotiation.pl)
